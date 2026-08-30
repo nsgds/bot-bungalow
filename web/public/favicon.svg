@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Bot Bungalow">
+  <title>Bot Bungalow</title>
+  <!-- A bungalow that is also a bot. Three things are deliberate: the antenna is
+       part of the roof silhouette (a stroked stem renders as a hollow tube), the
+       eaves overhang the walls, and the roof is detached so the break still reads
+       at 16px where a drawn line would vanish. Colours come from the project's
+       avatar rather than the UI tokens, so the mark is intentionally a touch
+       brighter than the accent it sits beside, and it does not re-tint with the
+       colour scheme. The gradient is userSpaceOnUse so the roof and the antenna
+       ball sample one gradient and meet without a seam.
+       NB: no double hyphen anywhere in this file, comments included. SVG is XML,
+       XML forbids it inside a comment, and the result serves as a healthy
+       200 image/svg+xml while silently failing to decode as an image. -->
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="64">
+      <stop offset="0" stop-color="#a57fff"/>
+      <stop offset="1" stop-color="#ff1eae"/>
+    </linearGradient>
+  </defs>
+  <g fill="url(#g)">
+    <path d="M30.1 8 L33.9 8 L33.9 19 L59 31 L5 31 L30.1 19 Z"/>
+    <circle cx="32" cy="5" r="4.6"/>
+  </g>
+  <path fill="#ff1eae" d="M12 34 L52 34 L52 49 Q52 53 48 53 L16 53 Q12 53 12 49 Z"/>
+  <circle fill="#ffffff" cx="23.5" cy="44" r="4.4"/>
+  <circle fill="#ffffff" cx="40.5" cy="44" r="4.4"/>
+</svg>

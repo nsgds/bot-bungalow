@@ -1,0 +1,38 @@
+/* Shared token vocabulary. Every component styles against these custom
+ * properties and nothing else; a color scheme is a complete set of them plus
+ * --scheme (consumed as `color-scheme` so native controls follow).
+ * There is no light/dark dimension — schemes are a flat named list. */
+
+:root {
+  /* Lavender Light (default) */
+  --scheme: light;
+  --bg: #f3eef8;
+  --bg-elev: #ffffff;
+  --bg-hover: #e9e1f2;
+  --fg: #241f2e;
+  --fg-dim: #6f6880;
+  --accent: #9b6dcc;
+  --accent-text: #6e3fa8; /* darkened accent for WCAG text contrast on light bg */
+  --accent-tint: #ece2f6;
+  --border: #d9cfe6;
+  --on-accent: #ffffff;
+  --danger: #b8354a;
+  --danger-tint: #f6dfe3;
+}
+
+[data-scheme="lavender-dark"] {
+  /* Lavender Dark */
+  --scheme: dark;
+  --bg: #14121a;
+  --bg-elev: #1d1926;
+  --bg-hover: #272033;
+  --fg: #e9e4f2;
+  --fg-dim: #9a91ad;
+  --accent: #b48cff;
+  --accent-text: #b48cff;
+  --accent-tint: #2a2142;
+  --border: #342c46;
+  --on-accent: #1c1028;
+  --danger: #ff7a8a;
+  --danger-tint: #3a2029;
+}

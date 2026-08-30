@@ -1,0 +1,24 @@
+# Loopback-only by design: a bare `docker compose up` must never publish an
+# auth-less port on every interface. Deployment specifics (real port, network,
+# header names) go in an uncommitted compose.override.yml.
+services:
+  bungalow:
+    build: .
+    # Room for the graceful-shutdown budget (Dockerfile CMD): 3s connection
+    # grace + the 5s in-flight drain bound + client close. Docker's default
+    # 10s would leave under 2s for the drain's rollback commits to land.
+    stop_grace_period: 15s
+    ports:
+      - "127.0.0.1:8080:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      - BUNGALOW_DATA_DIR
+      - BUNGALOW_UID_HEADER
+      - BUNGALOW_USERNAME_HEADER
+      - BUNGALOW_GROUPS_HEADER
+      - BUNGALOW_GROUPS_SEPARATOR
+      - BUNGALOW_ADMIN_GROUP
+      - BUNGALOW_ADMIN_USERS
+      - BUNGALOW_SINGLE_USER
+      - BUNGALOW_UPSTREAM_TIMEOUT_S
