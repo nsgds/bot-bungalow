@@ -1,5 +1,19 @@
-"""Identity resolution: proxy-injected trusted headers, or the single-user bypass."""
+"""Identity resolution: proxy-injected trusted headers, or the single-user bypass.
 
+An opt-in proxy shared secret in front of the header read. The headers
+are trusted unconditionally by design — the proxy strips client copies and
+injects its own — so the whole protection against forgery is that nothing
+but the proxy can reach the app. A deployment that cannot guarantee that
+(this app on a docker network shared with other services, say) sets
+``BUNGALOW_PROXY_SECRET`` and has the proxy inject it; a request without the
+matching value is refused before any identity header is looked at, and
+nothing is written for it. It closes the direct-reach path ONLY: a proxy
+that fails to strip client copies of the identity headers still lets a
+logged-in user claim another identity, because the proxy adds the secret to
+that request too. The value is compared in constant time and never logged.
+"""
+
+import hmac
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated
@@ -16,6 +30,23 @@ class Identity:
     uid: str
     username: str
     is_admin: bool
+
+
+def _require_proxy_secret(request: Request, settings: Settings) -> None:
+    """Refuse (401) a header-mode request that does not carry the configured
+    proxy secret. A no-op when none is configured. The detail names the
+    rule, never the expected value; the header is not logged."""
+    expected = settings.proxy_secret
+    # `not`, not `is None`: load_settings already maps empty to None, but a
+    # Settings built directly with "" must read as OFF too, never as
+    # "require an empty header".
+    if not expected:
+        return
+    supplied = request.headers.get(settings.proxy_secret_header)
+    if supplied is None:
+        raise HTTPException(status_code=401, detail="missing proxy secret")
+    if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="proxy secret mismatch")
 
 
 def _resolve_headers(request: Request, settings: Settings) -> Identity:
@@ -58,9 +89,12 @@ async def resolve_identity(request: Request, db: DbConnection) -> Identity:
     entirely; every request resolves to that user (uid == username ==
     ``single_user``) with ``is_admin=True``.
 
-    Header mode (default): uid comes from ``settings.uid_header``. Missing or
-    empty uid → ``HTTPException(401)`` — fail closed, no default user, no
-    fallback. Username comes from ``settings.username_header``, defaulting to
+    Header mode (default): with ``settings.proxy_secret`` set, the
+    request must first carry it in ``settings.proxy_secret_header`` —
+    missing or mismatched → ``HTTPException(401)`` before any identity header
+    is read, and no upsert. Then uid comes from ``settings.uid_header``.
+    Missing or empty uid → ``HTTPException(401)`` — fail closed, no default
+    user, no fallback. Username comes from ``settings.username_header``, defaulting to
     the uid when absent. Groups come from ``settings.groups_header``, split on
     ``settings.groups_separator``, whitespace-stripped, empties dropped.
     ``is_admin`` is true iff a NON-EMPTY ``settings.admin_group`` is among the
@@ -77,6 +111,7 @@ async def resolve_identity(request: Request, db: DbConnection) -> Identity:
     if settings.single_user is not None:
         identity = Identity(uid=settings.single_user, username=settings.single_user, is_admin=True)
     else:
+        _require_proxy_secret(request, settings)
         identity = _resolve_headers(request, settings)
     await _upsert_user(db, identity)
     return identity

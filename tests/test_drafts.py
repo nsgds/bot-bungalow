@@ -1,5 +1,7 @@
 """Server-synced composer drafts: PUT/GET round-trip, clearing, ownership
-scoping, the per-conversation composer_prefs riding the same PUT (M1.5), and
+scoping, the per-conversation composer_prefs riding the same PUT (M1.5;
+reshaped in M3.5 to ``{reasoning_level?, streaming, long_response}`` and in M5.2
+to ``{reasoning_level?, streaming}``), and
 the server half of the rollback-to-draft contract (a failed send writes the
 draft; a successful send clears it)."""
 
@@ -9,7 +11,9 @@ import httpx
 from conftest import as_user, seed_model
 from fastapi import FastAPI
 
-PREFS = {"reasoning": True, "streaming": False, "long_response": True}
+from bungalow.routes.conversations import DRAFT_MAX_CHARS
+
+PREFS = {"reasoning_level": "on", "streaming": False}
 
 
 async def start_conversation(client: httpx.AsyncClient, uid: str = "alice") -> str:
@@ -35,9 +39,7 @@ async def put_draft(
 async def get_draft(
     client: httpx.AsyncClient, conversation_id: str, uid: str = "alice"
 ) -> str | None:
-    response = await client.get(
-        f"/api/conversations/{conversation_id}", headers=as_user(uid)
-    )
+    response = await client.get(f"/api/conversations/{conversation_id}", headers=as_user(uid))
     assert response.status_code == 200
     return response.json()["draft"]
 
@@ -47,9 +49,7 @@ async def test_draft_roundtrip_and_clear(app: FastAPI, client: httpx.AsyncClient
     conversation_id = await start_conversation(client)
 
     # A fresh conversation carries the detail fields in their idle state.
-    response = await client.get(
-        f"/api/conversations/{conversation_id}", headers=as_user("alice")
-    )
+    response = await client.get(f"/api/conversations/{conversation_id}", headers=as_user("alice"))
     detail = response.json()
     assert detail["draft"] is None
     assert detail["composer_prefs"] is None
@@ -83,6 +83,20 @@ async def test_draft_rejects_non_string(app: FastAPI, client: httpx.AsyncClient)
     assert response.status_code == 422
 
 
+async def test_draft_length_bound(app: FastAPI, client: httpx.AsyncClient) -> None:
+    """M3.5: DRAFT_MAX_CHARS lands, one more is a 422 that leaves the stored
+    draft untouched."""
+    await seed_model(app)
+    conversation_id = await start_conversation(client)
+    longest = "x" * DRAFT_MAX_CHARS
+    assert (await put_draft(client, conversation_id, longest)).status_code == 200
+    assert await get_draft(client, conversation_id) == longest
+    response = await put_draft(client, conversation_id, longest + "x")
+    assert response.status_code == 422
+    assert f"at most {DRAFT_MAX_CHARS} characters" in response.json()["detail"][0]["msg"]
+    assert await get_draft(client, conversation_id) == longest
+
+
 async def put_payload(
     client: httpx.AsyncClient, conversation_id: str, payload: Any, uid: str = "alice"
 ) -> httpx.Response:
@@ -96,9 +110,7 @@ async def put_payload(
 async def get_prefs(
     client: httpx.AsyncClient, conversation_id: str, uid: str = "alice"
 ) -> dict[str, Any] | None:
-    response = await client.get(
-        f"/api/conversations/{conversation_id}", headers=as_user(uid)
-    )
+    response = await client.get(f"/api/conversations/{conversation_id}", headers=as_user(uid))
     assert response.status_code == 200
     return response.json()["composer_prefs"]
 
@@ -120,32 +132,59 @@ async def test_composer_prefs_roundtrip(app: FastAPI, client: httpx.AsyncClient)
     # Draft-only autosaves ride the same PUT; the stored prefs survive.
     response = await put_payload(client, conversation_id, {"draft": "more typing"})
     assert response.json() == {"draft": "more typing", "composer_prefs": PREFS}
-    response = await put_payload(
-        client, conversation_id, {"draft": None, "composer_prefs": None}
-    )
+    response = await put_payload(client, conversation_id, {"draft": None, "composer_prefs": None})
     assert response.json() == {"draft": None, "composer_prefs": PREFS}
     assert await get_prefs(client, conversation_id) == PREFS
 
-    flipped = {"reasoning": False, "streaming": True, "long_response": False}
-    response = await put_payload(
-        client, conversation_id, {"draft": "", "composer_prefs": flipped}
-    )
+    flipped = {"reasoning_level": "off", "streaming": True}
+    response = await put_payload(client, conversation_id, {"draft": "", "composer_prefs": flipped})
     assert response.json() == {"draft": None, "composer_prefs": flipped}
     assert await get_prefs(client, conversation_id) == flipped
 
+    # Reasoning_level is optional and nullable ("use the row's default");
+    # the stored object always carries the key, null when it was omitted.
+    for sent in (
+        {"streaming": True},
+        {"reasoning_level": None, "streaming": True},
+    ):
+        response = await put_payload(client, conversation_id, {"draft": "", "composer_prefs": sent})
+        assert response.status_code == 200
+        stored = {"reasoning_level": None, "streaming": True}
+        assert response.json() == {"draft": None, "composer_prefs": stored}
+        assert await get_prefs(client, conversation_id) == stored
+    # A pre-M5.2 client's (or a stored object's) long_response is
+    # tolerated — a strict bool, ignored — never a 422 on an old draft.
+    response = await put_payload(
+        client,
+        conversation_id,
+        {"draft": "", "composer_prefs": {"streaming": True, "long_response": True}},
+    )
+    assert response.status_code == 200
+
 
 async def test_composer_prefs_validation(app: FastAPI, client: httpx.AsyncClient) -> None:
-    """Exactly the three toggle keys, strict booleans, object shape — 422
+    """``streaming`` required as a strict boolean, ``reasoning_level`` a
+    bounded string or null when present, a retired ``long_response`` tolerated
+    but not stored, object shape, nothing else — 422
     otherwise, and a rejected PUT stores nothing (draft included)."""
     await seed_model(app)
     conversation_id = await start_conversation(client)
 
     bad_prefs: list[Any] = [
-        {"reasoning": True, "streaming": False},  # missing key
+        {"reasoning_level": "on"},  # missing key
         {**PREFS, "extra": True},  # unknown key
-        {"reasoning": 1, "streaming": False, "long_response": False},  # non-bool
-        {"reasoning": "true", "streaming": False, "long_response": False},
-        ["reasoning", "streaming", "long_response"],  # non-object
+        {"reasoning": True, "streaming": False},  # the M1 key
+        {"reasoning_level": "on", "streaming": 1},  # non-bool
+        {"reasoning_level": "on", "streaming": "true"},
+        {
+            "reasoning_level": "on",
+            "streaming": True,
+            "long_response": "yes",
+        },  # M5.2: tolerated, still strict
+        {"reasoning_level": True, "streaming": False},  # non-string
+        {"reasoning_level": 1, "streaming": False},
+        {"reasoning_level": "x" * 65, "streaming": False},  # too long
+        ["reasoning_level", "streaming"],  # non-object
         "reasoning",
         True,
     ]
@@ -164,7 +203,7 @@ async def test_composer_prefs_owner_scoped(app: FastAPI, client: httpx.AsyncClie
     conversation_id = await start_conversation(client, uid="alice")
     await put_payload(client, conversation_id, {"draft": "d", "composer_prefs": PREFS})
 
-    hostile = {"reasoning": False, "streaming": False, "long_response": False}
+    hostile = {"reasoning_level": "off", "streaming": False}
     response = await put_payload(
         client, conversation_id, {"draft": "hijack", "composer_prefs": hostile}, uid="bob"
     )

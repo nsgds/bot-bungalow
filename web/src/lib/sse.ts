@@ -10,7 +10,7 @@
  *   sequences and SSE lines alike — buffer across reads, never assume a chunk
  *   ends on a line break.
  * - No [DONE] sentinel: the relay speaks our vocabulary, so the
- *   `done`/`error`/`cancelled` event is the semantic terminator. The
+ *   `done`/`compacted`/`error`/`cancelled` event is the semantic terminator. The
  *   generator simply ends when the stream closes; a close WITHOUT a prior
  *   terminal event means the connection dropped mid-generation — the caller
  *   reattaches (reattachStream) or refetches, it does NOT treat the partial
@@ -21,7 +21,19 @@
 
 import type { StreamEvent } from "./api";
 
-const EVENT_TYPES = new Set(["reasoning", "content", "done", "error", "cancelled"]);
+/* The relay's vocabulary (StreamEvent in api.ts). A type missing here is
+ * dropped by parseFrame, so a new server event needs an entry: "notice"
+ * (M3 audit fix set) joined for the per-turn advisories, "compacted" as
+ * the compaction generation's terminal. */
+const EVENT_TYPES = new Set([
+  "reasoning",
+  "content",
+  "notice",
+  "done",
+  "compacted",
+  "error",
+  "cancelled",
+]);
 
 /* Malformed JSON and unknown event types are skipped, not fatal: one bad
  * frame must not kill a live stream (and unknown types keep old clients

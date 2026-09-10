@@ -1,6 +1,6 @@
-"""Lifecycle hardening through the HTTP surface (M1.9).
+"""Lifecycle hardening through the HTTP surface.
 
-Audit D1: deleting a conversation mid-generation used to 500 the open send
+Delete during generation: deleting a conversation mid-generation used to 500 the open send
 (FK violation) and leave a task no route could ever cancel — the hub's one
 cancel call site sat behind the row the delete removed. DELETE now winds the
 generation down first (cancel → bounded wait → row removal). Residual: a
@@ -8,7 +8,7 @@ DELETE completing inside a concurrent send's PRE-FLIGHT window (before
 hub.start) finds nothing to wind down; the task's FK failure is classified
 as ``conversation_gone``, not an internal 500.
 
-Audit D8: lifespan shutdown used to close the HTTP client and nothing else,
+Shutdown: lifespan shutdown used to close the HTTP client and nothing else,
 stranding an unanswered user message. It now drains in-flight generations
 with the same rollback-to-draft a user Cancel gets, then closes the client.
 Residual: under real uvicorn that drain only RUNS once open connections are

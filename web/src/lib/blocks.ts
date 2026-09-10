@@ -7,7 +7,7 @@
  * tables are never split mid-construct), and `advanceSegments` enforces the
  * freeze: a closed block, once emitted at an index, never changes.
  *
- * Lossless invariant, scoped (M1.9, audit D3/T5): for any single call,
+ * Lossless invariant, scoped: for any single call,
  * closed.join("") + tail === the source with line endings normalized to LF —
  * i.e. the source verbatim when it is already LF-only. It holds by
  * construction: both entry points normalize once (mirroring the lexer's own
@@ -126,7 +126,7 @@ const FENCE_OPENER = /^ {0,3}(`{3,}|~{3,})([^\n]*)\n([\s\S]*)$/;
 
 /* Is the tail an OPEN fenced code block? If so, return the info-string
  * language and the raw code so far — the mid-stream horizontal-scroll path
- * (M1.5): an open fence renders as one long-lived <pre><code> that text is
+ *: an open fence renders as one long-lived <pre><code> that text is
  * APPENDED into (StreamCode.svelte), never re-rendered, so the user's
  * horizontal scroll survives every chunk.
  *

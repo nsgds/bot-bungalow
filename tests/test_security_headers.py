@@ -1,4 +1,4 @@
-"""M1.9 audit D6, backend half: static security headers on API and SPA
+"""Static security headers on API and SPA
 responses alike, HTTPException error paths included. The CSP is the app-level backstop
 behind the frontend's tightened DOMPurify profile (the audit's injected form,
 full-viewport style overlay, and remote-image exfiltration all need what it
@@ -9,7 +9,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from conftest import as_user
+from conftest import UPLOAD_HEADERS, as_user, seed_model
+from fastapi import FastAPI
 
 from bungalow.config import Settings
 from bungalow.main import create_app
@@ -116,3 +117,86 @@ async def test_spa_cache_control_split(
                 response.headers.get("Cache-Control")
                 == "public, max-age=31536000, immutable"
             )
+
+
+async def test_attachment_routes_and_csrf_scope_carry_security_headers(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    """M2: the multipart upload (a 201 and its 415 rejection), the served
+    bytes (a FileResponse — a different response class from the JSON
+    routes), and the CSRF short-circuits the multipart exception must NOT
+    widen: cross-site multipart → 403, multipart at a JSON-only route → 415."""
+    await seed_model(app)
+    identity = {**as_user("alice"), **UPLOAD_HEADERS}
+    form = {"endpoint_id": "ep-1", "model": "test-model"}
+    uploaded = await client.post(
+        "/api/attachments",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data=form,
+        headers=identity,
+    )
+    assert uploaded.status_code == 201
+    assert_security_headers(uploaded)
+
+    served = await client.get(f"/api/attachments/{uploaded.json()['id']}", headers=identity)
+    assert served.status_code == 200
+    assert_security_headers(served)
+
+    rejected = await client.post(
+        "/api/attachments",
+        files={"file": ("a.bin", b"\xff\xfe\x00garbage", "application/octet-stream")},
+        data=form,
+        headers=identity,
+    )
+    assert rejected.status_code == 415
+    assert_security_headers(rejected)
+
+    cross_site = await client.post(
+        "/api/attachments",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data=form,
+        headers={**identity, "Sec-Fetch-Site": "cross-site"},
+    )
+    assert cross_site.status_code == 403
+    assert_security_headers(cross_site)
+
+    elsewhere = await client.post(
+        "/api/conversations",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data=form,
+        headers=identity,
+    )
+    assert elsewhere.status_code == 415
+    assert_security_headers(elsewhere)
+
+    # The second CSRF gate's 403 is a short-circuit too.
+    ungated = await client.post(
+        "/api/attachments",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data=form,
+        headers=as_user("alice"),
+    )
+    assert ungated.status_code == 403
+    assert_security_headers(ungated)
+
+
+async def test_api_json_responses_are_private_no_store(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    """M3 (audit, lower-severity): the shared-browser rationale that put
+    ``private, no-store`` on attachment bytes covers every API body — a
+    conversation, /api/me, an error. Routes with their own value keep it
+    (SSE's plain ``no-store``); the SPA split above is untouched (its test
+    is the control: no /api/ path there)."""
+    assert (await client.get("/api/me", headers=as_user("alice"))).headers[
+        "cache-control"
+    ] == "private, no-store"
+    missing = await client.get("/api/no-such-route", headers=as_user("alice"))
+    assert missing.status_code == 404
+    assert missing.headers["cache-control"] == "private, no-store"
+    unauthenticated = await client.get("/api/me")
+    assert unauthenticated.status_code == 401
+    assert unauthenticated.headers["cache-control"] == "private, no-store"
+    listed = await client.get("/api/conversations", headers=as_user("alice"))
+    assert listed.status_code == 200
+    assert listed.headers["cache-control"] == "private, no-store"

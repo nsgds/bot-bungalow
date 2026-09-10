@@ -8,7 +8,7 @@ export function localTimeLabel(iso: string): string {
   return parseTimestamp(iso).toLocaleString();
 }
 
-/* M1.9 (audit D9): the elapsed timer used to measure the server-issued
+/* The elapsed timer used to measure the server-issued
  * generating_since against the raw client clock, so a skewed device showed a
  * wrong (or frozen) elapsed time. The correction is one measured offset:
  * server Date response header minus the client clock when the response
@@ -31,4 +31,39 @@ export function noteServerDate(header: string | null): void {
  * behavior. */
 export function serverNow(): number {
   return Date.now() + skewMs;
+}
+
+/* M3 date separators. The transcript groups messages by the viewer's LOCAL
+ * calendar day — the same timezone every rendered time uses — so two UTC
+ * timestamps either side of local midnight fall on different days as the
+ * viewer sees them. */
+function localDayKey(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+export function dayKey(iso: string): string {
+  return localDayKey(parseTimestamp(iso));
+}
+
+export function isSameLocalDay(a: string, b: string): boolean {
+  return dayKey(a) === dayKey(b);
+}
+
+/* "Today", "Yesterday", or a long local date; the year is spelled out only
+ * when it differs from `now`'s. `now` is a parameter so tests can pin the
+ * reference day (and the Dec 31 → Jan 1 boundary) without faking the clock. */
+export function separatorLabel(iso: string, now: Date = new Date()): string {
+  const date = parseTimestamp(iso);
+  const key = localDayKey(date);
+  if (key === localDayKey(now)) return "Today";
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (key === localDayKey(yesterday)) return "Yesterday";
+  return date.toLocaleDateString(undefined, {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
 }

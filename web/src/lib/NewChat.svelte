@@ -1,7 +1,19 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { api, ApiError, type Conversation, type ModelOption } from "./api";
+  import { onMount, untrack } from "svelte";
+  import {
+    api,
+    type Conversation,
+    type ModelOption,
+    type Prompt,
+    type PromptList,
+    type SystemPromptSnapshot,
+    type UploadResult,
+  } from "./api";
+  import { partitionForModel, type UploadTarget } from "./attachments";
   import Composer from "./Composer.svelte";
+  import { describeApiError, sortByName } from "./format";
+  import { resolveLevel } from "./reasoningControl";
+  import { build, plainLeftClick } from "./router";
   import {
     loadStoredToggles,
     loadToggles,
@@ -14,38 +26,145 @@
     models,
     isAdmin,
     oncreated,
+    navigate = undefined,
   }: {
     models: ModelOption[] | null;
     isAdmin: boolean;
-    /* The conversation row now exists; the first send itself happens in ChatView. */
-    oncreated: (conversation: Conversation, pendingSend: string) => void;
+    /* The conversation row now exists; the first send itself happens in
+     * ChatView, carrying the message, the uploaded attachment ids and
+     * the reasoning level this composer showed — explicit, because no
+     * composer_prefs exist yet for ChatView's own seed to find. */
+    oncreated: (
+      conversation: Conversation,
+      pendingSend: string,
+      pendingAttachmentIds: string[],
+      pendingReasoningLevel: string | null,
+    ) => void;
+    /* In-app routing for the admin empty state's link; without it the link
+     * is a plain navigation (the SPA fallback serves it). */
+    navigate?: ((path: string) => void) | undefined;
   } = $props();
 
-  /* Both keys are uid-scoped through toggles.ts's storage helpers (M1.9,
-   * audit D5) — a shared browser must not show one user's unsent draft or
-   * last-used model to the next. */
+  /* Both keys are uid-scoped through toggles.ts's storage helpers — a
+   * shared browser must not show one user's unsent draft or
+   * last model to the next. */
   const LAST_MODEL_KEY = "bungalow.lastModel";
   /* No conversation row exists yet, so this draft is localStorage-only —
    * server-synced drafts start once the conversation does (ChatView). */
   const NEW_DRAFT_KEY = "bungalow.newChatDraft";
+  /* M3 remembered the last-used system prompt under this key; since M3.5 a
+   * new chat starts at None (a pinned prompt changes how the assistant
+   * behaves — a heavier inheritance than the model). The key is cleared on
+   * restore rather than left behind: a custom was stored as its full text. */
+  const LEGACY_LAST_PROMPT_KEY = "bungalow.lastPrompt";
+  /* The server's prompt limits (name after strip, body as sent), checked
+   * here so the refusal names the field instead of arriving as a bare 422. */
+  const PROMPT_NAME_MAX = 80;
+  const PROMPT_BODY_MAX = 32000;
+
+  /* The <select>'s value: None, a library row, or a one-off custom. */
+  type Choice = "" | "custom" | `preset:${string}` | `mine:${string}`;
 
   let draft = $state("");
+  /* Uploaded-and-ready attachments. Not persisted with the draft: the
+   * ids are validated per model and the server janitor reaps unlinked
+   * uploads after 24h, so a restored list could be stale either way. */
+  let attachments = $state<UploadResult[]>([]);
   let busy = $state(false);
   let error = $state<string | null>(null);
+  let notice = $state<string | null>(null);
   let selected = $state("");
   let toggles = $state<Toggles>(loadToggles());
+  /* The reasoning level of the picked model, re-seeded from that
+   * option's default on every picker change (below). Per-model state: not
+   * remembered anywhere — the model memory covers the model, not its level. */
+  let reasoningLevel = $state<string | null>(null);
   let lastModel = $state<string | null>(null);
   /* Reads wait on the uid (/api/me); nothing is persisted before the initial
    * restore lands, so the boot-time "" cannot clobber a stored draft. */
   let storageLoaded = $state(false);
 
-  onMount(() => {
-    void restore();
+  /* The list is refetched on mount and whenever the tab becomes visible
+   * again, so a model enabled meanwhile shows up without a reload. The prop
+   * is the boot list; `listing` is what the
+   * picker renders: the latest list plus a per-model shown/hidden memory.
+   * A `live: null` (an inconclusive probe — a timeout, a router's 504/502)
+   * keeps the model's PREVIOUS state, so a transient timeout cannot make a
+   * healthy model vanish; on first sight it counts as shown. */
+  let listing = $state<{ options: ModelOption[]; shown: Record<string, boolean> } | null>(null);
+  let refetched = false;
+
+  function applyModels(options: ModelOption[]): void {
+    const previous = listing?.shown ?? {};
+    const shown: Record<string, boolean> = {};
+    for (const option of options) {
+      const key = keyOf(option);
+      shown[key] = option.live === null ? (previous[key] ?? true) : option.live;
+    }
+    listing = { options, shown };
+  }
+
+  /* The boot list from the shell seeds the picker synchronously (the first
+   * paint must not wait for an effect), and again if the prop changes —
+   * unless an own refetch has already landed, in which case the older list
+   * must not win. */
+  untrack(() => {
+    /* Deliberately one-shot and untracked: the $effect below owns every
+     * later prop change (a bare read here warns, and rightly). */
+    if (models !== null) applyModels(models);
+  });
+  $effect(() => {
+    const boot = models;
+    if (boot === null) return;
+    untrack(() => {
+      if (!refetched) applyModels(boot);
+    });
   });
 
-  /* Seed draft, last-used model, and toggle defaults from uid-scoped storage.
-   * The composer stays hidden until models load — about when the uid lands —
-   * so the late seed is rarely visible. */
+  async function refetchModels(): Promise<void> {
+    let fresh: ModelOption[];
+    try {
+      fresh = await api.models();
+    } catch {
+      return; // the current list stands; the next visibility change retries
+    }
+    refetched = true;
+    applyModels(fresh);
+  }
+
+  function onVisibility(): void {
+    if (document.visibilityState === "visible") void refetchModels();
+  }
+
+  /* M3 system prompt picker. The preview textarea shows the text the
+   * conversation will pin (resolvePrompt: whitespace-only custom text pins
+   * None). `origin` is the library row the text mirrors (a preset or own
+   * custom); editing that text forks it into a one-off custom — this file
+   * has no path that edits a library row — with `forkedFrom` keeping the
+   * "edited" mark and the default name. The preview renders once a prompt
+   * is chosen: under None it read as a prompt in play. */
+  let prompts = $state<PromptList>({ presets: [], mine: [] });
+  let promptsLoaded = $state(false);
+  let choice = $state<Choice>("");
+  let origin = $state<Prompt | null>(null);
+  let forkedFrom = $state<Prompt | null>(null);
+  let promptText = $state("");
+  /* The custom draft survives peeking at a library entry and coming back. */
+  let customText = "";
+  let customName = $state("");
+  let saveToMine = $state(false);
+
+  onMount(() => {
+    void restore();
+    void loadPrompts();
+    void refetchModels();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  });
+
+  /* Seed draft, last-used model and toggle defaults from uid-scoped
+   * storage. The composer stays hidden until models load — about when the
+   * uid lands — so the late seed is rarely visible. */
   async function restore() {
     const [storedDraft, storedModel, storedToggles] = await Promise.all([
       readScopedItem(NEW_DRAFT_KEY),
@@ -56,6 +175,18 @@
     lastModel = storedModel;
     toggles = storedToggles;
     storageLoaded = true;
+    void writeScopedItem(LEGACY_LAST_PROMPT_KEY, null);
+  }
+
+  /* The library is optional to the picker: a failed list still offers None
+   * and Write custom. */
+  async function loadPrompts() {
+    try {
+      prompts = await api.prompts.list();
+    } catch {
+      /* None + custom only */
+    }
+    promptsLoaded = true;
   }
 
   $effect(() => {
@@ -68,53 +199,217 @@
   });
 
   function keyOf(option: ModelOption): string {
-    /* endpoint_id is uuid hex, so "::" cannot appear in it. */
+    /* Endpoint_id is uuid hex, so "::" cannot appear in it. */
     return `${option.endpoint_id}::${option.model}`;
   }
 
+  /* The picker lists enabled AND live models only — a down
+   * model greyed in the list was a choice that could not be made. An open
+   * conversation on a down model still renders (ChatView's banner); hiding
+   * applies to the picker alone. Since M4 "live" is the per-model memory
+   * above, so an inconclusive refetch changes nothing here. */
+  const liveModels = $derived.by((): ModelOption[] => {
+    const current = listing;
+    if (current === null) return [];
+    return current.options.filter((option) => current.shown[keyOf(option)] === true);
+  });
+
   /* Preselect last-used (uid-scoped storage) when it is still live, else the
    * first live model. Runs once models AND the stored choice arrive; never
-   * overrides a user's choice. */
+   * overrides a user's choice while that choice is still offered — a refetch
+   * that hid the chosen model falls back like a fresh open. */
   $effect(() => {
-    if (!models || !storageLoaded || selected !== "") return;
+    if (listing === null || !storageLoaded) return;
+    if (selected !== "" && liveModels.some((option) => keyOf(option) === selected)) return;
     const candidate =
-      models.find((option) => option.live && keyOf(option) === lastModel) ??
-      models.find((option) => option.live);
+      liveModels.find((option) => keyOf(option) === lastModel) ?? liveModels[0];
     if (candidate) selected = keyOf(candidate);
   });
 
+  function rowFor(value: string): Prompt | null {
+    if (value.startsWith("preset:")) {
+      const id = value.slice("preset:".length);
+      return prompts.presets.find((row) => row.id === id) ?? null;
+    }
+    if (value.startsWith("mine:")) {
+      const id = value.slice("mine:".length);
+      return prompts.mine.find((row) => row.id === id) ?? null;
+    }
+    return null;
+  }
+
+  function selectChoice(value: string): void {
+    forkedFrom = null;
+    if (value === "custom") {
+      choice = "custom";
+      origin = null;
+      promptText = customText;
+      return;
+    }
+    const row = rowFor(value);
+    if (row === null) {
+      choice = "";
+      origin = null;
+      promptText = "";
+      return;
+    }
+    choice = value as Choice;
+    origin = row;
+    promptText = row.body;
+  }
+
+  /* Typing in the preview: under a library row, the first divergence forks
+   * it into a custom (re-selecting the row restores its text). The preview
+   * is not rendered under None, so there is no typing there to handle. */
+  function onPromptInput(text: string): void {
+    promptText = text;
+    if (origin !== null) {
+      if (text === origin.body) return;
+      forkedFrom = origin;
+      origin = null;
+      choice = "custom";
+    }
+    if (choice === "custom") customText = text;
+  }
+
+  const defaultCustomName = $derived(
+    (forkedFrom === null ? "Custom" : `${forkedFrom.name} (edited)`).slice(0, PROMPT_NAME_MAX),
+  );
+
+  /* The snapshot this send pins (null = no system prompt), or what blocks
+   * it. A custom that is only whitespace is None — unless it was to be
+   * saved, which needs text and a name. */
+  function resolvePrompt(): { snapshot: SystemPromptSnapshot | null } | { error: string } {
+    if (choice === "") return { snapshot: null };
+    if (origin !== null) return { snapshot: { name: origin.name, body: origin.body } };
+    const body = promptText;
+    if (body.trim() === "") {
+      return saveToMine ? { error: "Write the prompt before saving it." } : { snapshot: null };
+    }
+    if (body.length > PROMPT_BODY_MAX) {
+      return {
+        error: `The system prompt is too long (${body.length.toLocaleString()} of ${PROMPT_BODY_MAX.toLocaleString()} characters).`,
+      };
+    }
+    const typed = customName.trim();
+    if (saveToMine && typed === "") return { error: "Name the prompt to save it to My prompts." };
+    const name = typed === "" ? defaultCustomName : typed;
+    if (name.length > PROMPT_NAME_MAX) {
+      return { error: `The prompt name is too long (max ${PROMPT_NAME_MAX} characters).` };
+    }
+    return { snapshot: { name, body } };
+  }
+
   const selectedModel = $derived(
-    models?.find((option) => keyOf(option) === selected && option.live) ?? null,
+    liveModels.find((option) => keyOf(option) === selected) ?? null,
   );
   const multiEndpoint = $derived(
-    new Set((models ?? []).map((option) => option.endpoint_id)).size > 1,
+    new Set(liveModels.map((option) => option.endpoint_id)).size > 1,
   );
+  const uploadTarget = $derived<UploadTarget | null>(
+    selectedModel === null
+      ? null
+      : { endpoint_id: selectedModel.endpoint_id, model: selectedModel.model },
+  );
+  const vision = $derived(selectedModel?.vision ?? false);
+  /* The picked option's reasoning config drives the composer's control. */
+  const reasoning = $derived(selectedModel?.reasoning ?? null);
+
+  /* Re-seed the level from the picked option's default on every picker
+   * change (the preselect included). Keyed on the pick and the config's
+   * content, not the option object's identity, so a models refresh that
+   * changes nothing keeps a level the user chose. */
+  const reasoningSeedKey = $derived(
+    selectedModel === null ? "" : `${keyOf(selectedModel)}\n${JSON.stringify(reasoning)}`,
+  );
+  $effect(() => {
+    void reasoningSeedKey;
+    untrack(() => {
+      reasoningLevel = reasoning?.default ?? null;
+    });
+  });
+
+  /* Switching to a model without vision drops the images already uploaded
+   * (the server would 422 them at send); text files ride along to any
+   * model. Tracks only the vision flag — attachments are read untracked so
+   * an upload landing does not re-run this. */
+  $effect(() => {
+    const canSee = vision;
+    untrack(() => {
+      const { kept, dropped } = partitionForModel(attachments, canSee);
+      if (dropped.length === 0) return;
+      attachments = kept;
+      notice =
+        dropped.length === 1
+          ? `Removed ${dropped[0].filename} — this model can't see images.`
+          : `Removed ${dropped.length} images — this model can't see images.`;
+    });
+  });
 
   function label(option: ModelOption): string {
     let text = option.display_name;
     if (multiEndpoint) text += ` — ${option.endpoint_name}`;
-    if (!option.live) text += " (unavailable)";
     return text;
   }
 
+  function adminLink(event: MouseEvent) {
+    if (navigate === undefined || !plainLeftClick(event)) return;
+    event.preventDefault();
+    navigate(build({ kind: "admin" }));
+  }
+
+  /* "Save to my prompts" is its own request, made BEFORE the conversation:
+   * a refused save (422, network) leaves nothing created, so the user fixes
+   * the prompt and sends again rather than ending up with a conversation
+   * that pinned a prompt the library never got. The reverse failure — the
+   * prompt saved, the conversation refused (a model disabled meanwhile, a
+   * network blip) — moves the picker onto the saved row at once, so the
+   * retry pins that row instead of POSTing a second copy. */
   async function send() {
-    if (!selectedModel || busy || draft.trim() === "") return;
+    if (!selectedModel || busy || (draft.trim() === "" && attachments.length === 0)) return;
+    const resolved = resolvePrompt();
+    if ("error" in resolved) {
+      error = resolved.error;
+      return;
+    }
+    const snapshot = resolved.snapshot;
     const content = draft;
+    const attachmentIds = attachments.map((attachment) => attachment.id);
+    /* Resolved against the picked row, so a `none` row's single level rides
+     * too and the first send never carries a level the row lacks. */
+    const level = resolveLevel(selectedModel.reasoning, reasoningLevel);
     busy = true;
     error = null;
+    notice = null;
     try {
-      const conversation = await api.conversations.create(
-        selectedModel.endpoint_id,
-        selectedModel.model,
-      );
+      if (snapshot !== null && choice === "custom" && saveToMine) {
+        let created: Prompt;
+        try {
+          created = await api.prompts.create(snapshot.name, snapshot.body);
+        } catch (cause) {
+          throw new Error(describeApiError(cause, "Could not save the prompt"));
+        }
+        prompts = { ...prompts, mine: sortByName([...prompts.mine, created]) };
+        origin = created;
+        forkedFrom = null;
+        choice = `mine:${created.id}`;
+        saveToMine = false;
+      }
+      let conversation: Conversation;
+      try {
+        conversation = await api.conversations.create(
+          selectedModel.endpoint_id,
+          selectedModel.model,
+          snapshot,
+        );
+      } catch (cause) {
+        throw new Error(describeApiError(cause, "Could not start the conversation"));
+      }
       void writeScopedItem(LAST_MODEL_KEY, keyOf(selectedModel));
       void writeScopedItem(NEW_DRAFT_KEY, null);
-      oncreated(conversation, content);
+      oncreated(conversation, content, attachmentIds, level);
     } catch (cause) {
-      error =
-        cause instanceof ApiError
-          ? `Could not start the conversation (HTTP ${cause.status}).`
-          : "Could not start the conversation: network error.";
+      error = cause instanceof Error ? cause.message : String(cause);
       busy = false;
     }
   }
@@ -122,29 +417,97 @@
 
 <div class="newchat">
   <div class="body">
-    {#if models === null}
+    {#if listing === null}
       <p class="hint">Loading models…</p>
-    {:else if models.length === 0}
+    {:else if listing.options.length === 0}
       <p class="hint">
-        {isAdmin
-          ? "No endpoints yet — configure via the admin API (see README)."
-          : "No models available yet — ask your admin."}
+        {#if isAdmin}
+          No endpoints yet — <a href={build({ kind: "admin" })} onclick={adminLink}
+            >open the admin panel</a
+          > to add one.
+        {:else}
+          No models available yet — ask your admin.
+        {/if}
       </p>
     {:else}
       <div class="picker">
         <label for="model-select">Model</label>
         <select id="model-select" bind:value={selected}>
-          {#each models as option (keyOf(option))}
-            <option value={keyOf(option)} disabled={!option.live}>{label(option)}</option>
+          {#each liveModels as option (keyOf(option))}
+            <option value={keyOf(option)}>{label(option)}</option>
           {/each}
         </select>
-        {#if !models.some((option) => option.live)}
+        {#if liveModels.length === 0}
           <p class="hint">All models are currently unavailable.</p>
+        {/if}
+
+        <label for="prompt-select">System prompt</label>
+        <!-- value + onchange rather than bind: selectChoice needs to run with
+             the new value in one step (it also resets the preview). -->
+        <select
+          id="prompt-select"
+          value={choice}
+          onchange={(event) => selectChoice(event.currentTarget.value)}
+        >
+          <option value="">None</option>
+          {#if prompts.presets.length > 0}
+            <optgroup label="Presets">
+              {#each prompts.presets as preset (preset.id)}
+                <option value={`preset:${preset.id}`}>{preset.name}</option>
+              {/each}
+            </optgroup>
+          {/if}
+          {#if prompts.mine.length > 0}
+            <optgroup label="My prompts">
+              {#each prompts.mine as own (own.id)}
+                <option value={`mine:${own.id}`}>{own.name}</option>
+              {/each}
+            </optgroup>
+          {/if}
+          <option value="custom">Write custom…</option>
+        </select>
+        <!-- M3.5: the preview block exists once a prompt is chosen; under
+             None an empty "Prompt text" box implied one was in play. -->
+        {#if choice !== ""}
+          <div class="preview-head">
+            <label for="prompt-text">Prompt text</label>
+            {#if forkedFrom !== null}
+              <span class="badge">edited — from {forkedFrom.name}</span>
+            {:else if choice === "custom"}
+              <span class="badge">custom</span>
+            {/if}
+          </div>
+          <!-- The exact text the conversation pins. Editable: touching a
+               library entry's text forks it into a one-off custom here and
+               leaves the library entry alone. -->
+          <textarea
+            id="prompt-text"
+            class="preview"
+            rows="5"
+            value={promptText}
+            oninput={(event) => onPromptInput(event.currentTarget.value)}
+          ></textarea>
+          {#if choice === "custom"}
+            <div class="save-row">
+              <label class="save">
+                <input type="checkbox" bind:checked={saveToMine} />
+                Save to my prompts
+              </label>
+              <input
+                class="name"
+                type="text"
+                aria-label="Prompt name"
+                placeholder={defaultCustomName}
+                maxlength={PROMPT_NAME_MAX}
+                bind:value={customName}
+              />
+            </div>
+          {/if}
         {/if}
       </div>
     {/if}
   </div>
-  {#if models !== null && models.length > 0}
+  {#if listing !== null && listing.options.length > 0}
     <div class="bottom">
       {#if error}
         <div class="notice" role="alert">
@@ -152,11 +515,22 @@
           <button class="dismiss" aria-label="Dismiss" onclick={() => (error = null)}>×</button>
         </div>
       {/if}
+      {#if notice}
+        <div class="notice info" role="status">
+          <span>{notice}</span>
+          <button class="dismiss" aria-label="Dismiss" onclick={() => (notice = null)}>×</button>
+        </div>
+      {/if}
       <!-- toggles bound so the uid-scoped defaults (restored async) show;
            unbound, Composer would freeze its own synchronous seed. -->
       <Composer
         bind:value={draft}
         bind:toggles
+        bind:attachments
+        {reasoning}
+        bind:reasoningLevel
+        {uploadTarget}
+        {vision}
         disabled={selectedModel === null}
         {busy}
         placeholder="Send a message to start"
@@ -174,11 +548,13 @@
     min-height: 0;
   }
 
+  /* Children centre via auto margins rather than align/justify-center: a
+   * centred flex item taller than the pane gets its top clipped, auto
+   * margins collapse to zero and let it scroll instead. */
   .body {
     flex: 1;
     display: flex;
-    align-items: center;
-    justify-content: center;
+    flex-direction: column;
     padding: 1rem;
     overflow-y: auto;
   }
@@ -187,16 +563,44 @@
     display: flex;
     flex-direction: column;
     gap: 0.4rem;
-    width: min(22rem, 100%);
+    width: min(40rem, 100%);
+    margin: auto;
   }
 
-  label {
+  .picker > label,
+  .preview-head label {
     font-size: 0.8rem;
     font-weight: 600;
     color: var(--fg-dim);
   }
 
-  select {
+  .picker > label:not(:first-child),
+  .preview-head {
+    margin-top: 0.6rem;
+  }
+
+  .preview-head {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+  }
+
+  .badge {
+    font-size: 0.7rem;
+    color: var(--accent-text);
+    background: var(--accent-tint);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 0.05rem 0.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  select,
+  .preview,
+  .name {
     background: var(--bg-elev);
     color: var(--fg);
     border: 1px solid var(--border);
@@ -205,15 +609,63 @@
     font: inherit;
   }
 
-  select:focus {
+  select:focus,
+  .preview:focus,
+  .name:focus {
     outline: none;
     border-color: var(--accent);
   }
 
+  .preview {
+    resize: vertical;
+    min-height: 5.5rem;
+    max-height: 40vh;
+    line-height: 1.4;
+    font-size: 0.9rem;
+  }
+
+  .save-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1rem;
+  }
+
+  .save {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.85rem;
+    color: var(--fg-dim);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .save input {
+    accent-color: var(--accent);
+    margin: 0;
+  }
+
+  .name {
+    flex: 1;
+    min-width: 10rem;
+    padding: 0.35rem 0.6rem;
+    font-size: 0.9rem;
+  }
+
   .hint {
+    margin: auto;
     color: var(--fg-dim);
     text-align: center;
     max-width: 28rem;
+  }
+
+  .hint a {
+    color: var(--accent-text);
+  }
+
+  .picker .hint {
+    margin: 0;
   }
 
   .bottom {
@@ -237,6 +689,12 @@
     font-size: 0.9rem;
   }
 
+  .notice.info {
+    background: var(--accent-tint);
+    color: var(--fg);
+    border-color: var(--border);
+  }
+
   .notice span {
     flex: 1;
   }
@@ -249,5 +707,15 @@
     font-size: 1rem;
     cursor: pointer;
     padding: 0 0.2rem;
+  }
+
+  @media (max-width: 760px) {
+    .body {
+      padding: 0.75rem;
+    }
+
+    .bottom {
+      padding: 0 0.75rem 0.75rem;
+    }
   }
 </style>

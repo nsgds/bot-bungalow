@@ -1,27 +1,49 @@
 /* Shared token vocabulary. Every component styles against these custom
  * properties and nothing else; a color scheme is a complete set of them plus
  * --scheme (consumed as `color-scheme` so native controls follow).
- * There is no light/dark dimension — schemes are a flat named list. */
+ * There is no light/dark dimension — schemes are a flat named list: the
+ * default on :root, every other one under [data-scheme="<id>"], with the ids
+ * registered in src/lib/theme.ts (SCHEMES) and applied to <html> by
+ * applyScheme / public/prepaint.js. A scheme missing a token would inherit
+ * the default's value for it, so each block below carries all 14.
+ * --logo-body is the brand mark's body fill; its roof is --accent. The
+ * mark's two fills sit close in luminance, so each scheme picks a body that
+ * reads against its --bg, and in every scheme but the two monochrome ones
+ * one that differs from its --accent (a grey filter would merge them); under
+ * Black & White and B&W Inverted the accent IS the silhouette. Contrast
+ * figures are WCAG 2
+ * relative-luminance ratios of the text token against --bg (body text and
+ * accent text must clear 4.5:1). */
 
 :root {
-  /* Lavender Light (default) */
+  /* Lavender Light (default). --logo-body is the mark's own pink: the fallback
+   * the favicon file carries, so the tab icon and the inlined mark agree. */
   --scheme: light;
   --bg: #f3eef8;
   --bg-elev: #ffffff;
   --bg-hover: #e9e1f2;
   --fg: #241f2e;
   --fg-dim: #6f6880;
-  --accent: #9b6dcc;
+  --accent: #8f60c4; /* white on this clears 4.5:1 at 4.53:1 — pinned by the computed contrast test */
   --accent-text: #6e3fa8; /* darkened accent for WCAG text contrast on light bg */
   --accent-tint: #ece2f6;
   --border: #d9cfe6;
   --on-accent: #ffffff;
   --danger: #b8354a;
   --danger-tint: #f6dfe3;
+  --logo-body: #ff4fb8;
+  /* The mark's eyes read as HOLES on the inlined mark: the colour of
+   * the surface it sits on — the sidebar's raised surface, so in B&W
+   * Inverted black, in every light scheme its white — and white in the tab
+   * icon, which loads the file as an image where custom properties cannot
+   * reach and the fallback applies. (A transparent fill is not a hole: the
+   * circles paint OVER the body and would simply vanish.) Set once here:
+   * no scheme overrides it, since --bg-elev already follows the scheme. */
+  --logo-eye: var(--bg-elev);
 }
 
 [data-scheme="lavender-dark"] {
-  /* Lavender Dark */
+  /* Lavender Dark. --logo-body 6.7:1 on --bg. */
   --scheme: dark;
   --bg: #14121a;
   --bg-elev: #1d1926;
@@ -35,4 +57,163 @@
   --on-accent: #1c1028;
   --danger: #ff7a8a;
   --danger-tint: #3a2029;
+  --logo-body: #ff5cbf;
+}
+
+[data-scheme="slate"] {
+  /* Slate — dark neutral. On --bg: --fg 13.6:1, --fg-dim 6.5:1,
+   * --accent-text 8.3:1, --danger 7.2:1; --on-accent on --accent 7.2:1.
+   * --logo-body (a warm amber against the blue accent) 7.1:1 on --bg. */
+  --scheme: dark;
+  --bg: #1c1f24;
+  --bg-elev: #24282e;
+  --bg-hover: #2e333a;
+  --fg: #e6e9ed;
+  --fg-dim: #9aa3ad;
+  --accent: #6fa8dc;
+  --accent-text: #8dbdea; /* lightened accent: the fill alone is 6.5:1 */
+  --accent-tint: #263441;
+  --border: #3a4049;
+  --on-accent: #0f1620;
+  --danger: #ff8a80;
+  --danger-tint: #3b2626;
+  --logo-body: #e39a63;
+}
+
+[data-scheme="paper"] {
+  /* Paper — light neutral. On --bg: --fg 13.2:1, --fg-dim 5.0:1,
+   * --accent-text 6.4:1, --danger 5.5:1; --on-accent on --accent 4.9:1.
+   * --logo-body (terracotta against the green accent) 3.4:1 on --bg. */
+  --scheme: light;
+  --bg: #f7f5f0;
+  --bg-elev: #fffefb;
+  --bg-hover: #ebe7de;
+  --fg: #2b2a26;
+  --fg-dim: #6d6a62;
+  --accent: #3b7d6b;
+  --accent-text: #2a6355; /* darkened accent for text; the fill alone is 4.5:1 */
+  --accent-tint: #dfece6;
+  --border: #d9d4c8;
+  --on-accent: #ffffff;
+  --danger: #b03a2e;
+  --danger-tint: #f5e0dc;
+  --logo-body: #c9694a;
+}
+
+[data-scheme="bw"] {
+  /* Black & White (M4; TRUE black and white since M5.10). Every token is
+   * #000000 or #ffffff — no grey anywhere (21:1 throughout). The surfaces
+   * and tints are white and --fg-dim is black, so panels are
+   * separated by their borders (black), and what the other schemes say
+   * with a grey — secondary text, hover, selection, disabled — is said
+   * with weight, size, outlines and dashes in styles/bw.css, the scheme's
+   * own layer. --logo-body #000000: the mark is a black silhouette with
+   * white eyes, and the roof's gap does the separating. */
+  --scheme: light;
+  --bg: #ffffff;
+  --bg-elev: #ffffff;
+  --bg-hover: #ffffff;
+  --fg: #000000;
+  --fg-dim: #000000;
+  --accent: #000000;
+  --accent-text: #000000;
+  --accent-tint: #ffffff;
+  --border: #000000;
+  --on-accent: #ffffff;
+  --danger: #000000;
+  --danger-tint: #ffffff;
+  --logo-body: #000000;
+}
+
+[data-scheme="bw-dark"] {
+  /* B&W Inverted: Black & White's mirror — white on black, every token
+   * pure, --scheme dark so native controls and scrollbars follow. The same
+   * layer (styles/bw.css, written in var(--fg)/var(--bg)) serves both.
+   * --logo-body #ffffff: a white silhouette with black eyes. */
+  --scheme: dark;
+  --bg: #000000;
+  --bg-elev: #000000;
+  --bg-hover: #000000;
+  --fg: #ffffff;
+  --fg-dim: #ffffff;
+  --accent: #ffffff;
+  --accent-text: #ffffff;
+  --accent-tint: #000000;
+  --border: #ffffff;
+  --on-accent: #000000;
+  --danger: #ffffff;
+  --danger-tint: #000000;
+  --logo-body: #ffffff;
+}
+
+[data-scheme="ember"] {
+  /* Ember — dark and warm: charcoal-brown, amber accent; the one warm dark option, Paper's evening twin. --logo-body a coral that differs from the accent. Contrast is COMPUTED by theme.test.ts (every text pair >= 4.5:1). */
+  --scheme: dark;
+  --bg: #1b1512;
+  --bg-elev: #241c18;
+  --bg-hover: #2f2520;
+  --fg: #f2e8df;
+  --fg-dim: #b39c8c;
+  --accent: #e8a33c;
+  --accent-text: #f0b45a;
+  --accent-tint: #3a2a14;
+  --border: #3d2f27;
+  --on-accent: #1b1512;
+  --danger: #ff8577;
+  --danger-tint: #3f221f;
+  --logo-body: #ff7a59;
+}
+
+[data-scheme="tide"] {
+  /* Tide — light and cool: sea-glass background, teal accent, deep blue-green text. The accent is darkened to #187a71 so white clears 4.5:1 on it; --logo-body a burnt orange. Contrast is COMPUTED by theme.test.ts (every text pair >= 4.5:1). */
+  --scheme: light;
+  --bg: #eef6f5;
+  --bg-elev: #ffffff;
+  --bg-hover: #dfeceb;
+  --fg: #12302e;
+  --fg-dim: #4f6b69;
+  --accent: #187a71;
+  --accent-text: #136f66;
+  --accent-tint: #d8eeeb;
+  --border: #c3d8d5;
+  --on-accent: #ffffff;
+  --danger: #b5364a;
+  --danger-tint: #f5dde1;
+  --logo-body: #e4643c;
+}
+
+[data-scheme="rose"] {
+  /* Rose — light and soft: pink background, raspberry accent. --logo-body a violet that differs from the accent. Contrast is COMPUTED by theme.test.ts (every text pair >= 4.5:1). */
+  --scheme: light;
+  --bg: #fbf0f3;
+  --bg-elev: #ffffff;
+  --bg-hover: #f3dfe6;
+  --fg: #33161f;
+  --fg-dim: #7a5a64;
+  --accent: #c93b6e;
+  --accent-text: #a8285a;
+  --accent-tint: #f7dbe5;
+  --border: #e6c8d2;
+  --on-accent: #ffffff;
+  --danger: #b0322f;
+  --danger-tint: #f6dcda;
+  --logo-body: #7a4dc9;
+}
+
+[data-scheme="forest"] {
+  /* Forest — dark: green-black background, moss accent; Tide's dark twin. --logo-body a warm gold. Contrast is COMPUTED by theme.test.ts (every text pair >= 4.5:1). */
+  --scheme: dark;
+  --bg: #111a14;
+  --bg-elev: #182219;
+  --bg-hover: #213024;
+  --fg: #e6efe6;
+  --fg-dim: #9bb09e;
+  --accent: #7fc46e;
+  --accent-text: #93d283;
+  --accent-tint: #1d3320;
+  --border: #2b3d2e;
+  --on-accent: #0f1a11;
+  --danger: #ff8a80;
+  --danger-tint: #3d2321;
+  --logo-body: #e6c25a;
 }

@@ -8,6 +8,19 @@ services:
     # grace + the 5s in-flight drain bound + client close. Docker's default
     # 10s would leave under 2s for the drain's rollback commits to land.
     stop_grace_period: 15s
+    # Hard ceiling on the image-decode envelope, sized from one deployment's
+    # measurements (yours may differ): the app idled near 100 MB RSS; one
+    # decode peaked at ~4x its raw RGBA buffer (a near-cap WebP — Pillow's
+    # WebPAnimDecoder holds two extra canvases), so ~400 MB at
+    # attachments.MAX_IMAGE_PIXELS (25 MP = 100 MB raw); routes.attachments
+    # runs at most TRANSCODE_CONCURRENCY = 2 decodes at once (~800 MB); plus
+    # in-flight upload bodies at BUNGALOW_MAX_UPLOAD_MB each. ~1 GB worst
+    # case, so 2g leaves 2x margin. Re-derive this when any of those three
+    # numbers changes.
+    mem_limit: 2g
+    # An OOM kill under that limit must not leave users without the app; a
+    # deliberate `docker compose stop` still sticks.
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8000"
     volumes:
@@ -22,3 +35,8 @@ services:
       - BUNGALOW_ADMIN_USERS
       - BUNGALOW_SINGLE_USER
       - BUNGALOW_UPSTREAM_TIMEOUT_S
+      - BUNGALOW_MAX_UPLOAD_MB
+      - BUNGALOW_MAX_IMAGE_DIM
+      - BUNGALOW_MAX_BODY_KB
+      - BUNGALOW_PROXY_SECRET
+      - BUNGALOW_PROXY_SECRET_HEADER

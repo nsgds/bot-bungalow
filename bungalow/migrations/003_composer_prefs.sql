@@ -1,4 +1,4 @@
--- M1.5: per-conversation composer prefs. ALTER only — the DB is user data.
+-- Per-conversation composer prefs. ALTER only — the DB is user data.
 
 -- JSON {reasoning, streaming, long_response}, saved alongside the draft via
 -- the same debounced PUT and restored on open. NULL = never saved (the

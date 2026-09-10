@@ -13,7 +13,7 @@ are added one at a time, only when they earn their place. See
 <details>
 <summary>More screenshots — code blocks, and the mobile layout</summary>
 
-![Fenced code blocks with copy buttons](docs/screenshots/code.png)
+![Fenced code blocks in a reply](docs/screenshots/code.png)
 
 Phones are a primary client, not an afterthought:
 
@@ -27,11 +27,14 @@ Phones are a primary client, not an afterthought:
 BUNGALOW_SINGLE_USER=me docker compose up
 ```
 
-Open <http://localhost:8080>. You are user `me`, and you are admin: add an
-endpoint via the admin API ([Administration](#administration-api-only-until-m3)
-below), enable a model, chat. Data lives in `./data/`
-(the SQLite database; attachments join it in a later milestone) — that
-directory is the only copy of all user data; back it up.
+Open <http://localhost:8080>. You are user `me`, and you are admin: open the
+admin panel ([Administration](#administration) below — the gear in the
+sidebar, then *Admin →*, or go straight to `/admin`), add an endpoint, enable
+a model, chat. Data lives in `./data/` (the SQLite database and the
+`attachments/` tree beside it) — that directory is the only copy of all user
+data; back it up. The database runs in WAL mode, so copy it with
+`sqlite3 data/bungalow.db ".backup <file>"` (or copy the `-wal` file with
+it); a bare `cp` mid-write can be inconsistent.
 
 The shipped compose file binds `127.0.0.1` only. **Never expose single-user
 mode on a network** — it trusts every request. Multi-user means a reverse
@@ -52,6 +55,15 @@ those headers and nothing else. Header names are configurable:
 | `BUNGALOW_GROUPS_SEPARATOR` | group list separator | `\|` |
 | `BUNGALOW_ADMIN_GROUP` | members of this group are admins | `admins` |
 | `BUNGALOW_ADMIN_USERS` | comma-separated uid fallback for proxies that don't forward groups | *(empty)* |
+| `BUNGALOW_PROXY_SECRET` | optional shared secret the proxy must send (see the hard requirements below) | *(empty = off)* |
+| `BUNGALOW_PROXY_SECRET_HEADER` | the header it arrives in | `X-Bungalow-Proxy-Secret` |
+
+A variable set to an empty value reads as its default — `NAME=` in an env
+file, or a compose pass-through of a host variable that is set but empty —
+for every variable except two whose empty value means something:
+`BUNGALOW_ADMIN_GROUP` empty means no group confers admin, and
+`BUNGALOW_ADMIN_USERS` empty means no fallback admins. (An empty
+`BUNGALOW_PROXY_SECRET` is simply off, not a required empty secret.)
 
 Requests without the uid header are rejected (401). There is no default user
 and no implicit fallback.
@@ -68,6 +80,18 @@ Any identity-aware proxy works the same way (oauth2-proxy, Authelia, …). For
 multi-user without an IdP, Caddy alone can do it: `basic_auth` plus a
 hardcoded `request_header X-Forwarded-User <name>` per user.
 
+The proxy must also let the app's own request headers through. One matters
+in practice: the browser sends `X-Bungalow-Upload: 1` on every attachment
+upload and the server refuses an upload without it (403) — a proxy
+configured to strip or allowlist custom client headers must pass that one.
+
+The app has real URLs of its own — `/c/<id>` for a conversation, `/settings`,
+`/admin` and `/admin/endpoints/<id>` — and answers every path that is not
+under `/api` with its `index.html` itself, so a plain reverse proxy that
+forwards everything needs nothing extra. A proxy that routes by path (say,
+only `/` and `/api/*` to the app) must forward those paths too, or a reload
+on a deep link dies at the proxy with a 404.
+
 ### Hard deployment requirements
 
 Two rules the deployer must enforce — Bungalow cannot enforce them for you:
@@ -78,36 +102,861 @@ Two rules the deployer must enforce — Bungalow cannot enforce them for you:
    loopback-only port bind (or an internal Docker network). A client who can
    reach the app directly can be anyone — including an admin.
 
+If you cannot guarantee rule 2 — the app shares a Docker network with
+services you do not fully trust, say, because the LLM endpoint's hostname
+only resolves there — set `BUNGALOW_PROXY_SECRET` and have the proxy send it
+on every request. With it set, a request that does not carry the matching
+value in `BUNGALOW_PROXY_SECRET_HEADER` is refused (401) before its identity
+headers are read, so a neighbour that can reach the port directly gets
+nothing. Mint one with `openssl rand -hex 32` and keep it out of version
+control (the compose override or an env file). Caddy:
+
+```
+handle @bungalow {
+    # ... your auth ...
+    request_header X-Bungalow-Proxy-Secret {$BUNGALOW_PROXY_SECRET}
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+nginx: `proxy_set_header X-Bungalow-Proxy-Secret "<value>";` in the location
+block. Either way, strip the client's copy of that header first, as for the
+identity headers.
+
+**The secret does not replace rule 1.** A proxy that fails to strip
+client-supplied identity headers still lets a logged-in user claim any
+identity, because the proxy adds the secret to that request too. It closes
+the direct-reach path only. Single-user mode ignores it.
+
+## Conversations
+
+A conversation pins its endpoint and model when it is created and never
+switches. Each one has a URL, `/c/<id>`, that survives a reload and can be
+bookmarked or opened on another of your devices; an id that is not yours —
+or no longer exists — lands on a not-found page offering a new chat, the
+same either way. Rename one by clicking its title in the header (Enter
+saves, Escape cancels); a title is at most 60 characters.
+
+The conversation list is a sidebar on a wide screen and a drawer on a
+phone. On a wide screen the button at the left of the header collapses it
+to a narrow rail — the logo, *New* and the settings gear — and expands it
+again; the choice is remembered on that device, per user, and the page
+paints at the remembered width from the first frame. On a phone the same
+button opens and closes the drawer.
+
+Every assistant reply has a copy button that copies the reply's markdown
+source, and every code block has one of its own. Copying shows "Copied" for
+a moment; when the browser exposes no clipboard API — plain `http` on
+anything but `localhost` is the usual reason — the button says so instead of
+silently doing nothing.
+
+Timestamps are stored in UTC and shown in your local time zone: hover a
+message on a desktop, tap it on a phone. A date line separates one day's
+messages from the next.
+
+The composer's reasoning control depends on the model: a **Reasoning**
+checkbox for a model with a real off switch, a **Reasoning effort** select
+for one that takes an effort level but cannot be turned off, and no control
+at all for one that reasons on its own terms (or not at all) — the admin
+decides which, per model (see [Reasoning presets](#reasoning-presets)). A
+new conversation starts at the model's default; the conversation then
+remembers its own level, like the Streaming toggle, and
+each reply's meta line shows the level it was sent at. Should an admin
+reconfigure the model so the remembered level no longer exists, the
+conversation falls back to the model's new default and says so once.
+
+## Availability
+
+Availability is observed, never assumed. The pinned model is checked when
+a conversation opens, on *Retry*, and — while it is unavailable and the tab
+is visible — every 30 seconds and on return to the tab; a failed send is
+itself read as an answer (below). While the model is unavailable a banner
+says so, the composer is disabled and the transcript stays fully readable;
+when the model reappears the banner clears and the conversation continues
+where it left off. Bungalow performs no orchestration — it does not start a
+model itself.
+
+The banner names one of three reasons, two of them actionable:
+
+- **its endpoint is unreachable** — the endpoint refused the connection,
+  never answered, or answered the listing with an error;
+- **it is not listed on its endpoint — it may need to be started** — the
+  endpoint answered, and the model was not in its `/v1/models` listing (an
+  on-demand model that has been unloaded, typically);
+- **disabled by an admin** — the model's settings row was disabled or
+  removed. This one has no *Retry* button: a re-check provably cannot help,
+  and the conversation resumes when an admin re-enables the model.
+
+*Retry* is disabled and reads "Checking…" while a check is in flight. It
+buys latency, not recovery — "I just started it, check now" is the gesture
+it exists for.
+
+**Slow is not down.** Only a definitive answer changes what you see: a
+listing without the model, a connection refused, a host that never
+answered, a 4xx, or a 503. A listing that times out (Bungalow bounds its
+own probe at five seconds), or a 504 or 502 from a router in front of the
+engine, is *inconclusive*: the banner and the new-chat picker keep their
+current state and the check is retried on the next tick. A check that
+cannot reach *Bungalow itself* — a phone in a dead spot, a proxy hiccup —
+is inconclusive for the same reason: it observed nothing about the model,
+so nothing on screen moves and the next tick tries again. A failed send
+follows the same split: a 504 — or a reply that never came after the host
+was reached — reads "the model was reached but did not answer in time — try
+again", a retry rather than a restart, and does not mark the model
+unavailable; a connection failure, a 404 or a 503 does. A router that
+answers 503 with a `model_not_running` code is read as "not listed", since
+that is what it means.
+
+The new-chat picker lists enabled models the endpoint is serving right now.
+It refetches the list when the screen opens and whenever the tab becomes
+visible again, so a model enabled or started meanwhile appears without a
+reload; a model whose endpoint gave an inconclusive answer keeps whatever
+state it last had (shown, on a first load).
+
+## System prompts
+
+Two places a prompt can live, and one rule about how they relate.
+
+**The library.** *Shared presets* are written by an admin (in the admin
+panel) and offered to everyone; *My prompts* are your own, managed on the
+Settings page. Both are just named texts: a name of up to 80 characters
+and a body of up to 32,000. Each user's library holds at most 100
+prompts, and the shared presets are capped at 100 as well — a 101st is
+refused with a message saying so. That is a bound on how far one library
+can grow, not a quota anyone is expected to reach.
+
+**The snapshot.** When you start a conversation, the picker on the new-chat
+screen offers *None*, the presets, your prompts, and *Write custom…*; once
+anything but *None* is chosen, the full text of the selection shows below
+— and is editable.
+Touching a preset's or a saved prompt's text turns it into a one-off custom
+for this conversation, marked "edited", with a checkbox to save it to My
+prompts under a name. The text showing when you send the first message is
+stored on the conversation verbatim, and sent as the system message on every
+turn from then on.
+
+The stored text is a copy, not a reference. Editing or deleting a library
+entry later changes nothing about a conversation that already used it, and a
+conversation with a prompt keeps showing it: the prompt's name sits beside
+the model's in the header, and at the head of the conversation a button —
+*System prompt — <name>*, or plain *System prompt* for an unnamed custom —
+opens the exact text in a read-only dialog (Escape, a click outside it or
+*Close* dismisses it; on a phone it fills the screen). The transcript
+underneath does not move. **What a
+conversation shows is exactly what its model is sent, for as long as the
+conversation exists.**
+The model is remembered for your next new chat; the prompt is not — every
+new chat starts at *None*, since a system prompt changes how the assistant
+behaves and is something to pick each time rather than inherit from the
+last chat. A system prompt goes to the endpoint like any message and
+counts toward the model's context.
+
+## Attachments
+
+A message can carry up to eight attachments, added in the composer before
+sending (a message may be attachments alone, with no text). Two kinds, told
+apart by the server from the bytes themselves — the file extension and the
+browser's Content-Type are not consulted:
+
+- **Images** — for models an admin has marked vision-capable (`vision: true`
+  on the model's settings row, see [Models](#models-discover-enable-verify));
+  for other models the file picker offers text types only — a hint: a
+  dropped or pasted image is still uploaded, and the server refuses it with
+  a clear message. Every image is re-encoded on the server: EXIF orientation
+  applied, downscaled so its longest side is at most `BUNGALOW_MAX_IMAGE_DIM`
+  pixels (default 2048), metadata dropped. PNG stays PNG and JPEG stays JPEG;
+  the other accepted formats (WebP, AVIF, a GIF's first frame, BMP, TIFF)
+  become PNG, because some engines fail silently on the rarer formats.
+  HEIC/HEIF is not supported — convert to JPEG or PNG first. An image whose
+  header declares more than 25 million pixels is refused (413, naming the
+  limit) before anything is decoded — a 24 MP phone photo fits; downscale
+  larger camera files first.
+- **Plain-text files** — `.txt`, `.md`, source code, `.csv`, `.json`, …:
+  anything that decodes as valid UTF-8. They work with every model, no flag
+  needed: the text is inlined into the message as a fenced block tagged with
+  the filename. A file whose rough token estimate (characters ÷ 4) cannot fit
+  the model's context length minus its output cap is rejected at upload, with
+  the numbers — allowing it would just move the failure to send time.
+
+Anything else is refused (415), and the refusal names what it recognised
+and what to do instead rather than saying "unsupported file type": a PDF
+("paste the text, or export it as .txt or .md"), a Word document ("save as
+.txt or .md, or paste the text"), an Excel workbook ("export a sheet as
+CSV"), a PowerPoint file ("paste the text"), a ZIP archive ("attach the
+files inside"), a UTF-16 text file ("save it as UTF-8 and attach again"),
+HEIC/HEIF as above; any other file with a NUL byte or invalid UTF-8 reads
+"not an image or UTF-8 text file". The recognition reads the file's leading
+bytes — no document parser is involved, and none is planned: PDF and DOCX
+ingestion stay out of scope, because a PDF has to become text or images
+before a model can use it, and every parser added is code reachable by an
+untrusted upload.
+
+In the transcript an image shows as a thumbnail that opens the full image
+in a new tab; a text attachment shows as a chip that opens the stored text
+in a read-only viewer — filename, size and the text itself, shown as plain
+text and not rendered as HTML or markdown, since it is what the model was
+sent. The download link lives inside the viewer.
+
+Each file is capped at `BUNGALOW_MAX_UPLOAD_MB` (default 20). Files are
+stored under the data directory (`data/attachments/<uid>/`, named by a
+server-generated id, not the filename you uploaded) and served back to their
+owner alone — another user's attachment id answers 404 exactly like a missing
+one. Because the chat-completions API is stateless, attachments are
+**re-sent on every later turn** of their conversation (that is how the model
+keeps seeing an image); against a local engine this costs prefill time rather
+than money. One exception: if the conversation's model has since lost its
+`vision` flag (an admin edit), the images already in the history are left
+out of what is sent — a short note takes each one's place — and the reply
+carries a one-line notice saying so, instead of the send failing; new image
+uploads to that conversation are refused as before. Uploads that never make
+it into a sent message are deleted after 24 hours.
+
+Attachments count toward the model's context: a text file at its rough
+estimate (characters ÷ 4), an image at a fixed 1024-token estimate whatever
+its size (real costs vary by engine; the constant keeps an image from being
+treated as free). Besides the upload-time check, **every send re-checks the
+fit**: the conversation as it will be sent — system prompt, history, the new
+message, its attachments — must leave room for the model's output cap (plus
+a small margin) under its context length, otherwise the send is refused with the numbers
+(422) before anything is stored — in the app, as a notice offering
+*Compact* (see [Context and compaction](#context-and-compaction)) — rather
+than relayed as a request the engine would reject with an opaque error.
+
+Image decoding is the one memory-hungry thing the app does: a decode peaks
+at roughly four times the raw pixel buffer, and at most two run at once —
+and at most one per user, so one person's burst of photos queues behind
+itself, not in front of another person's text upload. The shipped
+`compose.yml` sets `mem_limit: 2g` on the container — the operator's knob
+for the app's memory ceiling, derived from the app's baseline plus two
+concurrent decodes at the pixel limit, with margin.
+
+## Context and compaction
+
+Every model has a context length its admin asserted, and a conversation
+grows toward it: the system prompt, every turn so far (with its reasoning,
+on a model that replays it), every attachment re-sent, and the message you
+are typing. A thin **context meter** beside the composer shows how much of
+it is spoken for — a bar and a number, `12.4k / 118k`, from the first reply
+on. Hover (or tap) for the exact figures and where they come from. Room is
+the context length minus what the server holds back for the reply — the
+model's output cap plus a small margin — the very number the server refuses
+a send on, so the meter and the "does not fit" error never disagree. The
+colour nudges: neutral, amber past 80 %, red when the next message would
+not fit — and red says so, in the meter's tooltip and its menu, naming
+Compact as the remedy.
+
+**Where the number comes from.** When the engine reports token usage on a
+reply, the meter shows the engine's own count of that request's prompt —
+ground truth, not a guess (streamed requests ask for it with
+`stream_options.include_usage`, which the endpoint's *Send include_usage*
+setting controls). Whatever was added since — the reply itself and your
+draft — is estimated at four characters per token (images at the fixed
+estimate described under [Attachments](#attachments)), and that part is
+marked `~`. When no count exists — an endpoint that never reports usage,
+messages from before the upgrade, or a conversation that was just
+compacted — the whole figure is an estimate, and the meter says so: it is
+degraded, not hidden. A conversation that no longer fits is refused before
+anything is sent: a notice with the numbers ("this conversation is about N
+tokens with this message, but the model has room for M") and a *Compact*
+action, never a raw upstream error.
+
+**Compact** is manual and always offered, from the meter's `…` menu; it is
+disabled — with the reason shown — while a reply is generating, while the
+model is unavailable, and when there is nothing to compact. It keeps the
+**last two exchanges verbatim** (their reasoning included, on a model that
+replays it) and asks the *same model* to summarise everything before them
+in plain prose — every fact, answer, decision and open thread. From then on
+the model is sent the system prompt (if any) followed by the summary, as
+one system message, then the kept turns; the transcript on screen keeps
+every message, with a divider at the seam — `── ✂ compacted here ── ▸ view
+summary` — that opens the exact summary text, so what the model was told is
+inspectable. While it still fits, a conversation with fewer than three
+exchanges has nothing to compact, and neither does one already compacted
+up to that point. Compacting again later folds the existing summary and
+the turns since into a new summary; the seam moves.
+
+When the conversation is too full for that rule, Compact keeps less. If the
+last two exchanges are so large that a summary could not fit beside them,
+it keeps only the latest exchange; if even that one is too large, it keeps
+none and summarises everything, the latest exchange included. Either way
+Compact says so before running and asks a second time — from the meter's
+menu and from the "does not fit" notice alike — and the seam in the
+transcript shows exactly which messages are now only in the summary. This
+happens only when it has to, never to compact harder on request, so a
+conversation can always be brought back to a size that sends. When no way
+of splitting it would leave room for a summary — a single exchange larger
+than the model's context can hold, or a model whose output cap is too small
+for one — Compact is disabled and says so; nothing is sent. A summary that
+comes back cut off at its budget is refused, and compacting again sends
+the same request: at that point the remedy is a shorter recent exchange, or
+compacting sooner next time.
+
+Three things to know before pressing it. Compaction **spends a
+generation** on the conversation's model, at its lowest reasoning level
+(the summary is machine-to-machine work; a thinking level would spend the
+budget on thinking) with a budget of its own — the model's output cap,
+bounded by what the summarisation request leaves in the window and by what
+the result must leave for the conversation to keep sending: it takes the
+conversation's slot (sends are refused while it runs), shows as
+"Compacting…" with the usual timer on every device, can be cancelled, and
+writes nothing unless it succeeds — a failed or cancelled compaction
+changes nothing. A summary the budget cut off mid-sentence counts as a
+failure too: it would stand in for the covered turns for good, so it is
+refused rather than stored. **Images above the seam are no longer sent** — the
+summary is asked to note that they were there, but the model can no longer
+see them. And the model now knows the older turns through the summary
+alone: precision it would have found in the exact text is gone, which is
+why the two most recent exchanges stay verbatim whenever they can. Nothing compacts
+automatically, by design: it would spend a generation unasked, could fire
+while the model is down, and would silently change what the model knows.
+
+## Settings
+
+The gear at the bottom of the sidebar opens `/settings`:
+
+- **Appearance** — ten colour schemes in three groups. *Light*: *Lavender
+  Light* (the default), *Paper* (neutral), *Tide* (cool, teal) and *Rose*
+  (raspberry). *Dark*: *Lavender Dark*, *Slate* (neutral), *Ember* (warm,
+  amber) and *Forest* (moss green). *High contrast*: *Black & White* and
+  *B&W Inverted* — pure black and white and nothing else, no greys: secondary
+  text is lighter and smaller rather than dimmer, hover and selection are
+  outlines rather than fills, a disabled control is dashed rather than
+  faded, and the context meter's three bands are solid, striped and
+  hollow. Every scheme clears the 4.5:1 text-contrast bar on every text
+  surface, checked by a test rather than by eye. There is no separate light/dark
+  switch; each scheme is complete, native controls included. Clicking a
+  swatch applies it at once and saves it. The logo in the sidebar follows
+  the scheme: its roof takes the scheme's accent, its body a colour each
+  scheme picks to read against its background, and its eyes show the
+  sidebar's surface through — black in B&W Inverted, white in the light
+  schemes — while the tab icon keeps white eyes. A grayscale filter over the
+  fixed-colour mark would not have done: the two brand fills — violet roof,
+  pink body — have near-identical luminance, so desaturating them collapses
+  the mark into one grey shape. The browser tab's icon keeps the brand
+  colours; an icon file gets no access to the page's scheme.
+- **My prompts** — create, rename, edit and delete your own system prompts
+  (up to 100), with a preview of the exact text (see
+  [System prompts](#system-prompts)).
+- **Defaults** — the starting state of the composer's Streaming toggle. An
+  open conversation remembers its own toggle state, so this seeds new
+  chats; flipping the toggle in the composer updates the default as well.
+  Reasoning has no default here: what the control is
+  depends on the model (see [Reasoning presets](#reasoning-presets)), so a
+  new chat starts at the model's own default level.
+- **Admin →** — for admins, the link to the admin panel.
+
+All of it is stored server-side under your user id, so your phone and your
+desktop agree. The colour scheme is additionally cached in the browser and
+applied before the app loads, so the page paints in the right colours from
+the first frame rather than flashing the default. That cache is per browser,
+not per user — on a shared browser the first paint uses whichever scheme was
+applied there last, and the signed-in user's own choice takes over as soon
+as the app has loaded.
+
 ## Privacy boundary
 
 Per-user isolation is enforced at the application layer: every query is
 filtered by the requesting uid, and admins have no route — API or UI — to
-another user's conversations. This does **not** protect against someone with
-shell access to the host reading the SQLite file; true admin-proof privacy
-would require client-side encryption, which is incompatible with the server
-relaying plaintext to an LLM.
+another user's conversations, attachments, or saved prompts. This does
+**not** protect against someone with shell access to the host reading the
+SQLite file or the `attachments/` tree; true admin-proof privacy would
+require client-side encryption, which is incompatible with the server
+relaying plaintext to an LLM. Attachment bytes and system prompts cross that
+boundary exactly like message text: they go to the model endpoint, on every
+turn of the conversation they belong to.
 
-## Administration (API-only until M3)
+**Departed users.** Nothing deletes a removed user's data automatically, and
+there is deliberately no admin purge route — it would be the first admin
+capability touching user content. The procedure is shell access to the host
+with the container stopped, using `sqlite3` against the database file.
+Attachment rows must go explicitly: deleting a message only *unlinks* its
+attachments, it does not remove them. Find the directory first. The server
+derives it from the uid (`uid_segment` in `bungalow/attachments.py`): the uid
+verbatim when it consists of `[A-Za-z0-9._-]` only and is not all dots,
+otherwise the uid's URL-safe base64 without padding. **That rule is not
+injective** — an encoded segment is itself a legal literal uid (`ZsO2bw` is
+both the encoding of `föo` and a safe uid in its own right), so a directory
+derived by hand can belong to a remaining user. Do not derive and `rm`
+blind: read the directory off the departed uid's own `stored_path` rows,
+check that no other uid's rows point into it, and only then delete rows and
+files:
 
-There is no admin UI yet — the admin panel ships in M3. Until then, endpoints
-and models are managed by calling the admin API directly; this section is
-where the app's *"No endpoints yet — configure via the admin API (see
-README)"* empty state points.
+```sh
+# 1. the directory: every row reads attachments/<dir>/<id>.<ext>
+sqlite3 data/bungalow.db "SELECT DISTINCT stored_path FROM attachments WHERE user_uid = '<uid>'"
+# 2. must return '<uid>' alone (or nothing) — another uid here means leave the directory
+sqlite3 data/bungalow.db "SELECT DISTINCT user_uid FROM attachments WHERE stored_path GLOB 'attachments/<dir>/*'"
+# 3. rows, then files
+sqlite3 data/bungalow.db "PRAGMA foreign_keys = ON;
+  DELETE FROM attachments WHERE user_uid = '<uid>';
+  DELETE FROM conversations WHERE user_uid = '<uid>';
+  DELETE FROM prompts WHERE owner_uid = '<uid>';
+  DELETE FROM user_settings WHERE uid = '<uid>';
+  DELETE FROM users WHERE uid = '<uid>';"
+rm -r data/attachments/<dir>
+```
 
-Every `/api/admin/*` route requires an admin identity (403 otherwise), and —
-like all mutating routes — the request must carry
-`Content-Type: application/json` (415 without it, bodyless DELETEs included).
-The examples assume the single-user quickstart (`BUNGALOW_SINGLE_USER=me`),
-where every request is admin. In header mode, run them on the host against
-the loopback bind and supply the identity headers yourself
-(`-H 'X-Forwarded-User: <uid>' -H 'X-Forwarded-Groups: admins'`) — that this
-works is exactly why the bind must stay unreachable from anything you don't
-trust (hard requirement 2 above).
+A user with no `stored_path` rows has no files to remove; an empty leftover
+directory derived by the rule above still gets step 2 before the `rm`.
+Messages cascade from their conversation; the `PRAGMA` is required because
+the `sqlite3` shell starts with foreign keys off, and without it the cascade
+does not fire. The user's own prompts and settings rows do not cascade from
+`users` either — hence the two explicit deletes. Shared presets have no
+owner and are untouched.
 
-### 1. Create an endpoint
+## Administration
+
+Admins — members of `BUNGALOW_ADMIN_GROUP`, or uids listed in
+`BUNGALOW_ADMIN_USERS`; every request in single-user mode — get an admin
+panel at `/admin`: the gear in the sidebar, then *Admin →*, or the URL
+directly. The panel manages the three things admins manage — endpoints,
+per-model settings, and shared system-prompt presets — and nothing else.
+Every `/api/admin/*` route requires an admin identity (403 otherwise)
+however it is called; the panel is a convenience, not the gate.
+
+### Endpoints
 
 An endpoint is any OpenAI-compatible `/v1` API — vLLM, llama.cpp, a local
-router, a commercial API. `base_url` is stored **without** the `/v1` suffix:
+router, a commercial API. `/admin` lists them and has the create form:
+
+- **name** and **base URL** — stored **without** the `/v1` suffix
+  (`http://llm-host:8000`, not `…:8000/v1`).
+- **API key** (optional) — sent upstream as a bearer token. It is stored in
+  the database and never shown again: the edit form shows a mask, leaving
+  the field alone keeps the stored key, and clearing it removes the key.
+- **Output cap parameter** — the name the output-token cap is sent under.
+  Default `max_tokens`; set `max_completion_tokens` for endpoints that reject
+  the deprecated name. The field is free text — an endpoint may take a name
+  that is neither — with the two known names offered as chips under it that
+  fill it on click. The [configuration wizard](#the-configuration-wizard)
+  measures which name the endpoint actually honours and flags this field
+  when the two disagree.
+- **Send include_usage** — whether streamed requests ask the engine for a
+  token-usage block (`stream_options.include_usage`). On by default, as an
+  off-switch for shims that reject the field. With it on, every chat send
+  asks, and the engine's own prompt count on the reply is what the
+  [context meter](#context-and-compaction) shows; with it off — or against
+  an engine that ignores the request — the meter falls back to an estimate.
+  The wizard's streaming step asks regardless, and flags this field when
+  what came back disagrees with it.
+
+Nothing about reasoning lives on the endpoint. How to ask a model to think
+— and whether it can be asked at all — is configured per model (below),
+because one endpoint routinely serves models with different conventions,
+and a fragment that is right for one of them is silently ignored by the
+next.
+
+Deleting an endpoint is refused (409) while conversations still pin it —
+their pin must keep resolving. Opening an endpoint (`/admin/endpoints/<id>`)
+shows its fields for editing plus the model table.
+
+### Models: discover, enable, verify
+
+Bungalow makes one universal assumption about model metadata: the endpoint
+lists its models under `/v1/models`. The standard listing carries nothing
+else — no context length, no modalities, no word on reasoning — so a
+discovered model stays invisible to users until an admin fills in its
+settings row.
+
+The endpoint page's model table is the **discovery merge**: the union of
+what the endpoint lists right now and models that already have a settings
+row, each badged **new** (listed, not yet configured — disabled and
+invisible), **ok** (listed and configured), or **not listed** (configured but
+absent from the listing right now — the row is kept, never auto-deleted;
+disappearing is often temporary, and the conversations pinned to it wait it
+out). Removing a row is an explicit action on the table.
+
+Enabling a model is a short form. The normal path to a filled row is the
+[configuration wizard](#the-configuration-wizard); the form stands on its
+own for an endpoint that is down or metered:
+
+- **Context length** — mandatory. The listing does not say, so you assert it,
+  and Bungalow treats the number as a claim: the wizard reports it as such,
+  and the separate *Measure context length* action beside the field
+  ([below](#measuring-the-context-length)) can measure it on request and
+  propose a number for you to confirm. It bounds what a conversation may
+  send and what a text attachment may be.
+- **Vision** — the model accepts image content parts *and acts on them*. Off
+  by default; it is what unlocks image attachments in conversations pinned
+  to this model (see [Attachments](#attachments)). The wizard measures it:
+  some engines accept an image without error and then answer from thin air,
+  so "accepted" is not the test — "answered correctly" is.
+- **Max output tokens** — the most a reply may run to, reasoning included.
+  One number: it is both the ceiling on a reply and what every send holds
+  back from the context, so the meter's room and the server's fit check are
+  the same line and an admitted send always gets its whole cap. Blank means
+  a quarter of the context length, between 1,024 and 16,384 and never more
+  than half the window; it may be set to at most half the context length.
+  Users never see the number.
+- **Display name** — optional, shown in the picker instead of the model id.
+- **Reasoning** — a [preset](#reasoning-presets), the wizard's proposal, or
+  a hand-edited configuration. This decides which control — if any — the
+  composer shows for the model, and whether its stored reasoning is replayed
+  to it on later turns.
+
+Each configured model carries a badge saying how much of its row has been
+measured rather than typed:
+
+- **verified** — the row's measurable fields (the reasoning shape, levels
+  and fragments, the replay flag, vision) equal what the wizard last
+  measured on this model, and the run measured all of them. The default
+  level is not compared: it is a preference the wizard proposes and you
+  may override, not a capability it discovered; a row whose default differs
+  from the proposal stays verified.
+- **partial** — the same, except that the run could not measure something;
+  the badge lists what (typically *replay*, when a model produced no
+  reasoning on the first turn, so there was nothing to replay).
+- **unverified** — no run yet, a run that ended without a proposal, or a
+  row that differs from the last proposal: an edit to a measured field, a
+  preset applied over the proposal, a row that came through the upgrade
+  migration, or a re-run that disagreed with what is stored. Nothing is
+  written to clear the badge; it is computed from the row and the last run
+  every time the row is read.
+
+Context length and the output cap are outside the badge — they are
+admin assertions the wizard does not check (the context length has its own
+opt-in measurement, [below](#measuring-the-context-length), whose result is
+still yours to confirm), and editing them changes nothing about it; so is
+the default level, as above.
+
+The model then appears in the new-chat picker — while the endpoint lists
+it. A model that is enabled but currently down is left out of the picker
+rather than shown greyed; a conversation already pinned to it still opens,
+shows the unavailable banner and continues when the model returns. A
+listing that times out, or a 504 or 502 from a router in front of the
+engine, hides nothing: the picker keeps each model's last known state until
+a definitive answer arrives (see [Availability](#availability)).
+Enabling a model the endpoint does not list at the moment is allowed — it
+goes live when the model appears.
+
+### Reasoning presets
+
+Engines and chat templates disagree about how a model is asked to think —
+some take a true on/off switch, some take an effort level and cannot be
+turned off, some think on their own terms whatever the request says, and a
+wrong request key is *silently ignored* rather than refused. So the request
+side is per-model configuration, in one fixed shape:
+
+- **shape** — `switch`, `dial` or `none`.
+- **levels** — the ordered level ids (`off`/`on` for a switch; for a dial
+  the effort names the model takes, such as `low`, `medium`, `high`; a
+  `none` model has exactly one level, named `on` or `off`).
+- **default** — the level a new conversation starts at. A preference, not
+  a measurement: the wizard proposes one, and a row whose default differs
+  from the proposal keeps its verified badge.
+- **fragments** — one JSON object per level, merged into the outgoing
+  request body when that level is sent (fragment keys win over the rest of
+  the body, EXCEPT the structural ones — `model`, `messages`, `stream`,
+  `stream_options`, `n` and the two output-cap names are refused with a 422,
+  since a fragment overriding those would silently send a different model,
+  different messages or an uncapped request). A switch carries both an off
+  and an on fragment, because templates default either way.
+- **replay prior reasoning** — whether the model's own earlier reasoning is
+  sent back to it with the history (next section).
+
+The shape decides what the composer shows for the model:
+
+| shape | composer | meaning |
+|---|---|---|
+| `switch` | a **Reasoning** checkbox | the model has a working off form: reasoning can be turned off and on per message |
+| `dial` | a **Reasoning effort** select | the model takes an effort level but has no off — every message reasons at some level |
+| `none` | nothing | one fixed request every time; the model reasons on its own terms, or not at all |
+
+A checkbox that cannot turn reasoning off would be a lie, which is why a
+`none` model shows no control and why a model with a working off form is a
+`switch` rather than `none`.
+
+Five presets fill the form in one click; the values are copied in,
+inspectable and editable afterwards — the result is what is stored, not a
+reference to the preset:
+
+- **Switch — `enable_thinking`** — the `chat_template_kwargs` convention of
+  vLLM/SGLang templates: off `{"chat_template_kwargs": {"enable_thinking":
+  false}}`, on the same with `true`; default off.
+- **Dial — `reasoning_effort`** — the OpenAI-style field, sent top-level:
+  `low`, `medium`, `high`, each as `{"reasoning_effort": "<level>"}`; default
+  `medium`; no replay.
+- **Dial + replay prior reasoning** — the same dial, default `medium`, with
+  replay on, for the templates that render prior reasoning back into the
+  prompt and stop thinking without it.
+- **Always on** — `none`, one level named `on`, fragment `{}`: the model
+  reasons by default and nothing is sent to change that.
+- **No reasoning** — `none`, one level named `off`, fragment `{}`: the model
+  does not reason and nothing is sent to ask. Both `none` presets send an
+  empty fragment on purpose — strict endpoints reject unrecognised
+  arguments, so no key goes out that the model was not seen to accept.
+- **Custom** — not a preset but the same form, hand-edited: any fragment
+  JSON per level, for a convention the catalogue does not cover.
+
+The form validates the configuration the way the server does (422
+otherwise): the default must be one of the levels, every level needs an
+object fragment, a `switch` is exactly `off` and `on`, a `none` has exactly
+one level, a `dial` at least two. There is no endpoint-level default and no
+inheritance — every inherit-versus-explicit ambiguity so far has produced
+a silent wrong behaviour — and no bulk apply: a preset is picked per model,
+on the row's form. One click that overwrites every row's hand edits and
+un-badges them all is the wrong tool for a page whose point is per-model
+verification, and the wizard makes filling a row a one-click job anyway.
+
+The response side needs no configuration: `reasoning_content` / `reasoning`
+fields and inline `<think>` blocks are parsed wherever they appear.
+
+### Replaying prior reasoning
+
+The chat-completions API is stateless, so Bungalow resends the
+conversation on every turn, and by default it resends **content only**: a
+model's earlier reasoning is stored and shown, not sent back. That is the
+right call for most models, and the wrong one for some.
+
+Some chat templates render an assistant turn's `reasoning_content` back
+into the prompt, and a model trained on that format treats a history
+without it as a run of "no reasoning" examples: on such a model, reasoning
+stops at the second turn of every conversation and stays stopped, and
+replaying every stored trace keeps it alive on every turn,
+deterministically. Other models are unaffected either way, and on at least
+one the replay is harmful — its traces shrank to a third of their
+content-only length. Which of the three a model is does not follow from its
+engine or template family; the wizard measures it, and the **replay prior
+reasoning** flag on the row records the answer.
+
+With the flag on, every stored assistant turn that has reasoning is sent
+with its trace as `reasoning_content`, and the send-time fit check counts
+those characters toward the context — traces are often longer than answers.
+Expect a replaying model's traces to shorten over a conversation; that is a
+property of replay, not a fault. Changing the effort level mid-conversation
+on a replaying model is honoured for new turns.
+
+### The configuration wizard
+
+A settings row is a set of claims about a model. **Run configuration
+wizard**, per model on the endpoint page, turns the measurable ones into
+observed facts and *proposes* the row: the reasoning configuration, the
+replay flag and vision come from measurement; the context length and the
+output cap are carried over from the existing row (or the defaults, for a
+model with no row yet) and stay yours to assert. The wizard writes nothing
+to the row itself — **Use proposal** fills the form, and you save; once
+that save succeeds the report closes and the page scrolls back to the
+model's row in the table, so you land where you started rather than inside
+the report. Any listed model can be run, with or without a settings row.
+
+It runs on click — nothing schedules it — and it is a one-time job per
+model: about 45 requests, each capped at 1024 output tokens and bounded at
+120 seconds, so a slow local model takes **4–8 minutes**. While it runs, a
+panel over the page lists the steps and ticks each one off as it finishes,
+beside an elapsed clock; the report and the proposal arrive with the run.
+The panel is not a modal: the rest of the page stays usable behind it, and
+hiding it — Escape, its × or the browser's Back — keeps the run going. The
+model's row then reads *Running…*, and once the run lands, *Report ready*;
+either opens the panel again, and nothing pops up on its own. Leaving the
+page does not lose the run either: come back and the row still reads
+*Running…* — or *Report ready* if it landed while you were away — until
+you have looked at the report, after which it reads *Report*. That one
+button is the row's whole status: once a report exists it opens the
+report, and a new run starts from the report's *Run again*. *Use proposal*
+closes the report and takes you to the form. A
+metered endpoint **spends real tokens** — the page
+states a rough cost before you confirm. Every measured condition is sent
+twice, because the first request after a change of context differs from a
+warm repeat on most engines; judgements use the warm value, and they are
+about presence, absence and ordering, not exact lengths, which vary between
+identical requests.
+
+The seven steps, in a fixed order, each `pass`, `fail`, `info`, `skipped`
+or `inconclusive` with a one-line detail and its data:
+
+1. **reachability** — the endpoint answers `/v1/models` and the model is
+   listed. On failure the remaining steps are skipped and nothing is
+   proposed; an existing row is untouched.
+2. **cap parameter** — a prompt that must exceed ten tokens under a
+   ten-token cap, once via `max_tokens` and once via
+   `max_completion_tokens`. A name is *honoured* when the reply is cut at
+   the cap; "accepted without error" proves nothing, since engines ignore
+   unknown keys. Every later request uses the honoured name, and the report
+   flags the endpoint's *Output cap parameter* when it is the other one.
+   Both names rejected ends the run here, report only.
+3. **streaming and usage** — a streamed request asking for a usage block,
+   whatever the endpoint's *Send include_usage* says: whether usage arrived
+   is reported, and the endpoint field is flagged when they disagree.
+4. **reasoning shape** — a two-digit multiplication sent plain, with the
+   switch off form, with the switch on form, and with the effort dial at
+   each of `low`, `medium`, `high`, each twice. Every form's warm result is
+   *absent*, *present*, *saturated* (cut at the cap), *rejected* (the
+   engine refused it — expected from a strict endpoint, and listed),
+   *timed out*, or *error* (a transport failure, kept apart from a refusal
+   so a dead engine is not read as a strict one); those three are excluded
+   from the proposal. The classification is an ordered list, first match wins:
+   nothing reasoned
+   under any form → **No reasoning**; the off form yields no reasoning
+   while some form does → **switch** (a measured off wins even when the
+   effort levels also show a gradient; the default is `on` when the plain
+   request reasoned, else `off`); no off, and `high` reasons at least
+   1.5× longer than `low` on both repeats → **dial** (the default is the
+   level closest to what the plain request did, shown beside the lengths
+   so you can override); everything reasons with no ordering → **Always
+   on**; anything else → *unclassified*, the full matrix in the report and
+   a preset or the form for you. A level pair that saturates is retried
+   once at double the cap; a pair that still saturates leaves the dial
+   marked *unconfirmed* rather than written as always-on.
+5. **vision** — a solid red and a solid blue 256×256 image, "In one word,
+   what colour is this image?", sent under the reasoning form step 4
+   proposed. Vision is proposed when both answers name the right colour,
+   and not otherwise: at least one engine accepts a tiny image, adds no
+   image tokens to the prompt, and guesses. A rejection of either image is
+   vision off, with the error in the report; a timeout or transport error
+   leaves vision unmeasured, and the badge reads *partial*.
+6. **replay** — for a model that reasons: six turns of six different
+   trivial questions, once with content-only history and once with every
+   prior trace replayed, each series twice, compared turn by turn.
+   Reasoning that dies without replay proposes the flag on; reasoning that
+   shrinks with it proposes off and says *harmful*; no difference proposes
+   off. A model that produced no reasoning on the first turn makes replay
+   *not measurable* — off, and the row's badge reads *partial* with
+   *replay* listed. Both series are in the report as the evidence.
+7. **context length** — reported as *asserted, not tested* (verifying it
+   means sending a full window, which the wizard does not do on its own)
+   with the room a conversation gets after the output cap and its margin; "not
+   yet asserted" for a row-less model. The opt-in measurement is the
+   separate action below.
+
+Endpoint-level fields — the cap parameter's name and *Send include_usage*
+— are **reported, not written**: a mismatch is a flag in the report with a
+link to the endpoint form. The report is shown on the model page and kept
+with the model, so the badge keeps meaning "the row equals what was last
+measured" until the next run; re-running is one click. The report quotes
+nothing the model said — details describe outcomes and lengths — and
+nothing from the model reaches the server log.
+
+### Measuring the context length
+
+**Measure context length**, beside the *Context length* field in the
+model form, is the one action that can put a full-window prompt through
+the model — which is why it is its own button rather than a wizard step,
+and asks for a second click: the button turns into a confirmation with the
+cost, *Measure now* / *Cancel*.
+
+The measurement runs in the same kind of panel as the wizard — hide it and
+it keeps going, the button beside the field reads *Measuring…*, then
+*Result ready* until you look, then *Result*, and opens the panel in every
+state; *Measure again* in the panel asks the same question and starts a new
+run. Clicking a row's *Edit* again closes its form when nothing was
+changed; an edited form keeps its *Cancel*.
+
+What it sends: a prompt that opens with a secret word, pads itself with
+filler to the size under test, and ends by asking for the secret word
+alone, with the reply capped at about a thousand tokens — small beside the
+prompt, but room enough for a model that thinks before answering. Reasoning
+is switched OFF for the measurement where the model has an off setting: the
+window belongs to the engine, not to the setting, and a model that spends
+the reply budget thinking never gets to the word. Sizes descend from about
+a million tokens, halving each time, until the engine accepts one; then a
+short bisection between the last rejection and the first acceptance
+narrows the answer. Rejections are practically free on an engine that
+checks the length before scheduling the request (vLLM does: a rejection
+answers in a fraction of a second, an acceptance takes the whole prefill)
+— so **the cost of a run is a single full prefill, the first accepted
+prompt.** On a metered endpoint
+that prefill costs money; on a shared local engine it occupies the model
+for as long as a full-window prompt takes to process. The page says so
+before *Measure now*.
+
+Four rules keep the answer honest. **The engine's own statement wins.**
+Most engines refuse an over-long prompt with a message naming the window
+("maximum context length is N tokens"); when the run has seen one, the first
+prompt the engine took at half that size or more settles it — the proposal
+is the stated N, marked as the engine's own — and the secret word then only
+says something about recall (below). On a long-context model the word can
+stop coming back well before the engine's real limit — on one 262k-token
+model tested, from about 150k tokens while 200k-token prompts were taken —
+so a needle alone would propose a window far too small. Without a stated
+limit, a reply that
+finished without the secret word counts as *truncated*: an engine that
+silently drops the head of an over-long prompt answers the very first probe
+with a 200 and would otherwise be measured at a million tokens, so such a
+size is treated as too large, and a run in which every accepted size was
+truncated is inconclusive; the result carries a note that the missing word
+may equally be the model's recall fading, which it cannot tell apart. (The
+word is matched whatever case the model echoes it in, and a reply that
+simply ran out of its cap is not read as a dropped head — that says nothing
+about the size, so the run stops and says so.) A
+**timeout is inconclusive, not "too large"**: a probe that does not answer
+— a 504 from a router in front of the engine, or the app's own ten-minute
+bound on one probe — says nothing about the window, so the run stops there
+and proposes nothing rather than guessing lower. And when no limit was stated, the
+proposal is the engine's own count of the largest accepted prompt
+(`usage.prompt_tokens`), falling back to the nominal size, marked as an
+estimate, when the engine reports no usage.
+
+The result lists every probe — size, outcome, seconds — and, when there
+is one, the proposal: *Engine accepted N tokens — Use N*, or *The engine states an
+N-token maximum — Use N* when its rejection named the window. **Use N** fills
+the field; nothing is written to the model until you save, and a run that
+ends inconclusive (timed out, truncated, an upstream error, or the smallest
+size refused) says why and offers no number. The result itself is kept
+(one per model, replaced by the next run), so leaving the page and coming
+back finds *Measuring…* still ticking, or *Result ready* until you open it. The whole run is bounded at
+twenty minutes and may take that long on a slow model — the page shows an
+elapsed clock — and a wizard run or another measurement in flight for the
+same model is refused (409) rather than doubled up, in either direction: a
+wizard started from a second tab while a measurement runs is refused the
+same way. The measurement writes
+nothing to the model's row or to the wizard's stored run; like the
+wizard's proposal, it is confirmed through the form.
+
+### Upgrading from 0.1.0
+
+The upgrade migration (see the [changelog](CHANGELOG.md)) maps every
+existing model row onto the new shape
+rather than resetting it: a row whose fragments used `enable_thinking`
+becomes the *Switch* preset with default `off` (the old toggle's starting
+state); one that used `reasoning_effort` becomes the *Dial* preset, with
+the old ON fragment's level as the default when it is one of
+`low`/`medium`/`high`; anything else — the inert `{}` pair included —
+becomes *Always on*. Mapped rows stay enabled, so no conversation is
+blocked, and each keeps a record of its pre-upgrade fragments. Every mapped
+row is badged **unverified** until the wizard has run on it: the mapping
+preserves the old behaviour, it does not measure anything, so plan on one
+wizard run per model. Open conversations resume at their model's default
+level (a remembered on/off carries over on switch rows; a remembered state
+a reclassified model no longer has falls back to the default with a
+one-time notice). The per-user reasoning default is gone from Settings —
+a default cannot mean the same thing across shapes.
+
+The [context meter](#context-and-compaction)'s migration (007) is additive:
+a nullable per-message token count and three nullable compaction fields on
+the conversation, no row rewritten. Messages from before the upgrade carry
+no count, so an existing conversation's meter starts as an estimate and
+switches to the engine's own count at the first new reply. The verified
+badges are re-derived on every read, so a row that read *unverified* only
+because its default level differed from the wizard's proposal now reads
+*verified*.
+
+### Shared presets
+
+System prompts every user sees under *Presets* in the new-chat picker are
+written here. They have no owner; users' own prompts live on their Settings
+page and admins have no route to them. Editing or deleting a preset changes
+no conversation that already used it — each holds its own copy (see
+[System prompts](#system-prompts)).
+
+### Headless: the admin API
+
+Everything the panel does is a call to `/api/admin/*`, usable from a script
+or `curl`. Two things to know first. Like every mutating route except the
+browser's multipart attachment upload, the request must carry
+`Content-Type: application/json` (415 without it, bodyless DELETEs
+included), and its body must fit `BUNGALOW_MAX_BODY_KB` (413 above it —
+see [Configuration](#configuration)). And in header mode you supply the
+identity yourself, on the host
+against the loopback bind (`-H 'X-Forwarded-User: <uid>' -H
+'X-Forwarded-Groups: admins'`, plus `-H 'X-Bungalow-Proxy-Secret: <value>'`
+when the secret is set) — that this works is exactly why the bind
+must stay unreachable from anything you don't trust (hard requirement 2
+above). The examples assume the single-user quickstart
+(`BUNGALOW_SINGLE_USER=me`), where every request is admin.
+
+Create an endpoint — the response carries the generated `id`, called `$EP`
+below; the optional fields are `api_key`, `output_cap_param` and
+`send_include_usage`:
 
 ```sh
 curl -sS -X POST http://localhost:8080/api/admin/endpoints \
@@ -115,80 +964,107 @@ curl -sS -X POST http://localhost:8080/api/admin/endpoints \
   -d '{"name": "local-llm", "base_url": "http://llm-host:8000"}'
 ```
 
-The response carries the generated endpoint `id` — the examples below call it
-`$EP`. Optional fields: `api_key` (sent upstream as a bearer token; stored in
-the database, masked in every API response) and `output_cap_param` (default
-`max_tokens`; set `max_completion_tokens` for endpoints that reject the
-deprecated name), plus the reasoning fragments below.
-
-### 2. Discover models
+Discover — the endpoint plus `reachable` and the `models` array of the
+discovery merge, with each model's `status` (`new` / `ok` / `not_listed`),
+its settings row when it has one, and the row's `verified` badge
+(`{status, unmeasured, ran_at}`):
 
 ```sh
 curl -sS http://localhost:8080/api/admin/endpoints/$EP
 ```
 
-returns the endpoint plus `reachable` and a `models` array — the union of
-what the endpoint currently lists under `/v1/models` and models that already
-have settings rows. Per-model `status`: `new` (listed, not yet configured —
-disabled and invisible to users), `ok` (listed and configured), `not_listed`
-(configured but currently absent from the listing — the settings row is kept,
-not auto-deleted; disappearing is often temporary).
+Run the wizard first, if the endpoint is up — `POST
+/api/admin/endpoints/$EP/models/my-model/wizard` (an empty JSON body is
+fine; no settings row is needed) returns `{ran_at, report, proposed,
+unmeasured}`: `report` is `{steps: [{id, status, detail, data}],
+endpoint_flags}` with the seven step ids in the order above, `proposed` is
+the five reasoning fields plus `vision` (or `null` when the run ended before
+a proposal), and the run is stored so the badge can be derived from it. The
+call answers 409 `already_running` while another wizard run or a context
+measurement is in flight for the same model — the two share one slot per
+model, so neither doubles the load on the engine. Expect the call to take
+minutes on a local model:
 
-### 3. Enable a model
+```sh
+curl -sS -X POST http://localhost:8080/api/admin/endpoints/$EP/models/my-model/wizard \
+  -H 'Content-Type: application/json' -d '{}'
+```
 
-A discovered model stays invisible until an admin writes its settings row
-with `enabled: true`. `context_length` is **mandatory** — the standard
-`/v1/models` schema carries no metadata, so you assert it (a claim, not a
-tested fact):
+Measure the context length, for a number rather than a guess — `POST
+/api/admin/endpoints/$EP/models/my-model/measure-context` (an empty JSON
+body; no settings row needed) runs the descending probe described under
+[Measuring the context length](#measuring-the-context-length) and returns
+`{ran_at, proposed_context_length, source, inconclusive, largest_accepted,
+engine_hint, note, steps}`: `source` is `"engine"` when the engine stated
+its own limit in a rejection and a later probe reached at least half of
+it, `"usage"` when the proposal is the engine's own prompt count,
+`"estimate"` when it is the nominal size, `null` when there is no
+proposal; `steps` is `[{tokens, outcome, detail, seconds, prompt_tokens}]`
+with `outcome` one of `accepted`, `rejected`, `truncated`, `timed out`,
+`error`; `engine_hint` is the limit the engine named in a rejection, when
+it named one; `note` explains a proposal worth a caveat. The result is
+stored per model (the admin page restores it); the model row is not
+written — pass the
+proposal into the `PUT` below yourself — answers 409 `already_running`
+while a wizard run or another measurement is in flight for the model (and
+refuses a wizard asked for meanwhile, the same way), and can take up to
+twenty minutes:
+
+```sh
+curl -sS -X POST http://localhost:8080/api/admin/endpoints/$EP/models/my-model/measure-context \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+Enable a model — `context_length` is mandatory; the optional fields are
+`vision`, `max_output_tokens` (at most half of `context_length`: the send
+path reserves it out of the context on every send; omitted, it is a quarter
+of the context length, at most 16384 and at least 1024),
+`display_name`, and the five reasoning fields
+— `reasoning_shape`, `reasoning_levels`, `reasoning_default`,
+`reasoning_fragments`, `resend_reasoning` — which default to the *Always
+on* values when omitted. Pass the wizard's `proposed` object through, or
+one preset's `values` from `GET /api/admin/reasoning-presets`, or write
+them by hand (validated as in the panel → 422):
 
 ```sh
 curl -sS -X PUT http://localhost:8080/api/admin/endpoints/$EP/models/my-model \
   -H 'Content-Type: application/json' \
-  -d '{"enabled": true, "context_length": 32768}'
-```
-
-Optional fields (with defaults): `vision` (false), `max_output_tokens`
-(4096), `extended_max_output_tokens` (16384 — the "Allow longer responses"
-cap), `display_name` (null), and per-model reasoning-fragment overrides
-(below). The model now appears in the new-chat picker. Enabling a model the
-endpoint doesn't currently list is allowed — it goes live when the model
-appears.
-
-### Reasoning fragments
-
-The composer's Reasoning toggle has no universal wire form across engines, so
-it is configuration: two JSON-object fragments per endpoint —
-`reasoning_on_json` and `reasoning_off_json` — merged into the outgoing
-request body when the toggle is on resp. off. Both default to `{}`, which
-leaves the toggle inert: strict endpoints (OpenAI among them) reject
-unrecognized arguments, so nothing extra is sent until you configure it. For
-vLLM / llama.cpp:
-
-```sh
-curl -sS -X PUT http://localhost:8080/api/admin/endpoints/$EP \
-  -H 'Content-Type: application/json' \
   -d '{
-    "name": "local-llm", "base_url": "http://llm-host:8000",
-    "reasoning_on_json":  "{\"chat_template_kwargs\": {\"enable_thinking\": true}}",
-    "reasoning_off_json": "{\"chat_template_kwargs\": {\"enable_thinking\": false}}"
+    "enabled": true, "context_length": 32768,
+    "reasoning_shape": "switch",
+    "reasoning_levels": ["off", "on"],
+    "reasoning_default": "off",
+    "reasoning_fragments": {
+      "off": {"chat_template_kwargs": {"enable_thinking": false}},
+      "on":  {"chat_template_kwargs": {"enable_thinking": true}}
+    },
+    "resend_reasoning": false
   }'
 ```
 
-Two things to note: the fragments are JSON *strings containing* JSON objects,
-and `PUT` replaces all mutable fields — omitted fragments reset to `{}`
-(`api_key` is the one keep-on-omit exception: omitted or `null` keeps the
-stored key, `""` clears it). The same two fields on a model-settings row
-override the endpoint's; `null` — their default — inherits. The response side
-needs no configuration: `reasoning_content` / `reasoning` fields and inline
-`<think>` blocks are parsed wherever they appear.
+A model id containing `/` (HF-style `org/name`, as vLLM lists them) goes in
+the path as-is or percent-encoded (`org%2Fname`); both reach the route.
+`PUT` replaces all mutable fields of the row.
 
-### Everything else
+The preset ids of `GET /api/admin/reasoning-presets` are
+`switch_enable_thinking`, `dial_reasoning_effort`,
+`dial_reasoning_effort_replay`, `always_on` and `no_reasoning`; each
+entry's `values` is a ready-made set of the five reasoning fields for the
+`PUT` above. There is no bulk-apply route — one `PUT` per model.
 
-`GET /api/admin/endpoints` lists all endpoints (keys masked);
-`DELETE /api/admin/endpoints/$EP` removes one (409 while conversations still
-pin it); `DELETE /api/admin/endpoints/$EP/models/{model}` removes a settings
-row — the explicit admin action, and short of deleting the endpoint the only
-thing that removes one.
+The rest: `GET /api/admin/endpoints` lists endpoints (keys masked); `PUT
+/api/admin/endpoints/$EP` updates one (`name`, `base_url`,
+`output_cap_param`, `send_include_usage`; `api_key` is the one keep-on-omit
+field — omitted or `null` keeps the stored key, `""` clears it); `DELETE
+/api/admin/endpoints/$EP` removes one (409 while conversations pin it);
+`DELETE /api/admin/endpoints/$EP/models/{model}` removes a settings row
+(the wizard's stored run stays, so a re-created row that matches it is
+verified at once); `/api/admin/prompts` (`GET`, `POST`, `PUT /{id}`,
+`DELETE /{id}`) manages the shared presets (at most 100) with `{name,
+body}` payloads. The user-facing halves follow the same shape:
+`/api/prompts` for a user's own prompts and `/api/settings` (`GET`, and
+`PUT` of the full document — `color_scheme`, `default_streaming`) for the
+Settings page.
 
 ## Configuration
 
@@ -197,7 +1073,7 @@ database, never in this repo.
 
 | var | default | purpose |
 |---|---|---|
-| `BUNGALOW_DATA_DIR` | `/data` (falls back to `./data` off-container) | SQLite database directory |
+| `BUNGALOW_DATA_DIR` | `/data` (falls back to `./data` off-container) | SQLite database + the `attachments/` tree |
 | `BUNGALOW_UID_HEADER` | `X-Forwarded-User` | stable user id — **all data is keyed on this** |
 | `BUNGALOW_USERNAME_HEADER` | `X-Forwarded-Preferred-Username` | display name only |
 | `BUNGALOW_GROUPS_HEADER` | `X-Forwarded-Groups` | group membership |
@@ -205,21 +1081,37 @@ database, never in this repo.
 | `BUNGALOW_ADMIN_GROUP` | `admins` | group conferring admin; empty means no group does |
 | `BUNGALOW_ADMIN_USERS` | *(empty)* | comma-separated uid fallback for proxies that forward no groups |
 | `BUNGALOW_SINGLE_USER` | *(unset)* | single-user mode: bypass header auth entirely; this user is admin |
+| `BUNGALOW_PROXY_SECRET` | *(empty = off)* | proxy shared secret; see the hard deployment requirements under [Reverse-proxy auth](#reverse-proxy-auth) |
+| `BUNGALOW_PROXY_SECRET_HEADER` | `X-Bungalow-Proxy-Secret` | the header the proxy sends it in |
 | `BUNGALOW_UPSTREAM_TIMEOUT_S` | `0` | idle-gap timeout between streamed chunks; `0` disables it (Cancel is the escape) |
+| `BUNGALOW_MAX_UPLOAD_MB` | `20` | per-attachment byte cap; a larger upload is rejected (413) |
+| `BUNGALOW_MAX_IMAGE_DIM` | `2048` | longest side, in pixels, an uploaded image is downscaled to |
+| `BUNGALOW_MAX_BODY_KB` | `256` | cap on every request body other than an attachment upload (those have `BUNGALOW_MAX_UPLOAD_MB`); a larger body is refused (413) |
 
 The shipped `compose.yml` binds `127.0.0.1:8080` — loopback by default, because a
 bare `docker compose up` must never publish an auth-less port on every interface.
-Deployment-specific settings (real port, network, header names) belong in an
-uncommitted `compose.override.yml`.
+It also sets `mem_limit: 2g` on the container (see [Attachments](#attachments)
+for the derivation) and `restart: unless-stopped`, so a container the kernel
+kills at that limit comes back on its own instead of leaving the deployment
+without the app until someone notices — an explicit `docker compose stop`
+still holds. Deployment-specific settings (real port, network, header names,
+a different memory limit) belong in an uncommitted `compose.override.yml`.
 
 ## Development
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-.venv/bin/python -m pytest tests -q
-.venv/bin/uvicorn --factory bungalow.main:create_app --port 8080   # backend
-cd web && npm install && npm run dev                               # frontend, proxies /api
+.venv/bin/python -m ruff check . && .venv/bin/python -m pytest tests -q   # backend lint + tests
+.venv/bin/uvicorn --factory bungalow.main:create_app --port 8080         # backend
+cd web && npm install && npm test                                        # frontend tests (vitest)
+cd web && npm run dev                                                    # frontend dev server, proxies /api
 ```
+
+The tests need no model: the backend suite runs against an in-process fake
+OpenAI endpoint, and the frontend suite against a scripted `fetch`. The
+running server also serves FastAPI's interactive API reference at `/docs`
+(and the OpenAPI document at `/openapi.json`); both sit outside the identity
+gate and describe shapes only.
 
 `BUNGALOW_SINGLE_USER=<name>` doubles as the local-dev identity — there is no
 separate fake-user mechanism.

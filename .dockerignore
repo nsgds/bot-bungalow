@@ -11,6 +11,3 @@ docs
 .github
 CHANGELOG.md
 SECURITY.md
-# Private working material — never belongs in the build context.
-reviews
-PLAN.md

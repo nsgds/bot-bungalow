@@ -4,6 +4,148 @@ Notable changes to Bot Bungalow. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-09-10
+
+Attachments, a system-prompt library, per-model reasoning configuration with
+a measuring wizard, a context meter with manual compaction, ten colour
+schemes, and an admin page that replaces the headless setup. Every server
+change ships with a migration; the database is user data and is never
+recreated.
+
+### Added
+
+- **Attachments.** Images and plain-text files, uploaded before send and
+  shown as chips in the composer and the transcript. Images are sniffed,
+  downscaled to `BUNGALOW_MAX_IMAGE_DIM` and re-encoded; text files travel
+  inside the message as a fenced block named by the file. A file that is
+  neither (PDF, Office documents, archives, UTF-16 text) is refused with a
+  message naming the reason. Uploads are capped at `BUNGALOW_MAX_UPLOAD_MB`
+  each and eight per message, must carry the `X-Bungalow-Upload` header, and
+  are budgeted against the model's context like text. Clicking a text chip
+  opens the stored text; an image chip opens the image. Attachments only
+  appear on models whose row has `vision` on, and a conversation whose model
+  has since lost it says so instead of sending them.
+- **System prompts.** A library of shared presets an admin writes and private
+  prompts each user keeps, picked on the new-chat page and pinned to the
+  conversation as a snapshot, so a later edit never changes an old
+  conversation. A button at the head of the transcript shows the pinned
+  prompt. Admins manage presets at `/admin`; users manage their own on the
+  Settings page, up to 100 each.
+- **Settings page** at `/settings`: the colour scheme, the Streaming default,
+  and the user's own prompts. Choices are server state, so devices agree.
+- **Ten colour schemes** in three groups. Light: Lavender Light (the
+  default), Paper, Tide, Rose. Dark: Lavender Dark, Slate, Ember, Forest.
+  High contrast: Black & White and B&W Inverted — pure black and white with
+  no greys, where secondary text is lighter and smaller rather than dimmer,
+  hover and selection are outlines rather than fills, disabled controls are
+  dashed rather than faded, and the context meter's states are a solid, a
+  striped and a hollow bar. Every scheme clears 4.5:1 text contrast on every
+  surface, checked by a test. The logo follows the scheme: its roof takes the
+  accent, its body a colour each scheme picks, and its eyes show the sidebar
+  surface through; the tab icon keeps the fixed brand colours.
+- **Admin page** at `/admin` (admins only): endpoints, their models, and the
+  shared prompt presets — everything the admin API does, with validation
+  messages inline. Model ids containing `/` work throughout.
+- **Per-model reasoning configuration.** How a model is asked to think is
+  configured per model row, not per endpoint: a *shape* (a switch, a dial of
+  levels, always on, or none), the levels, a default level, the request
+  fragment sent for each level, and whether the model's prior reasoning is
+  replayed into the history. Five presets cover the common templates; any
+  field can be edited afterwards. The composer shows a switch or a dial to
+  match, and each message records the level it was sent at.
+- **Configuration wizard.** Per model on the admin page: about forty-five
+  requests that measure which output-cap parameter the endpoint honours,
+  whether usage is reported, the reasoning shape, whether replaying prior
+  reasoning is needed, and vision, then propose the row's settings. *Use
+  proposal* fills the form; nothing is written until saved. The row shows a
+  *verified* badge while its settings match the last run. The run outlives
+  the page and the browser tab: the row reads *Running…* until it lands and
+  *Report ready* until the report has been opened, and a new run starts from
+  the report's *Run again*.
+- **Measure context length.** An opt-in admin action that finds the largest
+  prompt the engine accepts by sending full-window prompts of descending
+  size, preferring the window the engine itself names when a rejection
+  carries one. The result is kept per model and offered as *Use N*; the
+  admin still saves. Like the wizard, a measurement outlives the page.
+- **Context meter.** A bar and a figure beside the composer showing how much
+  of the model's context the conversation uses, from the engine's own usage
+  count when it reports one and an estimate otherwise. It turns amber at
+  80 % and red when the next turn would not fit.
+- **Compact.** From the meter's menu: the conversation's older turns are
+  summarised by its own model, at that model's lowest reasoning level and
+  with a budget of its own, into a system block the next turns carry. The
+  last two exchanges stay verbatim when room allows, one or none when it
+  does not, and the menu says so before running. No message is deleted;
+  the seam is visible in the transcript and the summary can be read there.
+  Nothing compacts automatically.
+- **Availability is tri-state.** A model that has definitively gone (absent
+  from the listing, refused, or a client error) greys out; a slow or
+  timed-out probe is inconclusive and changes nothing. The banner says
+  which, and *Retry* re-checks.
+- **URLs for everything.** `/c/<id>` opens a conversation, `/settings` and
+  `/admin` their pages, and an open wizard report or measurement is a URL
+  too, so Back closes it.
+- **Rename in place** by clicking the title, **copy buttons** on each reply
+  and each code block, **date separators** and timestamps in the transcript,
+  a **collapsible sidebar** on wide screens, and a **truncation footer** that
+  says why a reply stopped.
+- **An opt-in proxy shared secret** (`BUNGALOW_PROXY_SECRET`) for deployments
+  that cannot keep the app reachable only through the proxy: a request
+  without the matching header is refused before its identity headers are
+  read. It supplements the "reachable only through the proxy" rule and does
+  not replace header stripping.
+
+### Changed
+
+- **One output cap per model.** `max_output_tokens` is the reply's ceiling
+  and every gate's reservation; the previous extended cap and the *Longer
+  responses* toggle are gone. The cap must sit at or below half the context
+  length; the default for a new row is a quarter of it, between 1,024 and
+  16,384, bounded to that half.
+- **Empty environment variables read as their defaults.** A `BUNGALOW_*`
+  variable set to an empty value, as compose's bare pass-through produces,
+  no longer crashes startup or fails requests. `BUNGALOW_ADMIN_GROUP` and
+  `BUNGALOW_ADMIN_USERS` keep their literal reads: empty means no group and
+  no fallback users confer admin.
+- **Request bodies and persisted strings are bounded.** Every non-upload
+  request body must fit `BUNGALOW_MAX_BODY_KB` (413 above it); drafts,
+  titles and prompts have length limits; every list route is bounded.
+- **Non-streaming replies arrive in two chunks**, reasoning first, so the
+  reasoning strip renders without waiting for the whole reply.
+- **The default scheme's violet is one step darker** so white text on its
+  buttons clears 4.5:1.
+
+### Removed
+
+- Endpoint-level reasoning fragments and the per-model fragment overrides.
+  The per-model reasoning configuration replaces them; the endpoint create
+  and update bodies lose the fields, and a migration carries existing rows
+  across.
+- `default_reasoning` from user settings; the per-message toggle now follows
+  the model row's default level.
+
+### Fixed
+
+- An upstream error with an empty body and a very long HTTP reason no longer
+  produces an unbounded error detail.
+- Horizontal scrolling inside a code fence nested in a list item or
+  blockquote works again.
+- The migration runner refuses a migration whose trailing statement lacks a
+  terminator instead of silently skipping it.
+- JSON API responses carry `Cache-Control: private, no-store`.
+- The code-block copy button copies only the code, never hidden text.
+- Keyboard rename returns focus to the title after Enter or Escape.
+- An admin-facing upstream error detail no longer relays a body that could
+  echo the prompt.
+
+### Security
+
+- Attachment bytes are sniffed, images are re-encoded, and the decode
+  envelope is enforced with a concurrency bound, so a hostile upload cannot
+  exhaust memory.
+- The markdown sanitiser also forbids the `hidden` attribute, so the copy
+  button cannot lift text the transcript does not show.
+
 ## [0.1.0] — 2026-08-30
 
 First public release. Multi-user chat against any OpenAI-compatible endpoint,
@@ -57,7 +199,7 @@ behind a reverse proxy that supplies identity.
 
 This release was built in milestones, each landing with its own tests: **M0**
 walking skeleton (auth, endpoints, conversations, non-streaming send), **M1**
-streaming, reasoning and drafts, **M1.5** a usability round from real household
+streaming, reasoning and drafts, **M1.5** a usability round from real
 use (always-stream, Cancel, per-conversation composer prefs, turn navigation),
 and **M1.9** the fixes from an independent adversarial review — generation
 lifecycle when the owning conversation is deleted or the process shuts down,

@@ -13,8 +13,8 @@ RUN pip install --no-cache-dir .
 # main.py resolves web/dist relative to the working directory.
 COPY --from=web /web/dist web/dist
 EXPOSE 8000
-# --timeout-graceful-shutdown makes the M1.9 shutdown drain REACHABLE (audit
-# D8 residual): without it uvicorn waits unboundedly for open connections
+# --timeout-graceful-shutdown makes the shutdown drain REACHABLE at all:
+# without it uvicorn waits unboundedly for open connections
 # before firing lifespan shutdown, and a send holds its POST open for the
 # whole generation — so on SIGTERM mid-generation with a client attached the
 # drain never ran and Docker's stop grace SIGKILLed the process. At the 3s

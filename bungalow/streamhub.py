@@ -8,41 +8,53 @@ cross-device reattach), each replaying the buffered events then following
 live, and none of them keeps the generation alive. A closed tab must not lose
 a response.
 
-M1.5 adds hub-level cancellation: ``StreamHub.cancel`` aborts the detached
-task UNLESS the coroutine has started settling an outcome
-(``Generation.settle`` — set at the entry of every terminal path:
-``begin_persist`` for a response that has begun landing in the DB, and the
-failure handlers before their rollback, so a cancel can never interrupt a
-rollback-in-progress and strand the conversation without a terminal event).
-The hub only delivers the CancelledError; the coroutine's own handler must
-emit the "cancelled" event and roll back, and must distinguish a hub cancel
-from a task cancelled around the hub via ``Generation.cancelled`` — set by
-``cancel()`` BEFORE the task is cancelled, so a bare CancelledError with the
-flag unset means the hub was bypassed (loop teardown, not any deliberate
-path): re-raise, touch nothing.
+Cancellation is hub-level: ``StreamHub.cancel`` aborts the detached task
+UNLESS the coroutine has started settling an outcome (``Generation.settle``
+— set at the entry of every terminal path: ``begin_persist`` for a response
+that has begun landing in the DB, and the failure handlers before their
+rollback, so a cancel can never interrupt a rollback-in-progress and strand
+the conversation without a terminal event). The hub only delivers the
+CancelledError; the coroutine's own handler must emit the "cancelled" event
+and roll back, and must distinguish a hub cancel from a task cancelled
+around the hub via ``Generation.cancelled`` — set by ``cancel()`` BEFORE the
+task is cancelled, so a bare CancelledError with the flag unset means the
+hub was bypassed (loop teardown, not any deliberate path): re-raise, touch
+nothing.
 
-M1.9 adds the owner-is-gone paths (audit D1/D8/T3 — ``cancel`` alone had one
-call site, behind the conversation row): ``wind_down(conversation_id)`` for a
-conversation delete and ``drain()`` for process shutdown. Both cancel through
-``cancel()`` — so the coroutine's rollback-to-draft still runs and
+The owner-is-gone paths exist because ``cancel`` alone has one call site,
+behind the conversation row: ``wind_down(conversation_id)`` for a
+conversation delete and ``drain()`` for process shutdown. Both cancel
+through ``cancel()`` — so the coroutine's rollback-to-draft still runs and
 subscribers still get a terminal event — then wait, bounded, for the tasks
 to finish; an outcome already settling is waited out rather than cancelled.
+
+There are two KINDS of generation: a send, and a compaction (``POST
+…/compact``), which takes the same per-conversation slot — one in flight,
+``generating`` on every device, the same cancel route — but emits no deltas
+and ends with its own terminal. ``Generation.kind`` ("send" | "compaction")
+tells the detail which one is running; the hub treats both alike.
 
 Event vocabulary (produced by the routes layer, relayed verbatim; the hub is
 transport, not policy)::
 
     {"type": "reasoning", "text": str}
     {"type": "content",   "text": str}
+    {"type": "notice", "code": str, "detail": str}   # informational, pre-delta
     {"type": "done", "content": str, "reasoning": str | None,
-     "finish_reason": str}
-    {"type": "cancelled", "draft": str}  # user Cancel; appended after rollback
-    {"type": "error", "error": str, "status": int | None, "detail": str,
+     "finish_reason": str, "prompt_tokens": int | None}   # a send
+    {"type": "compacted", "upto_message_id": str, "created_at": str,
+     "kept_exchanges": int}  # a compaction; the summary is on the detail
+    {"type": "cancelled", "draft": str}  # user Cancel; appended after rollback;
+                                         # draft absent for a compaction
+    {"type": "error", "error": str, "status": int | None,
+     "code": str | None, "detail": str,
      "draft": str}           # draft optional; absent on internal failures
+                             # and for a compaction (nothing to roll back)
 
-Exactly one "done"/"error"/"cancelled" ends a well-formed generation,
-appended AFTER persistence/rollback has committed — subscribers treat it as
-"the DB now holds the outcome". ``finish()`` is the transport-level
-terminator the hub guarantees even when the task crashes.
+Exactly one "done"/"compacted"/"error"/"cancelled" ends a well-formed
+generation, appended AFTER persistence/rollback has committed — subscribers
+treat it as "the DB now holds the outcome". ``finish()`` is the
+transport-level terminator the hub guarantees even when the task crashes.
 
 Single-process only, by design: the registry lives in app memory, matching
 the one-container deployment. Multi-worker uvicorn would need shared state —
@@ -76,7 +88,8 @@ class AlreadyGenerating(Exception):
 class Generation:
     """One in-flight generation: an append-only event buffer plus a done flag.
 
-    Public state: ``conversation_id``, ``started`` (``time.monotonic()`` at
+    Public state: ``conversation_id``, ``kind`` ("send" | "compaction", M4 —
+    fixed at ``StreamHub.start``), ``started`` (``time.monotonic()`` at
     creation), ``started_at`` (wall-clock UTC — the API's server-anchored
     ``generating_since``), ``events`` (the buffered event dicts, append-only),
     ``done``, ``cancelled`` (a hub cancel is in flight; set only by
@@ -89,8 +102,9 @@ class Generation:
     idempotent.
     """
 
-    def __init__(self, conversation_id: str) -> None:
+    def __init__(self, conversation_id: str, *, kind: str = "send") -> None:
         self.conversation_id = conversation_id
+        self.kind = kind
         self.started: float = time.monotonic()
         self.started_at: datetime = datetime.now(UTC)
         self.events: list[dict[str, Any]] = []
@@ -171,10 +185,14 @@ class StreamHub:
         self,
         conversation_id: str,
         coro_factory: Callable[[Generation], Coroutine[Any, Any, None]],
+        *,
+        kind: str = "send",
     ) -> Generation:
         """Register a new generation and run ``coro_factory(generation)`` as a
         detached task — persistence must not depend on any HTTP client staying
         connected, so the caller never awaits it; it subscribes instead.
+        ``kind`` labels it for the detail's ``generating_kind``; a
+        compaction takes the slot exactly as a send does.
 
         Raises ``AlreadyGenerating`` while one is active for this
         conversation. The hub calls ``finish()`` when the coroutine ends,
@@ -192,7 +210,7 @@ class StreamHub:
         existing = self._active.get(conversation_id)
         if existing is not None and not existing.done:
             raise AlreadyGenerating(conversation_id)
-        generation = Generation(conversation_id)
+        generation = Generation(conversation_id, kind=kind)
         self._active[conversation_id] = generation
         task = asyncio.create_task(self._run(generation, coro_factory(generation)))
         generation._task = task
@@ -229,7 +247,7 @@ class StreamHub:
     async def wind_down(
         self, conversation_id: str, *, timeout: float = WIND_DOWN_TIMEOUT_S
     ) -> bool:
-        """The owner-is-gone path for ONE conversation (M1.9, audit D1/T3):
+        """The owner-is-gone path for ONE conversation :
         cancel any in-flight generation — through ``cancel()``, so the
         coroutine still rolls back to draft and subscribers still get the
         "cancelled" terminal — then wait, bounded by ``timeout``, for the
@@ -265,7 +283,7 @@ class StreamHub:
         return True
 
     async def drain(self, *, timeout: float = WIND_DOWN_TIMEOUT_S) -> None:
-        """The process-shutdown drain (M1.9, audit D8): cancel every
+        """The process-shutdown drain: cancel every
         in-flight generation with the SAME rollback-to-draft semantics as a
         user Cancel — ``cancel()`` sets the hub flag, so each coroutine
         returns its user message to ``conversations.draft`` instead of

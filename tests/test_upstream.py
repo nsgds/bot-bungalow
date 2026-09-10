@@ -13,6 +13,7 @@ import pytest
 from conftest import make_settings
 from fake_openai import FakeOpenAI
 
+from bungalow.attachments import IMAGE_TOKEN_ESTIMATE
 from bungalow.config import load_settings
 from bungalow.upstream import (
     CLAMP_FLOOR_TOKENS,
@@ -25,8 +26,10 @@ from bungalow.upstream import (
     UpstreamUnreachable,
     chat_completion,
     chat_completion_stream,
+    est_prompt_tokens,
     list_models,
     make_client,
+    prompt_size,
 )
 
 
@@ -51,7 +54,6 @@ def model_row(**overrides: Any) -> dict[str, Any]:
         "context_length": 8192,
         "vision": False,
         "max_output_tokens": 4096,
-        "extended_max_output_tokens": 16384,
         "display_name": None,
     }
     row.update(overrides)
@@ -194,8 +196,14 @@ async def test_cap_param_max_tokens(fake: FakeOpenAI, client: httpx.AsyncClient)
     assert body["model"] == "test-model"
     assert body["messages"] == MESSAGES
     assert body["stream"] is False
-    assert "stream_options" not in body  # usage capture is M4
-    assert result == {"content": "ok", "reasoning": None, "finish_reason": "stop"}
+    assert "stream_options" not in body  # a buffered completion carries usage unasked
+    # Prompt_tokens from the body's usage (the fake counts chars // 4).
+    assert result == {
+        "content": "ok",
+        "reasoning": None,
+        "finish_reason": "stop",
+        "prompt_tokens": 1,
+    }
 
 
 async def test_cap_param_max_completion_tokens(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
@@ -247,6 +255,32 @@ async def test_clamp_prefers_configured_cap_when_room(
     assert fake.last_body()["max_tokens"] == 512
 
 
+def image_part(payload_chars: int = 4) -> dict[str, Any]:
+    return {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64," + "A" * payload_chars},
+    }
+
+
+async def test_clamp_counts_content_parts(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
+    """M2: a content-parts message sums its text parts and charges each image
+    a fixed IMAGE_TOKEN_ESTIMATE — the clamp must not treat an image as free,
+    and must not count its data URL as text either (a megabyte of base64 is
+    not a megabyte of prompt)."""
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "x" * 2000}, image_part()]},
+        {"role": "assistant", "content": "y" * 400},
+    ]  # (2000 + 400) // 4 = 600 text tokens, plus one image
+    assert est_prompt_tokens(messages) == 600 + IMAGE_TOKEN_ESTIMATE
+    huge = [{"role": "user", "content": [image_part(payload_chars=1_000_000)]}]
+    assert est_prompt_tokens(huge) == IMAGE_TOKEN_ESTIMATE
+    assert est_prompt_tokens([{"role": "user", "content": "x" * 2000}]) == 500  # unchanged
+
+    await chat_completion(endpoint_row(), model_row(context_length=3000), messages, client=client)
+    expected = 3000 - (600 + IMAGE_TOKEN_ESTIMATE) - CLAMP_MARGIN_TOKENS
+    assert fake.last_body()["max_tokens"] == expected
+
+
 # --- chat_completion: error mapping ---
 
 
@@ -292,9 +326,7 @@ async def test_nonstream_wallclock_bound_is_gone() -> None:
                 await asyncio.sleep(0.01)
                 yield piece
 
-    transport = httpx.MockTransport(
-        lambda request: httpx.Response(200, stream=_TricklingBody())
-    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=_TricklingBody()))
     settings = make_settings(Path("/tmp/unused"), upstream_timeout_s=0.05)
     start = asyncio.get_running_loop().time()
     async with make_client(settings, transport=transport) as client:
@@ -315,7 +347,12 @@ async def test_http_error_maps_to_rejected(fake: FakeOpenAI, client: httpx.Async
 async def test_finish_reason_passthrough(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
     fake.script("truncated answer", finish_reason="length")
     result = await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
-    assert result == {"content": "truncated answer", "reasoning": None, "finish_reason": "length"}
+    assert result == {
+        "content": "truncated answer",
+        "reasoning": None,
+        "finish_reason": "length",
+        "prompt_tokens": 1,
+    }
 
 
 # --- the fake's hanging-stream hook (M1.5 cancel tests build on this) ---
@@ -337,8 +374,6 @@ async def test_fake_event_gated_delta_parks_the_stream(
             model_row(),
             MESSAGES,
             client=client,
-            reasoning_enabled=False,
-            long_response=False,
         ):
             events.append(event)
 
@@ -354,7 +389,7 @@ async def test_fake_event_gated_delta_parks_the_stream(
     assert events[-1]["content"] == "onetwo"
 
 
-# --- always-stream loud failure: an endpoint that cannot stream (M1.5) ---
+# --- always-stream loud failure: an endpoint that cannot stream ---
 
 
 async def collect_stream_events(client: httpx.AsyncClient) -> list[dict[str, Any]]:
@@ -365,16 +400,15 @@ async def collect_stream_events(client: httpx.AsyncClient) -> list[dict[str, Any
             model_row(),
             MESSAGES,
             client=client,
-            reasoning_enabled=False,
-            long_response=False,
         )
     ]
 
 
 async def test_stream_request_answered_with_buffered_json_is_rejected() -> None:
-    """PLAN non-goal: an endpoint that ignores stream:true and answers a plain
-    JSON completion must fail LOUDLY — before this guard the zero data: lines
-    relayed as a clean EMPTY done that the send route persisted as success."""
+    """A non-goal, never a fallback: an endpoint that ignores stream:true and
+    answers a plain JSON completion must fail LOUDLY — before this guard the
+    zero data: lines relayed as a clean EMPTY done that the send route
+    persisted as success."""
     payload = {
         "choices": [
             {
@@ -393,8 +427,6 @@ async def test_stream_request_answered_with_buffered_json_is_rejected() -> None:
                 model_row(),
                 MESSAGES,
                 client=client,
-                reasoning_enabled=False,
-                long_response=False,
             ):
                 events.append(event)
     assert exc.value.status == 200
@@ -438,8 +470,179 @@ async def test_stream_sse_content_type_with_charset_still_streams() -> None:
         events = await collect_stream_events(client)
     assert events == [
         {"type": "content", "text": "hi"},
-        {"type": "done", "content": "hi", "reasoning": None, "finish_reason": "stop"},
+        {
+            "type": "done",
+            "content": "hi",
+            "reasoning": None,
+            "finish_reason": "stop",
+            "prompt_tokens": None,  # no usage frame in this body
+        },
     ]
+
+
+# --- M4: timeout classification, the gateway code, usage capture ---
+
+
+async def test_list_models_read_timeout_is_an_inconclusive_timeout() -> None:
+    """The probe reached the host and it went quiet: UpstreamTimeout with
+    ``connect`` False, which the availability table reads as inconclusive.
+    Before M4 this collapsed into UpstreamUnreachable and a slow listing hid
+    a healthy model from the picker."""
+    for exc_type in (httpx.ReadTimeout, httpx.PoolTimeout, httpx.WriteTimeout):
+        transport = raising_transport(lambda request, t=exc_type: t("slow", request=request))
+        async with client_for(transport) as client:
+            with pytest.raises(UpstreamTimeout) as info:
+                await list_models(endpoint_row(), client=client)
+        assert info.value.connect is False
+
+
+async def test_list_models_connect_failures_are_unreachable(fake: FakeOpenAI) -> None:
+    """The host never answered — a connect timeout, a refused connection, an
+    unparseable URL — is definitive: plain UpstreamUnreachable, not the
+    timeout subtype the table treats as inconclusive."""
+    transport = raising_transport(lambda request: httpx.ConnectTimeout("dead", request=request))
+    async with client_for(transport) as client:
+        with pytest.raises(UpstreamUnreachable) as info:
+            await list_models(endpoint_row(), client=client)
+    assert not isinstance(info.value, UpstreamTimeout)
+    fake.down = True
+    fake.down_exc = httpx.ConnectTimeout
+    async with client_for(fake.transport) as client:
+        with pytest.raises(UpstreamUnreachable) as info:
+            await list_models(endpoint_row(), client=client)
+    assert not isinstance(info.value, UpstreamTimeout)
+
+
+async def test_chat_timeouts_carry_the_connect_flag() -> None:
+    """Both chat paths: a connect timeout is ``connect=True`` (never
+    answered), a read timeout ``connect=False`` (reached, then quiet)."""
+    for exc_type, connect in ((httpx.ConnectTimeout, True), (httpx.ReadTimeout, False)):
+        transport = raising_transport(lambda request, t=exc_type: t("t", request=request))
+        async with client_for(transport) as client:
+            with pytest.raises(UpstreamTimeout) as info:
+                await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
+            assert info.value.connect is connect
+            with pytest.raises(UpstreamTimeout) as info:
+                async for _ in chat_completion_stream(
+                    endpoint_row(), model_row(), MESSAGES, client=client
+                ):
+                    pass
+            assert info.value.connect is connect
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ('{"error": {"code": "model_not_running", "message": "x"}}', "model_not_running"),
+        ('{"error": {"code": "upstream_timeout"}}', "upstream_timeout"),
+        ('{"error": {"message": "no code"}}', None),
+        ('{"error": "flat"}', None),
+        ("Service Unavailable", None),
+        ('{"error": {"code": 503}}', None),
+        ('{"error": {"code": "has spaces in it"}}', None),
+        ('{"error": {"code": "' + "x" * 65 + '"}}', None),
+    ],
+)
+async def test_rejected_carries_the_body_code_as_a_token(body: str, code: str | None) -> None:
+    """``UpstreamRejected.code`` is ``error.code`` when the body is that
+    JSON shape AND the value is an identifier token; anything else — no
+    code, a non-string, a phrase, an over-long string — is None, so the
+    field can never carry body text."""
+    async with client_for(responding_transport(503, body)) as client:
+        with pytest.raises(UpstreamRejected) as info:
+            await list_models(endpoint_row(), client=client)
+        assert info.value.code == code
+        with pytest.raises(UpstreamRejected) as info:
+            await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
+        assert info.value.code == code
+        with pytest.raises(UpstreamRejected) as info:
+            async for _ in chat_completion_stream(
+                endpoint_row(), model_row(), MESSAGES, client=client
+            ):
+                pass
+        assert info.value.code == code
+
+
+async def test_stream_asks_for_usage_and_reads_the_trailing_frame(fake: FakeOpenAI) -> None:
+    """The send path: ``stream_options.include_usage`` goes out when the
+    endpoint's ``send_include_usage`` is set, and the trailing empty-choices
+    usage frame is read for ``prompt_tokens`` on ``done`` WITHOUT becoming
+    an event or content — the assembled content is exactly the deltas."""
+    fake.script_stream(["ok"])
+    async with client_for(fake.transport) as client:
+        events = [
+            e
+            async for e in chat_completion_stream(
+                endpoint_row(), model_row(), MESSAGES, client=client
+            )
+        ]
+    assert fake.last_body()["stream_options"] == {"include_usage": True}
+    assert events == [
+        {"type": "content", "text": "ok"},
+        {
+            "type": "done",
+            "content": "ok",
+            "reasoning": None,
+            "finish_reason": "stop",
+            "prompt_tokens": 1,  # "hello" // 4
+        },
+    ]
+
+
+async def test_stream_usage_withheld_or_untyped_is_none(fake: FakeOpenAI) -> None:
+    """Defined degradation: a shim that ignores ``include_usage`` yields
+    ``prompt_tokens`` None (the meter falls back to estimates); so does a
+    usage object whose count is not an int, is negative, or is too large for
+    SQLite's INTEGER (JSON has no integer ceiling, and such a value would
+    abort the assistant row's INSERT past the persistence barrier) — the
+    endpoint's JSON is its own."""
+    fake.stream_usage = False
+    fake.script_stream(["ok"])
+    async with client_for(fake.transport) as client:
+        events = await collect_stream_events(client)
+    assert events[-1]["prompt_tokens"] is None
+    fake.stream_usage = True
+    for bad in ("12", 12.0, True, None, 2**70, -1, 2**63):
+        fake.usage_extra = {"prompt_tokens": bad}
+        fake.script_stream(["ok"])
+        async with client_for(fake.transport) as client:
+            events = await collect_stream_events(client)
+            buffered = await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
+        assert events[-1]["prompt_tokens"] is None, bad
+        assert buffered["prompt_tokens"] is None, bad
+    # The control the range check must not swallow: the largest count SQLite
+    # can store is still a count.
+    fake.usage_extra = {"prompt_tokens": 2**63 - 1}
+    fake.script_stream(["ok"])
+    async with client_for(fake.transport) as client:
+        events = await collect_stream_events(client)
+        buffered = await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
+    assert events[-1]["prompt_tokens"] == 2**63 - 1
+    assert buffered["prompt_tokens"] == 2**63 - 1
+
+
+async def test_stream_endpoint_flag_off_sends_no_stream_options_but_reads_unsolicited(
+    fake: FakeOpenAI,
+) -> None:
+    """The per-endpoint off-switch (for shims that reject the key) drops
+    ``stream_options``; a frame the engine volunteers anyway is still read —
+    it is real data."""
+    endpoint = endpoint_row(send_include_usage=0)
+    fake.script_stream(["ok"])
+    async with client_for(fake.transport) as client:
+        events = [
+            e async for e in chat_completion_stream(endpoint, model_row(), MESSAGES, client=client)
+        ]
+    assert "stream_options" not in fake.last_body()
+    assert events[-1]["prompt_tokens"] is None
+    fake.stream_usage_unsolicited = True
+    fake.script_stream(["ok"])
+    async with client_for(fake.transport) as client:
+        events = [
+            e async for e in chat_completion_stream(endpoint, model_row(), MESSAGES, client=client)
+        ]
+    assert "stream_options" not in fake.last_body()
+    assert events[-1]["prompt_tokens"] == 1
 
 
 # --- scrubbing ---
@@ -451,6 +654,22 @@ async def test_detail_truncated_to_200_chars() -> None:
             await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
     assert len(exc.value.detail) <= DETAIL_MAX_CHARS
     assert exc.value.detail == "e" * DETAIL_MAX_CHARS
+
+
+async def test_detail_falls_back_to_a_truncated_reason_phrase() -> None:
+    """An empty body falls back to the status line's reason phrase, which h11
+    accepts by the kilobyte — the cap covers that path too, so a caller that
+    parses the line (the context probe's engine hint) sees at most 200 chars."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            400, text="", extensions={"reason_phrase": b"maximum context length is " + b"9" * 5000}
+        )
+    )
+    async with client_for(transport) as client:
+        with pytest.raises(UpstreamRejected) as exc:
+            await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
+    assert len(exc.value.detail) == DETAIL_MAX_CHARS
+    assert exc.value.detail.startswith("maximum context length is 9")
 
 
 async def test_detail_dropped_when_body_echoes_message() -> None:
@@ -499,3 +718,167 @@ async def test_detail_dropped_when_any_message_echoed() -> None:
             await chat_completion(endpoint_row(), model_row(), messages, client=client)
     assert secret not in exc.value.detail
     assert "exploded" not in exc.value.detail
+
+
+async def test_detail_dropped_when_body_echoes_a_text_part() -> None:
+    """M2: the scrubber reads the text parts of a content-parts message too —
+    a vision engine rejecting a request can echo the caption back."""
+    secret = "the caption of my private photo"
+    body = f'{{"error": "bad request: {secret}"}}'
+    messages = [{"role": "user", "content": [{"type": "text", "text": secret}, image_part()]}]
+    async with client_for(responding_transport(400, body)) as client:
+        with pytest.raises(UpstreamRejected) as exc:
+            await chat_completion(endpoint_row(), model_row(), messages, client=client)
+    assert secret not in exc.value.detail
+    assert "bad request" not in exc.value.detail  # dropped entirely
+
+
+async def test_detail_dropped_when_body_echoes_the_api_key() -> None:
+    """M3: the probe relays the scrubbed line to an admin's browser, and some
+    proxies echo the Authorization header in a 401 body — so the stored key
+    is a secret the scrubber blanks like message text, on every path that
+    builds a detail (listing, completion, stream)."""
+    key = "sk-live-SECRETKEY1234"
+    body = f'{{"error": "invalid api key: Bearer {key}"}}'
+    endpoint = endpoint_row(api_key=key)
+    async with client_for(responding_transport(401, body)) as client:
+        with pytest.raises(UpstreamRejected) as exc:
+            await chat_completion(endpoint, model_row(), MESSAGES, client=client)
+        assert key not in exc.value.detail
+        assert "invalid api key" not in exc.value.detail  # dropped entirely
+        assert exc.value.detail == "Unauthorized"  # the reason phrase stands in
+
+        with pytest.raises(UpstreamRejected) as exc:
+            await list_models(endpoint, client=client)
+        assert key not in exc.value.detail
+
+        with pytest.raises(UpstreamRejected) as exc:
+            async for _ in chat_completion_stream(
+                endpoint,
+                model_row(),
+                MESSAGES,
+                client=client,
+            ):
+                pass
+        assert key not in exc.value.detail
+
+    # Control: without a stored key the same body is relayed (truncated).
+    async with client_for(responding_transport(401, body)) as client:
+        with pytest.raises(UpstreamRejected) as exc:
+            await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
+        assert "invalid api key" in exc.value.detail
+
+
+# --- M3.5: the level fragment, extra_body, and replayed traces in the estimate ---
+
+
+def test_est_prompt_tokens_counts_replayed_reasoning() -> None:
+    # A replayed trace (rows with resend_reasoning) is prompt text upstream,
+    # so the clamp and the fit check must see it; a missing or empty key
+    # costs nothing.
+    plain = [{"role": "user", "content": "x" * 400}, {"role": "assistant", "content": "y" * 40}]
+    assert est_prompt_tokens(plain) == 110
+    replayed = [
+        plain[0],
+        {**plain[1], "reasoning_content": "z" * 800},
+        {"role": "user", "content": "q" * 4},
+    ]
+    assert est_prompt_tokens(replayed) == 110 + 200 + 1
+    assert est_prompt_tokens([{**plain[1], "reasoning_content": None}]) == 10
+    assert est_prompt_tokens([{**plain[1], "reasoning_content": ""}]) == 10
+
+
+def test_prompt_size_is_measured_prefix_plus_the_rest_or_the_whole_estimate() -> None:
+    # The gate's and the clamp's reckoning. With a measurement it is the
+    # engine's count of everything BEFORE the latest reply plus the estimate
+    # of that reply and what follows; without one, the whole-payload estimate.
+    payload = [
+        {"role": "system", "content": "s" * 400},  # 100
+        {"role": "user", "content": "u" * 400},  # 100
+        {"role": "assistant", "content": "a" * 40, "reasoning_content": "r" * 80},  # 10 + 20
+        {"role": "user", "content": "n" * 40},  # 10
+    ]
+    assert prompt_size(payload, None) == 240
+    # The engine counted 5000 for the first two messages (the chars // 4
+    # estimate said 200 — template overhead the estimate cannot see): the
+    # measured number wins for the prefix, the estimate covers the rest.
+    assert prompt_size(payload, 5000) == 5000 + 30 + 10
+    # ...but never below the whole-payload estimate: a measurement taken
+    # when the prefix went out WITHOUT its traces (replay turned on since)
+    # undercounts what the same prefix carries now; the estimate sees them.
+    grown = [payload[0], {**payload[1], "reasoning_content": "r" * 8000}, *payload[2:]]  # +2000
+    assert prompt_size(grown, 50) == est_prompt_tokens(grown) == 2240
+    # No assistant message to anchor on (a measurement with no reply cannot
+    # happen, but the helper must not guess): the whole estimate.
+    assert prompt_size(payload[:2], 5000) == 200
+    assert prompt_size([], None) == 0
+
+
+async def test_extra_body_merges_last_over_the_fragment(
+    fake: FakeOpenAI, client: httpx.AsyncClient
+) -> None:
+    from bungalow.reasoning import preset_values, validate_struct
+
+    model = model_row(**validate_struct(preset_values("dial_reasoning_effort")).columns())
+    await chat_completion(
+        endpoint_row(),
+        model,
+        MESSAGES,
+        client=client,
+        reasoning_level="high",
+        extra_body={"reasoning_effort": "low", "seed": 42},
+    )
+    body = fake.last_body()
+    assert body["reasoning_effort"] == "low"  # extra_body wins over the level's fragment
+    assert body["seed"] == 42
+    assert body["max_tokens"] == 4096
+
+    # The same on the streamed paths, and a level of None is a plain request.
+    fake.script_stream(["ok"])
+    async for _ in chat_completion_stream(
+        endpoint_row(),
+        model,
+        MESSAGES,
+        client=client,
+        extra_body={"max_tokens": 7},
+    ):
+        pass
+    body = fake.last_body()
+    assert body["max_tokens"] == 7 and "reasoning_effort" not in body
+    await chat_completion(endpoint_row(), model, MESSAGES, client=client, reasoning_level=None)
+    assert "reasoning_effort" not in fake.last_body()
+
+
+async def test_probe_stream_takes_a_level_and_extra_body(
+    fake: FakeOpenAI, client: httpx.AsyncClient
+) -> None:
+    from bungalow.reasoning import preset_values, validate_struct
+    from bungalow.upstream import probe_stream
+
+    model = model_row(**validate_struct(preset_values("switch_enable_thinking")).columns())
+    fake.script_stream([{"reasoning_content": "t"}, "ok"])
+    result = await probe_stream(
+        endpoint_row(),
+        model,
+        MESSAGES,
+        client=client,
+        reasoning_level="on",
+        output_cap=10,
+        include_usage=True,
+        extra_body={"temperature": 0},
+    )
+    body = fake.last_body()
+    assert body["chat_template_kwargs"] == {"enable_thinking": True}
+    assert body["temperature"] == 0 and body["max_tokens"] == 10
+    assert body["stream_options"] == {"include_usage": True}
+    assert result["reasoning"] == "t" and result["reasoning_source"] == "field"
+    assert result["usage"] is not None
+
+
+async def test_unknown_level_is_a_programming_error(client: httpx.AsyncClient) -> None:
+    # Callers validate against the row's levels first (the send route's 422);
+    # the client never maps an unknown id onto another.
+    with pytest.raises(ValueError, match="unknown reasoning level"):
+        await chat_completion(
+            endpoint_row(), model_row(), MESSAGES, client=client, reasoning_level="max"
+        )

@@ -1,19 +1,33 @@
-"""Availability state-transition suite: all three banner reasons, disabled
-winning over listed, recovery, and the pre-send 409 gate.
+"""Availability state-transition suite: the tri-state mapping table on
+the availability route AND the picker — every row: disabled, connect
+failure, connect timeout, read timeout → null ``probe_timeout``, 504 → null
+``upstream_timeout``, 502 → null ``upstream_error``, 503 / 401 / 404 →
+false, not listed, listed — disabled winning over listed, recovery through
+an inconclusive answer, and the pre-send 409 gate (refusing on false alone).
 
 The exception-contract and fake-endpoint guards stay at the top.
 """
 
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import pytest
-from conftest import as_admin, as_user, seed_model
+from conftest import app_with, as_admin, as_user, seed_model
 from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 
+from bungalow import upstream
+from bungalow.availability import INCONCLUSIVE_REASONS, classify_listing_failure
 from bungalow.db import connect, db_path
-from bungalow.upstream import UpstreamRejected, UpstreamUnreachable
+from bungalow.upstream import UpstreamRejected, UpstreamTimeout, UpstreamUnreachable
+
+# The probe timeout the matrix runs under: a listing parked longer than this
+# is the read-timeout row, without a 5 s wait.
+FAST_PROBE_S = 0.05
 
 
 async def _exec(app: FastAPI, sql: str, *params: object) -> None:
@@ -31,10 +45,15 @@ async def set_enabled(app: FastAPI, enabled: bool, model: str = "test-model") ->
     )
 
 
-async def make_conversation(client: httpx.AsyncClient, uid: str = "alice") -> str:
+async def make_conversation(
+    client: httpx.AsyncClient,
+    uid: str = "alice",
+    endpoint_id: str = "ep-1",
+    model: str = "test-model",
+) -> str:
     response = await client.post(
         "/api/conversations",
-        json={"endpoint_id": "ep-1", "model": "test-model"},
+        json={"endpoint_id": endpoint_id, "model": model},
         headers=as_user(uid),
     )
     assert response.status_code == 201
@@ -47,6 +66,12 @@ async def availability(client: httpx.AsyncClient, conversation_id: str, uid: str
     )
     assert response.status_code == 200
     return response.json()
+
+
+async def picker(client: httpx.AsyncClient) -> list[tuple[str, bool | None]]:
+    response = await client.get("/api/models", headers=as_user("alice"))
+    assert response.status_code == 200  # never an error, whatever the endpoints do
+    return [(m["model"], m["live"]) for m in response.json()]
 
 
 # --- upstream/fake contract guards -------------------------------------------
@@ -65,6 +90,9 @@ async def test_fake_endpoint_down_raises_connect_error(fake_openai: FakeOpenAI) 
     async with httpx.AsyncClient(transport=fake_openai.transport, base_url="http://fake") as client:
         with pytest.raises(httpx.ConnectError):
             await client.get("/v1/models")
+        fake_openai.down_exc = httpx.ConnectTimeout
+        with pytest.raises(httpx.ConnectTimeout):
+            await client.get("/v1/models")
 
 
 async def test_fake_endpoint_scripted_failure_status(fake_openai: FakeOpenAI) -> None:
@@ -76,15 +104,167 @@ async def test_fake_endpoint_scripted_failure_status(fake_openai: FakeOpenAI) ->
         listing = await client.get("/v1/models")
         assert listing.status_code == 200
         assert [m["id"] for m in listing.json()["data"]] == ["test-model"]
+        # A scripted failure body — the router's shape — rides fail_status.
+        fake_openai.fail_status = 503
+        fake_openai.fail_body = {"error": {"code": "model_not_running", "message": "not running"}}
+        response = await client.post("/v1/chat/completions", json={"messages": []})
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "model_not_running"
 
 
-# --- the three reasons -------------------------------------------------------
+async def test_fake_endpoint_scripted_listing_status_and_slow_listing(
+    fake_openai: FakeOpenAI,
+) -> None:
+    """The M4 listing hooks: a status (with a generic or a given body) on
+    /v1/models while completions still answer, and a delay that, past the
+    request's read timeout, fails as httpx would — after the timeout, not
+    after the delay."""
+    async with httpx.AsyncClient(transport=fake_openai.transport, base_url="http://fake") as client:
+        fake_openai.models_status = 504
+        listing = await client.get("/v1/models")
+        assert listing.status_code == 504 and "error" in listing.json()
+        response = await client.post("/v1/chat/completions", json={"messages": []})
+        assert response.status_code == 200
+        fake_openai.models_body = {"error": {"code": "upstream_timeout"}}
+        assert (await client.get("/v1/models")).json() == fake_openai.models_body
+        fake_openai.models_status = None
+        listing = await client.get("/v1/models")
+        assert listing.status_code == 200 and listing.json() == fake_openai.models_body
+        fake_openai.models_body = None
+
+        fake_openai.models_delay_s = 0.5
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(httpx.ReadTimeout):
+            await client.get("/v1/models", timeout=httpx.Timeout(FAST_PROBE_S))
+        assert asyncio.get_running_loop().time() - started < 0.4
+        assert fake_openai.requests[-1].url.path == "/v1/models"  # it reached the host
+        # Under the delay, the listing answers (slowly).
+        listing = await client.get("/v1/models", timeout=httpx.Timeout(1.0))
+        assert listing.status_code == 200
 
 
-async def test_available_when_enabled_and_listed(app: FastAPI, client: httpx.AsyncClient) -> None:
+# --- the mapping table, as a pure function -----------------------------------
+
+
+def test_classify_listing_failure_table() -> None:
+    unreachable = (False, "endpoint_unreachable")
+    assert classify_listing_failure(UpstreamUnreachable("refused")) == unreachable
+    assert classify_listing_failure(UpstreamTimeout("connect", connect=True)) == unreachable
+    assert classify_listing_failure(UpstreamTimeout("read", connect=False)) == (
+        None,
+        "probe_timeout",
+    )
+    assert classify_listing_failure(UpstreamRejected(504, "Gateway Timeout")) == (
+        None,
+        "upstream_timeout",
+    )
+    assert classify_listing_failure(UpstreamRejected(502, "Bad Gateway")) == (
+        None,
+        "upstream_error",
+    )
+    for status in (503, 500, 429, 404, 401, 400):
+        assert classify_listing_failure(UpstreamRejected(status, "x")) == unreachable, status
+    assert INCONCLUSIVE_REASONS == {"probe_timeout", "upstream_timeout", "upstream_error"}
+
+
+# --- the mapping table, end to end -------------------------------------------
+
+
+@dataclass(frozen=True)
+class Scenario:
+    arrange: Callable[[FakeOpenAI], None]
+    available: bool | None
+    reason: str | None
+
+
+def _down(exc: type[httpx.TransportError]) -> Callable[[FakeOpenAI], None]:
+    def arrange(fake: FakeOpenAI) -> None:
+        fake.down = True
+        fake.down_exc = exc
+
+    return arrange
+
+
+def _status(status: int) -> Callable[[FakeOpenAI], None]:
+    def arrange(fake: FakeOpenAI) -> None:
+        fake.models_status = status
+
+    return arrange
+
+
+def _slow(fake: FakeOpenAI) -> None:
+    fake.models_delay_s = 10 * FAST_PROBE_S
+
+
+def _unlist(fake: FakeOpenAI) -> None:
+    fake.models.remove("test-model")
+
+
+# Every row of the table but "disabled" (a DB state, not a listing outcome —
+# its route test is below, and the picker never shows a disabled model).
+MATRIX = [
+    pytest.param(Scenario(lambda fake: None, True, None), id="listed"),
+    pytest.param(Scenario(_unlist, False, "model_not_listed"), id="not_listed"),
+    pytest.param(
+        Scenario(_down(httpx.ConnectError), False, "endpoint_unreachable"), id="connect_error"
+    ),
+    pytest.param(
+        Scenario(_down(httpx.ConnectTimeout), False, "endpoint_unreachable"),
+        id="connect_timeout",
+    ),
+    pytest.param(Scenario(_slow, None, "probe_timeout"), id="read_timeout"),
+    pytest.param(Scenario(_status(504), None, "upstream_timeout"), id="http_504"),
+    pytest.param(Scenario(_status(502), None, "upstream_error"), id="http_502"),
+    pytest.param(Scenario(_status(503), False, "endpoint_unreachable"), id="http_503"),
+    pytest.param(Scenario(_status(401), False, "endpoint_unreachable"), id="http_401"),
+    pytest.param(Scenario(_status(404), False, "endpoint_unreachable"), id="http_404"),
+]
+
+
+@pytest.fixture
+def fast_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(upstream, "PROBE_TIMEOUT_S", FAST_PROBE_S)
+
+
+@pytest.mark.parametrize("scenario", MATRIX)
+async def test_availability_route_maps_every_listing_outcome(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    fake_openai: FakeOpenAI,
+    fast_probe: None,
+    scenario: Scenario,
+) -> None:
     await seed_model(app)
     conversation_id = await make_conversation(client)
-    assert await availability(client, conversation_id) == {"available": True, "reason": None}
+    scenario.arrange(fake_openai)
+    started = asyncio.get_running_loop().time()
+    assert await availability(client, conversation_id) == {
+        "available": scenario.available,
+        "reason": scenario.reason,
+    }
+    assert asyncio.get_running_loop().time() - started < 0.4  # the probe bound holds
+    if scenario.reason in INCONCLUSIVE_REASONS:
+        assert scenario.available is None  # inconclusive is never false
+
+
+@pytest.mark.parametrize("scenario", MATRIX)
+async def test_picker_live_maps_every_listing_outcome(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    fake_openai: FakeOpenAI,
+    fast_probe: None,
+    scenario: Scenario,
+) -> None:
+    await seed_model(app)
+    await seed_model(app, model="second")
+    fake_openai.models.append("second")
+    scenario.arrange(fake_openai)
+    live = scenario.available if scenario.available is not True else True
+    listing_answered = scenario.reason in (None, "model_not_listed")
+    expected = [("second", True if listing_answered else live), ("test-model", live)]
+    assert await picker(client) == expected
+    # One probe per endpoint, not per model.
+    assert sum(1 for r in fake_openai.requests if r.url.path.endswith("/v1/models")) == 1
 
 
 async def test_reason_model_disabled(app: FastAPI, client: httpx.AsyncClient) -> None:
@@ -122,28 +302,30 @@ async def test_disabled_wins_over_listing_and_skips_the_probe(
     assert len(fake_openai.requests) == probes_before
 
 
-async def test_reason_endpoint_unreachable(
-    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+async def test_null_covers_the_inconclusive_endpoint_only(
+    tmp_path: Path, fake_openai: FakeOpenAI
 ) -> None:
-    await seed_model(app)
-    conversation_id = await make_conversation(client)
-    fake_openai.down = True
-    assert await availability(client, conversation_id) == {
-        "available": False,
-        "reason": "endpoint_unreachable",
-    }
+    """An inconclusive listing nulls every model of THAT endpoint and no
+    other: the fake keys the 504 on the host, so two endpoints on one
+    transport diverge."""
 
+    class Split(FakeOpenAI):
+        def _handle(self, request: httpx.Request) -> httpx.Response:
+            if request.url.host == "busy" and request.url.path.endswith("/v1/models"):
+                self.requests.append(request)
+                return httpx.Response(504, json={"error": {"code": "upstream_timeout"}})
+            return super()._handle(request)
 
-async def test_reason_model_not_listed(
-    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
-) -> None:
-    await seed_model(app)
-    conversation_id = await make_conversation(client)
-    fake_openai.models.remove("test-model")
-    assert await availability(client, conversation_id) == {
-        "available": False,
-        "reason": "model_not_listed",
-    }
+    fake = Split(models=["test-model", "a", "b"])
+    async with app_with(tmp_path, fake) as (app, client):
+        await seed_model(app)
+        await seed_model(app, endpoint_id="ep-busy", model="a", base_url="http://busy")
+        await seed_model(app, endpoint_id="ep-busy", model="b", base_url="http://busy")
+        assert await picker(client) == [("test-model", True), ("a", None), ("b", None)]
+        busy = await make_conversation(client, endpoint_id="ep-busy", model="a")
+        healthy = await make_conversation(client)
+        assert await availability(client, busy) == {"available": None, "reason": "upstream_timeout"}
+        assert await availability(client, healthy) == {"available": True, "reason": None}
 
 
 # --- recovery ----------------------------------------------------------------
@@ -170,6 +352,17 @@ async def test_recovery_transitions(
     await set_enabled(app, True)
     assert (await availability(client, conversation_id))["available"] is True
 
+    # Through an inconclusive stretch: null, then whatever the next probe settles.
+    fake_openai.models_status = 502
+    assert await availability(client, conversation_id) == {
+        "available": None,
+        "reason": "upstream_error",
+    }
+    fake_openai.models_status = 503
+    assert (await availability(client, conversation_id))["available"] is False
+    fake_openai.models_status = None
+    assert (await availability(client, conversation_id))["available"] is True
+
 
 # --- the picker (/api/models) ------------------------------------------------
 
@@ -192,6 +385,8 @@ async def test_picker_lists_enabled_models_only(app: FastAPI, client: httpx.Asyn
             "display_name": "test-model",  # falls back to the model id
             "vision": False,
             "live": True,
+            # A bare row is the Always-on preset (no composer control).
+            "reasoning": {"shape": "none", "levels": ["on"], "default": "on"},
         }
     ]
 
@@ -211,25 +406,6 @@ async def test_picker_display_name_and_vision_come_from_settings(
     assert entry["vision"] is True
 
 
-async def test_picker_marks_down_endpoint_models_not_live(
-    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
-) -> None:
-    await seed_model(app)
-    fake_openai.down = True
-    response = await client.get("/api/models", headers=as_user("alice"))
-    assert response.status_code == 200  # shown greyed, never an error
-    assert [(m["model"], m["live"]) for m in response.json()] == [("test-model", False)]
-
-
-async def test_picker_marks_unlisted_model_not_live(
-    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
-) -> None:
-    await seed_model(app)
-    fake_openai.models.remove("test-model")
-    response = await client.get("/api/models", headers=as_user("alice"))
-    assert [(m["model"], m["live"]) for m in response.json()] == [("test-model", False)]
-
-
 async def test_unparseable_base_url_row_degrades_not_500(
     app: FastAPI, client: httpx.AsyncClient
 ) -> None:
@@ -239,12 +415,7 @@ async def test_unparseable_base_url_row_degrades_not_500(
     await seed_model(app)
     await seed_model(app, endpoint_id="ep-bad", model="bad-model", base_url="http://[::1")
 
-    response = await client.get("/api/models", headers=as_user("alice"))
-    assert response.status_code == 200
-    assert {(m["model"], m["live"]) for m in response.json()} == {
-        ("test-model", True),
-        ("bad-model", False),
-    }
+    assert set(await picker(client)) == {("test-model", True), ("bad-model", False)}
 
     response = await client.get("/api/admin/endpoints/ep-bad", headers=as_admin())
     assert response.status_code == 200
@@ -294,3 +465,36 @@ async def test_send_is_409_when_endpoint_down_then_recovers(
         headers=as_user("alice"),
     )
     assert response.status_code == 201
+
+
+async def test_send_refuses_on_false_alone_and_proceeds_when_inconclusive(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+) -> None:
+    """M4: the gate refuses a DEFINITIVE unavailability (503 here) and lets
+    an INCONCLUSIVE probe (504) through — the send itself is the better
+    probe, and the completion route is up."""
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+
+    fake_openai.models_status = 503
+    response = await client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"content": "hello?"},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "error": "model_unavailable",
+        "reason": "endpoint_unreachable",
+    }
+    assert fake_openai.completion_bodies() == []
+
+    fake_openai.models_status = 504
+    response = await client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"content": "hello?"},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["assistant_message"]["content"] == "ok"
+    assert len(fake_openai.completion_bodies()) == 1

@@ -191,7 +191,7 @@ describe("advanceSegments (incremental feed)", () => {
     expect(reassembled(next)).toBe("one\n\ntwo\n\nthree");
   });
 
-  it("frozen-wins guard: a relex block straddling the frozen boundary is refused (audit D4)", () => {
+  it("frozen-wins guard: a relex block straddling the frozen boundary is refused", () => {
     /* Pins the `offset === frozenLength` guard itself. The frozen boundary
      * (7 chars, "one\n\ntw") falls INSIDE the relex's second block
      * ("two\n\n", offsets 5..10), so the boundary walk overshoots (10 ≠ 7)
@@ -208,7 +208,7 @@ describe("advanceSegments (incremental feed)", () => {
   });
 });
 
-describe("source-anchored offsets (audit D3/T5 regression)", () => {
+describe("source-anchored offsets (regression)", () => {
   /* The audit's exact breaking constructs: marked emits NO token for a
    * link-reference definition (and its trailing blank line), and normalizes
    * CRLF away — so any offset summed from token raw lengths drifts. Offsets

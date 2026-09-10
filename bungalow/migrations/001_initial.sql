@@ -1,4 +1,4 @@
--- M0 schema. Later milestones extend via new numbered migrations only.
+-- Initial schema. Later changes come as new numbered migrations only.
 
 CREATE TABLE users (
     uid TEXT PRIMARY KEY,

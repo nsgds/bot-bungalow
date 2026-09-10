@@ -1,0 +1,136 @@
+/* The form vocabulary the settings and admin pages share (Settings,
+ * PromptEditor, Admin, AdminEndpoint, and the shell's
+ * not-found page): buttons, inputs, labels, hints, errors and the `.fields`
+ * card. One copy here instead of five near-identical scoped copies, so the
+ * pages stay visually in step. Scoped under `.forms` — a class each of those
+ * page roots carries — rather than bare element selectors, because the
+ * chat's own buttons (send, copy, the sidebar) have their own looks and must
+ * not pick these up. Svelte scopes component styles by adding a class, so a
+ * component's own rule for the same element (e.g. `.small`, `.swatch`)
+ * has equal or higher specificity and, being emitted after this file, wins
+ * on a tie. Colours are tokens only (tokens.css). */
+
+.forms button {
+  font: inherit;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.forms button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.forms .primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border: 0;
+  padding: 0.5rem 1rem;
+  font-weight: 600;
+}
+
+.forms .primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.forms .secondary {
+  background: var(--bg-elev);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  padding: calc(0.5rem - 1px) calc(0.9rem - 1px);
+}
+
+.forms .secondary:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.forms .danger {
+  background: var(--bg-elev);
+  color: var(--danger);
+  border: 1px solid var(--border);
+  padding: calc(0.5rem - 1px) calc(0.9rem - 1px);
+}
+
+.forms .danger:hover:not(:disabled) {
+  background: var(--danger-tint);
+  border-color: var(--danger);
+}
+
+.forms .small {
+  font-size: 0.8rem;
+  padding: calc(0.35rem - 1px) calc(0.6rem - 1px);
+}
+
+.forms label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--fg-dim);
+}
+
+/* A checkbox with its caption on one line. */
+.forms label.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--fg);
+  font-weight: 500;
+  font-size: 0.85rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.forms .check input {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
+.forms input:not([type="checkbox"]),
+.forms textarea {
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+  font-weight: 400;
+  min-width: 0;
+}
+
+.forms input:focus,
+.forms textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.forms input:disabled {
+  opacity: 0.6;
+}
+
+.forms .hint {
+  font-size: 0.85rem;
+  color: var(--fg-dim);
+}
+
+.forms .error {
+  color: var(--danger);
+}
+
+.forms .field-error {
+  margin: -0.3rem 0 0.4rem;
+  font-size: 0.8rem;
+  color: var(--danger);
+}
+
+/* A card of fields. */
+.forms .fields {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+}

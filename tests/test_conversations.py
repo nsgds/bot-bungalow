@@ -1,31 +1,52 @@
 """Conversation CRUD + title rule + non-streaming send (happy path and
 rollback-to-draft), all through the HTTP surface with the fake upstream.
 
-Schema guards stay at the top: the migrated schema matches the M1.5 contract
-(and nothing from M2+ ships early) and the app boots on a fresh data dir.
+Schema guards stay at the top: the migrated schema is pinned column by
+column at the current migration, and the app boots on a fresh data dir.
+
+Also here: the send-failure wire (``code`` on the 502 body, the
+``upstream_timeout`` vocabulary for a read timeout, a connect timeout staying
+``upstream_unreachable``), the ``context_overflow`` object, and
+``prompt_tokens`` on the buffered reply.
+
+The per-model reasoning LEVEL on the send (the row's default when
+null, each shape's fragment on the wire, 422 on an id the row lacks), the
+detail's ``reasoning`` / effective ``reasoning_level`` / stale flag, the
+replayed history under ``resend_reasoning`` and the fit re-check counting it.
+
+The system-prompt snapshot — pinned at creation, visible on list/detail,
+sent upstream as the leading ``system`` message (counted by the fit
+re-check), unchanged by every later route and by library edits; a
+conversation without one sends no ``system`` message at all.
 """
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
 import pytest
-from conftest import as_user, seed_model
+from conftest import as_user, seed_model, seed_prompt
 from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 
+from bungalow import reasoning
 from bungalow.db import connect, db_path, run_migrations
+from bungalow.routes.conversations import TITLE_MAX_CHARS
+from bungalow.routes.prompts import BODY_MAX_CHARS, NAME_MAX_CHARS
 
 JSON = {"Content-Type": "application/json"}
+SYSTEM = {"name": "House style", "body": "Answer briefly.\nUse British spelling."}
 
 
 class ChatFlakyFake(FakeOpenAI):
     """FakeOpenAI with chat-only failure modes /v1/models cannot see:
     ``chat_down`` (endpoint dies between the availability probe and the send),
     ``chat_timeout`` (the configured upstream timeout expires — the hung-engine
-    case), ``fail_echo`` (a 400 whose JSON body echoes the prompt back —
+    case; ``chat_timeout_exc`` picks ``ReadTimeout``, the default, or
+    ``ConnectTimeout``), ``fail_echo`` (a 400 whose JSON body echoes the prompt back —
     escaped, the way real error bodies quote it), and ``fail_echo_headers`` (a
     gateway-style 400 error page that echoes the request headers,
     Authorization included)."""
@@ -34,6 +55,7 @@ class ChatFlakyFake(FakeOpenAI):
         super().__init__(models)
         self.chat_down: bool = False
         self.chat_timeout: bool = False
+        self.chat_timeout_exc: type[httpx.TimeoutException] = httpx.ReadTimeout
         self.fail_echo: bool = False
         self.fail_echo_headers: bool = False
 
@@ -44,7 +66,7 @@ class ChatFlakyFake(FakeOpenAI):
                 raise httpx.ConnectError("chat is down", request=request)
             if self.chat_timeout:
                 self.requests.append(request)
-                raise httpx.ReadTimeout("upstream timeout", request=request)
+                raise self.chat_timeout_exc("upstream timeout", request=request)
             if self.fail_echo:
                 self.requests.append(request)
                 last = json.loads(request.content.decode())["messages"][-1]["content"]
@@ -62,15 +84,37 @@ def fake_openai() -> ChatFlakyFake:
 
 
 async def create_conversation(
-    client: httpx.AsyncClient, uid: str = "alice", endpoint_id: str = "ep-1"
+    client: httpx.AsyncClient,
+    uid: str = "alice",
+    endpoint_id: str = "ep-1",
+    system_prompt: dict | None = None,
 ) -> dict:
-    response = await client.post(
-        "/api/conversations",
-        json={"endpoint_id": endpoint_id, "model": "test-model"},
+    body: dict = {"endpoint_id": endpoint_id, "model": "test-model"}
+    if system_prompt is not None:
+        body["system_prompt"] = system_prompt
+    response = await client.post("/api/conversations", json=body, headers=as_user(uid))
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def detail_of(client: httpx.AsyncClient, conversation_id: str, uid: str = "alice") -> dict:
+    response = await client.get(f"/api/conversations/{conversation_id}", headers=as_user(uid))
+    assert response.status_code == 200
+    return response.json()
+
+
+async def send(
+    client: httpx.AsyncClient,
+    conversation_id: str,
+    content: str,
+    uid: str = "alice",
+    **fields: object,
+) -> httpx.Response:
+    return await client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"content": content, **fields},
         headers=as_user(uid),
     )
-    assert response.status_code == 201
-    return response.json()
 
 
 # --- schema guards -----------------------------------------------------------
@@ -85,7 +129,7 @@ async def _columns(db_file: Path, table: str) -> set[str]:
         await db.close()
 
 
-async def test_migrations_create_m15_schema(tmp_path: Path) -> None:
+async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
     db_file = tmp_path / "t.db"
     await run_migrations(db_file)
 
@@ -95,16 +139,33 @@ async def test_migrations_create_m15_schema(tmp_path: Path) -> None:
         tables = {row["name"] for row in await cursor.fetchall()}
         cursor = await db.execute("PRAGMA user_version")
         version = int((await cursor.fetchone())[0])
+        cursor = await db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'attachments'"
+        )
+        attachment_indexes = {row["name"] for row in await cursor.fetchall()}
     finally:
         await db.close()
-    assert {"users", "endpoints", "model_settings", "conversations", "messages"} <= tables
-    # A fresh DB lands at the M1.5 migration.
-    assert version == 3
-    # M1.5 subset guard: M2+ tables must not ship early.
-    assert not {"prompts", "user_settings", "attachments"} & tables
+    assert {
+        "users",
+        "endpoints",
+        "model_settings",
+        "conversations",
+        "messages",
+        "attachments",
+        "prompts",
+        "user_settings",
+        "wizard_runs",
+    } <= tables
+    # A fresh DB lands at the newest migration (009: the context_probes
+    # table); 008 is the one migration that drops columns.
+    assert version == 9
+    # 005 drops the M2 partial index the janitor's query never used; the
+    # message_id index it does use stays.
+    assert "idx_attachments_message" in attachment_indexes
+    assert "idx_attachments_orphans" not in attachment_indexes
 
-    # M1.5 subset guard on columns: no system_prompt/summary (M3/M4) on
-    # conversations, no prompt_tokens (M4 usage capture) on messages.
+    # M4 subset guard on columns: the snapshot pair and the compaction
+    # triple on conversations, prompt_tokens on messages, nothing further.
     conv_cols = await _columns(db_file, "conversations")
     assert {
         "id",
@@ -112,11 +173,31 @@ async def test_migrations_create_m15_schema(tmp_path: Path) -> None:
         "endpoint_id",
         "model",
         "title",
+        "system_prompt",
+        "system_prompt_name",
         "draft",
         "composer_prefs",
+        "summary",
+        "summary_upto_message_id",
+        "summary_created_at",
         "created_at",
         "updated_at",
     } == conv_cols
+    assert await _columns(db_file, "prompts") == {
+        "id",
+        "owner_uid",
+        "name",
+        "body",
+        "created_at",
+        "updated_at",
+    }
+    # No user-level reasoning default (shape-dependent).
+    assert await _columns(db_file, "user_settings") == {
+        "uid",
+        "color_scheme",
+        "default_streaming",
+        "updated_at",
+    }
     msg_cols = await _columns(db_file, "messages")
     assert msg_cols == {
         "id",
@@ -125,10 +206,13 @@ async def test_migrations_create_m15_schema(tmp_path: Path) -> None:
         "content",
         "reasoning",
         "reasoning_enabled",
+        "reasoning_level",
         "streamed",
         "long_response",
+        "prompt_tokens",
         "created_at",
     }
+    # The M1 fragment pair is gone from both tables (per-model struct instead).
     endpoint_cols = await _columns(db_file, "endpoints")
     assert endpoint_cols == {
         "id",
@@ -137,8 +221,6 @@ async def test_migrations_create_m15_schema(tmp_path: Path) -> None:
         "api_key",
         "output_cap_param",
         "send_include_usage",
-        "reasoning_on_json",
-        "reasoning_off_json",
         "created_at",
     }
     settings_cols = await _columns(db_file, "model_settings")
@@ -150,17 +232,28 @@ async def test_migrations_create_m15_schema(tmp_path: Path) -> None:
         "context_length",
         "vision",
         "max_output_tokens",
-        "extended_max_output_tokens",
         "display_name",
-        "reasoning_on_json",
-        "reasoning_off_json",
+        "reasoning_shape",
+        "reasoning_levels",
+        "reasoning_default",
+        "reasoning_fragments",
+        "resend_reasoning",
+    }
+    assert await _columns(db_file, "wizard_runs") == {
+        "endpoint_id",
+        "model",
+        "ran_at",
+        "report",
+        "proposed",
+        "unmeasured",
     }
 
 
-async def test_m1_migration_defaults(tmp_path: Path) -> None:
-    """The M1 ALTERs must not disturb existing rows' semantics: fragments
-    default to the inert '{}' on endpoints and to NULL (= inherit) on
-    model_settings; toggle snapshots default to 0."""
+async def test_m35_struct_defaults(tmp_path: Path) -> None:
+    """A bare model_settings insert (no struct given) is the Always on
+    preset — no control, plain requests — and a bare message row has no
+    level (the pre-M3.5 marker); the M1 toggle snapshots still default to
+    0."""
     db_file = tmp_path / "t.db"
     await run_migrations(db_file)
     db = await connect(db_file)
@@ -172,15 +265,65 @@ async def test_m1_migration_defaults(tmp_path: Path) -> None:
             "INSERT INTO model_settings (id, endpoint_id, model, context_length)"
             " VALUES ('m', 'e', 'mod', 8192)"
         )
-        await db.commit()
-        cursor = await db.execute("SELECT reasoning_on_json, reasoning_off_json FROM endpoints")
-        row = await cursor.fetchone()
-        assert (row["reasoning_on_json"], row["reasoning_off_json"]) == ("{}", "{}")
-        cursor = await db.execute(
-            "SELECT reasoning_on_json, reasoning_off_json FROM model_settings"
+        await db.execute(
+            "INSERT INTO users (uid, username, is_seen_admin, last_seen) VALUES ('u', 'u', 0, 't')"
         )
+        await db.execute(
+            "INSERT INTO conversations (id, user_uid, endpoint_id, model, title, created_at,"
+            " updated_at) VALUES ('c', 'u', 'e', 'mod', 't', 't', 't')"
+        )
+        await db.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, created_at)"
+            " VALUES ('msg', 'c', 'user', 'hi', 't')"
+        )
+        await db.commit()
+        cursor = await db.execute("SELECT * FROM model_settings")
         row = await cursor.fetchone()
-        assert (row["reasoning_on_json"], row["reasoning_off_json"]) == (None, None)
+        assert reasoning.config_from_row(row) == reasoning.ALWAYS_ON
+        assert (row["reasoning_shape"], row["reasoning_default"], row["resend_reasoning"]) == (
+            "none",
+            "on",
+            0,
+        )
+        cursor = await db.execute(
+            "SELECT reasoning, reasoning_enabled, reasoning_level, streamed, long_response"
+            " FROM messages"
+        )
+        assert tuple(await cursor.fetchone()) == (None, 0, None, 0, 0)
+    finally:
+        await db.close()
+
+
+async def test_m3_migration_defaults(tmp_path: Path) -> None:
+    """005 must leave existing conversations without a snapshot (NULL pair),
+    key the library on users (FK), and give user_settings the shipped
+    defaults: streaming on, the default scheme."""
+    db_file = tmp_path / "t.db"
+    await run_migrations(db_file)
+    db = await connect(db_file)
+    try:
+        await db.execute(
+            "INSERT INTO users (uid, username, is_seen_admin, last_seen) VALUES ('u', 'u', 0, 't')"
+        )
+        await db.execute(
+            "INSERT INTO endpoints (id, name, base_url, created_at) VALUES ('e', 'n', 'u', 't')"
+        )
+        await db.execute(
+            "INSERT INTO conversations (id, user_uid, endpoint_id, model, title, created_at,"
+            " updated_at) VALUES ('c', 'u', 'e', 'm', 't', 't', 't')"
+        )
+        await db.execute("INSERT INTO user_settings (uid, updated_at) VALUES ('u', 't')")
+        await db.commit()
+        cursor = await db.execute("SELECT system_prompt, system_prompt_name FROM conversations")
+        assert tuple(await cursor.fetchone()) == (None, None)
+        cursor = await db.execute("SELECT * FROM user_settings")
+        row = await cursor.fetchone()
+        assert (row["color_scheme"], row["default_streaming"]) == ("lavender-light", 1)
+        with pytest.raises(sqlite3.IntegrityError):  # owner must exist
+            await db.execute(
+                "INSERT INTO prompts (id, owner_uid, name, body, created_at, updated_at)"
+                " VALUES ('p', 'ghost', 'n', 'b', 't', 't')"
+            )
     finally:
         await db.close()
 
@@ -288,6 +431,22 @@ async def test_rename(app: FastAPI, client: httpx.AsyncClient) -> None:
     assert response.status_code == 422
 
 
+async def test_rename_title_bound(app: FastAPI, client: httpx.AsyncClient) -> None:
+    """M3.5: TITLE_MAX_CHARS after strip — surrounding whitespace does not
+    count, one character more is a 422 and the stored title is untouched."""
+    await seed_model(app)
+    conversation = await create_conversation(client)
+    url = f"/api/conversations/{conversation['id']}"
+    longest = "t" * TITLE_MAX_CHARS
+    response = await client.put(url, json={"title": f"  {longest}  "}, headers=as_user("alice"))
+    assert response.status_code == 200, response.text
+    assert response.json()["title"] == longest
+    response = await client.put(url, json={"title": longest + "!"}, headers=as_user("alice"))
+    assert response.status_code == 422
+    assert f"at most {TITLE_MAX_CHARS} characters" in response.json()["detail"][0]["msg"]
+    assert (await detail_of(client, conversation["id"]))["title"] == longest
+
+
 async def test_delete_cascades_messages(app: FastAPI, client: httpx.AsyncClient) -> None:
     await seed_model(app)
     conversation = await create_conversation(client)
@@ -358,7 +517,7 @@ async def test_send_happy_path(
 ) -> None:
     await seed_model(app)
     conversation = await create_conversation(client)
-    # Always-stream (M1.5): even a stream=false send hits the fake streamed.
+    # Always-stream: even a stream=false send hits the fake streamed.
     fake_openai.script_stream(["Hello back!"], finish_reason="stop")
 
     response = await client.post(
@@ -530,12 +689,13 @@ async def test_send_unexpected_exception_still_rolls_back(
     assert response.json()["messages"] == []
 
 
-async def test_send_timeout_names_the_timeout_in_502_detail(
+async def test_send_read_timeout_is_upstream_timeout_not_unreachable(
     app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
 ) -> None:
-    """PLAN: a timeout rolls back like any upstream failure AND the notice
-    names the timeout — a hung engine must not present like an instant
-    connection refusal (same error code, distinct detail)."""
+    """M4: a READ timeout rolls back like any upstream failure but is its
+    own error — the host was reached, so the client must neither flip
+    availability nor say "start the model" (a long prefill looks exactly
+    like this)."""
     await seed_model(app)
     conversation = await create_conversation(client)
     fake_openai.chat_timeout = True
@@ -546,16 +706,76 @@ async def test_send_timeout_names_the_timeout_in_502_detail(
         headers=as_user("alice"),
     )
     assert response.status_code == 502
-    body = response.json()
-    assert body["error"] == "upstream_unreachable"  # availability mapping unchanged
-    assert body["status"] is None
-    assert body["detail"] == "timed out waiting for the model"
-    assert body["draft"] == "Never answered"
-
+    assert response.json() == {
+        "error": "upstream_timeout",
+        "status": None,
+        "code": None,
+        "detail": "the model was reached but did not answer in time",
+        "draft": "Never answered",
+    }
     response = await client.get(
         f"/api/conversations/{conversation['id']}", headers=as_user("alice")
     )
     assert response.json()["messages"] == []
+
+
+async def test_send_connect_timeout_stays_upstream_unreachable(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """The other half of the split: a CONNECT timeout means the host never
+    answered — definitive, the M1 vocabulary (the client's availability
+    mapping flips on it), with the timeout still named in the detail."""
+    await seed_model(app)
+    conversation = await create_conversation(client)
+    fake_openai.chat_timeout = True
+    fake_openai.chat_timeout_exc = httpx.ConnectTimeout
+
+    response = await client.post(
+        f"/api/conversations/{conversation['id']}/messages",
+        json={"content": "Never connected"},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 502
+    assert response.json() == {
+        "error": "upstream_unreachable",
+        "status": None,
+        "code": None,
+        "detail": "timed out connecting to the endpoint",
+        "draft": "Never connected",
+    }
+    assert (await detail_of(client, conversation["id"]))["messages"] == []
+
+
+async def test_send_rejection_carries_the_gateway_code(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """A router's ``{"error": {"code": ...}}`` body reaches the client as
+    ``code`` — the token only, the body text still never relayed — so a 503
+    ``model_not_running`` can be told from any other 503. No code, or one
+    that is not an identifier token, reads as null."""
+    await seed_model(app)
+    conversation = await create_conversation(client)
+    fake_openai.fail_status = 503
+    fake_openai.fail_body = {
+        "error": {"code": "model_not_running", "message": "start it: Never sent"}
+    }
+    response = await send(client, conversation["id"], "Never sent")
+    assert response.status_code == 502
+    body = response.json()
+    assert (body["error"], body["status"], body["code"]) == (
+        "upstream_rejected",
+        503,
+        "model_not_running",
+    )
+    assert body["detail"] == "upstream rejected (503)"
+    assert "start it" not in response.text
+
+    fake_openai.fail_body = {"error": {"code": "not a token: Never sent"}}
+    assert (await send(client, conversation["id"], "Never sent")).json()["code"] is None
+    fake_openai.fail_body = {"error": {"code": 503}}
+    assert (await send(client, conversation["id"], "Never sent")).json()["code"] is None
+    fake_openai.fail_body = None
+    assert (await send(client, conversation["id"], "Never sent")).json()["code"] is None
 
 
 async def test_send_unreachable_mid_send_rolls_back_to_draft(
@@ -580,3 +800,524 @@ async def test_send_unreachable_mid_send_rolls_back_to_draft(
         f"/api/conversations/{conversation['id']}", headers=as_user("alice")
     )
     assert response.json()["messages"] == []
+
+
+# --- system prompt ------------------------------------------------------
+
+
+async def test_create_with_snapshot_shows_on_list_and_detail(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    await seed_model(app)
+    with_prompt = await create_conversation(client, system_prompt=SYSTEM)
+    assert with_prompt["system_prompt_name"] == "House style"
+    assert "system_prompt" not in with_prompt  # the text is on the detail only
+    without = await create_conversation(client)
+    assert without["system_prompt_name"] is None
+    explicit_null = await create_conversation(client, system_prompt=None)
+    response = await client.post(
+        "/api/conversations",
+        json={"endpoint_id": "ep-1", "model": "test-model", "system_prompt": None},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 201 and response.json()["system_prompt_name"] is None
+
+    response = await client.get("/api/conversations", headers=as_user("alice"))
+    names = {c["id"]: c["system_prompt_name"] for c in response.json()}
+    assert names[with_prompt["id"]] == "House style"
+    assert names[without["id"]] is None and names[explicit_null["id"]] is None
+
+    detail = await detail_of(client, with_prompt["id"])
+    assert detail["system_prompt"] == SYSTEM["body"]
+    assert detail["system_prompt_name"] == "House style"
+    detail = await detail_of(client, without["id"])
+    assert detail["system_prompt"] is None and detail["system_prompt_name"] is None
+
+
+async def test_snapshot_bounds_are_422_and_nothing_is_created(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    await seed_model(app)
+    rejected = [
+        {"name": "", "body": "ok"},
+        {"name": "   ", "body": "ok"},
+        {"name": "n" * (NAME_MAX_CHARS + 1), "body": "ok"},
+        {"name": "ok", "body": ""},
+        {"name": "ok", "body": "b" * (BODY_MAX_CHARS + 1)},
+        {"name": "ok"},
+        {"body": "ok"},
+        "just a string",
+    ]
+    for prompt in rejected:
+        response = await client.post(
+            "/api/conversations",
+            json={"endpoint_id": "ep-1", "model": "test-model", "system_prompt": prompt},
+            headers=as_user("alice"),
+        )
+        assert response.status_code == 422, prompt
+    response = await client.get("/api/conversations", headers=as_user("alice"))
+    assert response.json() == []
+
+    # Edges, and the name is stored stripped while the body stays verbatim.
+    edge = {"name": "  " + "n" * NAME_MAX_CHARS + "  ", "body": " " + "b" * (BODY_MAX_CHARS - 1)}
+    created = await create_conversation(client, system_prompt=edge)
+    assert created["system_prompt_name"] == "n" * NAME_MAX_CHARS
+    assert (await detail_of(client, created["id"]))["system_prompt"] == edge["body"]
+
+
+async def test_history_leads_with_the_system_message(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """The snapshot is the FIRST upstream message on every turn, exactly
+    once; a conversation without one sends no system role at all."""
+    await seed_model(app)
+    conversation = await create_conversation(client, system_prompt=SYSTEM)
+    fake_openai.script_stream(["Hello back!"])
+    assert (await send(client, conversation["id"], "Hello there")).status_code == 201
+    assert fake_openai.last_body()["messages"] == [
+        {"role": "system", "content": SYSTEM["body"]},
+        {"role": "user", "content": "Hello there"},
+    ]
+    fake_openai.script_stream(["Turn two"])
+    assert (await send(client, conversation["id"], "And again")).status_code == 201
+    sent = fake_openai.last_body()["messages"]
+    assert [(m["role"], m["content"]) for m in sent] == [
+        ("system", SYSTEM["body"]),
+        ("user", "Hello there"),
+        ("assistant", "Hello back!"),
+        ("user", "And again"),
+    ]
+    # The system message is never a stored turn.
+    roles = [m["role"] for m in (await detail_of(client, conversation["id"]))["messages"]]
+    assert roles == ["user", "assistant", "user", "assistant"]
+
+    # Control: no snapshot, no system message.
+    plain = await create_conversation(client)
+    assert (await send(client, plain["id"], "Hello there")).status_code == 201
+    assert fake_openai.last_body()["messages"] == [{"role": "user", "content": "Hello there"}]
+    assert (await send(client, plain["id"], "Again")).status_code == 201
+    assert [m["role"] for m in fake_openai.last_body()["messages"]] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+
+
+async def test_snapshot_is_immutable_and_survives_library_edits(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """Snapshot, not reference: editing or deleting the library row it came
+    from changes nothing; no conversation route writes the pair (a rename
+    body carrying it is ignored, the draft PUT and a send leave it alone)."""
+    await seed_model(app)
+    response = await client.post("/api/prompts", json=SYSTEM, headers=as_user("alice"))
+    assert response.status_code == 201
+    prompt_id = response.json()["id"]
+    preset_id = await seed_prompt(app, name="Preset", body="Preset text.")
+    conversation = await create_conversation(client, system_prompt=SYSTEM)
+    from_preset = await create_conversation(
+        client, system_prompt={"name": "Preset", "body": "Preset text."}
+    )
+
+    response = await client.put(
+        f"/api/prompts/{prompt_id}",
+        json={"name": "Renamed", "body": "Edited text."},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 200
+    response = await client.delete(f"/api/prompts/{prompt_id}", headers=as_user("alice") | JSON)
+    assert response.status_code == 204
+    db = await connect(db_path(app.state.settings.data_dir))
+    try:
+        await db.execute("DELETE FROM prompts WHERE id = ?", (preset_id,))
+        await db.commit()
+    finally:
+        await db.close()
+
+    response = await client.put(
+        f"/api/conversations/{conversation['id']}",
+        json={"title": "Renamed chat", "system_prompt": {"name": "X", "body": "Y"}},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 200
+    assert response.json()["title"] == "Renamed chat"
+    assert response.json()["system_prompt_name"] == "House style"
+    response = await client.put(
+        f"/api/conversations/{conversation['id']}/draft",
+        json={"draft": "typing", "system_prompt": None},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 200
+    fake_openai.script_stream(["ok"])
+    assert (await send(client, conversation["id"], "go")).status_code == 201
+    assert fake_openai.last_body()["messages"][0] == {"role": "system", "content": SYSTEM["body"]}
+
+    detail = await detail_of(client, conversation["id"])
+    assert (detail["title"], detail["system_prompt_name"], detail["system_prompt"]) == (
+        "Renamed chat",
+        "House style",
+        SYSTEM["body"],
+    )
+    detail = await detail_of(client, from_preset["id"])
+    assert (detail["system_prompt_name"], detail["system_prompt"]) == ("Preset", "Preset text.")
+
+
+async def test_fit_recheck_counts_the_system_prompt(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """The snapshot is prompt tokens on every turn, so the send-time fit
+    re-check charges it: a message that fits without one is 422 with it —
+    before any insert and with no chat request — and the detail's estimate
+    includes its characters."""
+    # room: 4452 - (4096 + 256) = 100 tokens (M5.2: the cap plus the clamp margin)
+    await seed_model(app, context_length=4452)
+    long_prompt = {"name": "Long", "body": "x" * 380}  # 95 tokens by chars // 4
+    conversation = await create_conversation(client, system_prompt=long_prompt)
+    plain = await create_conversation(client)
+    message = "y" * 40  # 10 tokens; 105 with the prompt
+
+    probes_before = len(fake_openai.requests)
+    response = await send(client, conversation["id"], message)
+    assert response.status_code == 422, response.text
+    # The typed object the client renders (with its Compact action).
+    assert response.json()["detail"] == {
+        "error": "context_overflow",
+        "estimate": 105,
+        "room": 100,
+        "context_length": 4452,
+        "reserved": 4096 + 256,
+    }
+    probes = fake_openai.requests[probes_before:]
+    assert [r.url.path.endswith("/v1/models") for r in probes] == [True]  # probe ran, no chat
+    assert (await detail_of(client, conversation["id"]))["messages"] == []
+
+    # Control: the same message without the snapshot fits.
+    assert (await send(client, plain["id"], message)).status_code == 201
+
+
+
+# --- reasoning levels --------------------------------------------------
+
+
+async def _chat_bodies(fake: FakeOpenAI) -> list[dict]:
+    return [
+        json.loads(r.content.decode())
+        for r in fake.requests
+        if r.url.path.endswith("/v1/chat/completions")
+    ]
+
+
+async def test_send_on_a_switch_row(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """Null/omitted = the row's default (the switch preset starts off) and
+    an explicit ``on`` picks the ON fragment; the resolved id rides both
+    message rows on the wire and in the DB."""
+    await seed_model(app, preset="switch_enable_thinking")
+    conversation = await create_conversation(client)
+    fake_openai.script_stream(["plain"])
+    response = await send(client, conversation["id"], "first")
+    assert response.status_code == 201, response.text
+    assert fake_openai.last_body()["chat_template_kwargs"] == {"enable_thinking": False}
+    result = response.json()
+    assert result["user_message"]["reasoning_level"] == "off"
+    assert result["assistant_message"]["reasoning_level"] == "off"
+    assert result["assistant_message"]["reasoning_enabled"] is False
+
+    fake_openai.script_stream([{"reasoning": "let me think"}, "thought out"])
+    response = await send(client, conversation["id"], "second", reasoning_level="on")
+    assert response.status_code == 201, response.text
+    assert fake_openai.last_body()["chat_template_kwargs"] == {"enable_thinking": True}
+    result = response.json()
+    assert result["user_message"]["reasoning_level"] == "on"
+    assert result["assistant_message"]["reasoning_level"] == "on"
+    assert result["assistant_message"]["reasoning"] == "let me think"
+    assert result["assistant_message"]["reasoning_enabled"] is True
+
+    fake_openai.script_stream(["explicit off"])
+    response = await send(client, conversation["id"], "third", reasoning_level="off")
+    assert response.status_code == 201
+    assert fake_openai.last_body()["chat_template_kwargs"] == {"enable_thinking": False}
+    # An explicit null is the default too.
+    fake_openai.script_stream(["null"])
+    response = await send(client, conversation["id"], "fourth", reasoning_level=None)
+    assert response.status_code == 201
+    assert response.json()["user_message"]["reasoning_level"] == "off"
+
+    detail = await detail_of(client, conversation["id"])
+    levels = [m["reasoning_level"] for m in detail["messages"]]
+    assert levels == ["off", "off", "on", "on", "off", "off", "off", "off"]
+
+
+async def test_send_on_a_dial_row(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    await seed_model(app, preset="dial_reasoning_effort")
+    conversation = await create_conversation(client)
+    for level, expected in ((None, "medium"), ("high", "high"), ("low", "low")):
+        fake_openai.script_stream(["ok"])
+        response = await send(client, conversation["id"], f"at {level}", reasoning_level=level)
+        assert response.status_code == 201, response.text
+        body = fake_openai.last_body()
+        assert body["reasoning_effort"] == expected  # the top-level field
+        assert "chat_template_kwargs" not in body
+        assert response.json()["assistant_message"]["reasoning_level"] == expected
+
+
+async def test_send_on_none_rows_is_plain(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """Both none presets send no reasoning key at all; the level id still
+    lands on the rows (``on`` for Always on, ``off`` for No reasoning), and
+    ``reasoning_enabled`` says whether a trace arrived, not what the level
+    was — deriving it from the level would write false beside a stored trace
+    on every Always-on message."""
+    await seed_model(app)  # always_on
+    await seed_model(app, endpoint_id="ep-2", model="test-model", preset="no_reasoning")
+    always_on = await create_conversation(client)
+    fake_openai.script_stream([{"reasoning_content": "traced"}, "answer"])
+    response = await send(client, always_on["id"], "hi")
+    assert response.status_code == 201, response.text
+    body = fake_openai.last_body()
+    assert "chat_template_kwargs" not in body and "reasoning_effort" not in body
+    assistant = response.json()["assistant_message"]
+    assert (assistant["reasoning_level"], assistant["reasoning_enabled"]) == ("on", True)
+    assert assistant["reasoning"] == "traced"
+
+    no_reasoning = await create_conversation(client, endpoint_id="ep-2")
+    fake_openai.script_stream(["answer"])
+    response = await send(client, no_reasoning["id"], "hi")
+    assert response.status_code == 201, response.text
+    body = fake_openai.last_body()
+    assert "chat_template_kwargs" not in body and "reasoning_effort" not in body
+    assistant = response.json()["assistant_message"]
+    assert (assistant["reasoning_level"], assistant["reasoning_enabled"]) == ("off", False)
+
+
+async def test_send_with_a_level_the_row_lacks_is_422(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """Never a silent substitution: an explicit id outside the row's levels
+    is refused naming them, before anything persists and with no chat
+    request; a non-string is a 422 too. ``on`` on a none row is fine."""
+    await seed_model(app, preset="switch_enable_thinking")
+    conversation = await create_conversation(client)
+    before = len(fake_openai.requests)
+    for level in ("medium", "ON", "", "true"):
+        response = await send(client, conversation["id"], "hi", reasoning_level=level)
+        assert response.status_code == 422, (level, response.text)
+        detail = response.json()["detail"]
+        assert "off" in detail and "on" in detail, detail
+    for level in (True, 1, ["on"]):
+        response = await send(client, conversation["id"], "hi", reasoning_level=level)
+        assert response.status_code == 422, level
+    assert not await _chat_bodies(fake_openai)
+    assert len(fake_openai.requests) - before <= 4  # the availability probes only
+    assert (await detail_of(client, conversation["id"]))["messages"] == []
+    assert (await detail_of(client, conversation["id"]))["title"] == "New conversation"
+
+
+async def test_detail_reasoning_and_effective_level(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """The detail carries the row's config and the EFFECTIVE level: the
+    stored ``composer_prefs.reasoning_level`` when the row has it, the
+    default otherwise — flagged stale when a stored id was overridden (the
+    row reclassified under it), never when the pref is null or absent. The
+    prefs themselves are served as stored."""
+    await seed_model(app, preset="switch_enable_thinking")
+    conversation = await create_conversation(client)
+    url = f"/api/conversations/{conversation['id']}"
+    detail = await detail_of(client, conversation["id"])
+    assert detail["reasoning"] == {"shape": "switch", "levels": ["off", "on"], "default": "off"}
+    assert (detail["reasoning_level"], detail["reasoning_level_stale"]) == ("off", False)
+    assert detail["composer_prefs"] is None
+
+    async def put_prefs(stored: dict | None) -> httpx.Response:
+        return await client.put(
+            url + "/draft",
+            json={"draft": "x", "composer_prefs": stored},
+            headers=as_user("alice"),
+        )
+
+    prefs = {"reasoning_level": "on", "streaming": True}
+    response = await put_prefs(prefs)
+    assert response.status_code == 200, response.text
+    assert response.json()["composer_prefs"] == prefs
+    detail = await detail_of(client, conversation["id"])
+    assert (detail["reasoning_level"], detail["reasoning_level_stale"]) == ("on", False)
+    assert detail["composer_prefs"] == prefs
+
+    # A null level, and prefs without the key: the default, not stale.
+    for stored in ({**prefs, "reasoning_level": None}, {"streaming": True}):
+        response = await put_prefs(stored)
+        assert response.status_code == 200, response.text
+        detail = await detail_of(client, conversation["id"])
+        assert (detail["reasoning_level"], detail["reasoning_level_stale"]) == ("off", False)
+    assert detail["composer_prefs"] == {"reasoning_level": None, "streaming": True}
+
+    # The prefs shape is strict: unknown keys (the M1 boolean included),
+    # non-string ids and over-long ids are 422.
+    for bad in (
+        {"reasoning": True, "streaming": True},
+        {**prefs, "reasoning_level": True},
+        {**prefs, "reasoning_level": "x" * (reasoning.LEVEL_ID_MAX_CHARS + 1)},
+        {**prefs, "extra": 1},
+    ):
+        response = await put_prefs(bad)
+        assert response.status_code == 422, bad
+    # A level the row does not (yet) have is stored — the row can change —
+    # and resolves to the default, flagged stale.
+    response = await put_prefs({**prefs, "reasoning_level": "high"})
+    assert response.status_code == 200
+    detail = await detail_of(client, conversation["id"])
+    assert (detail["reasoning_level"], detail["reasoning_level_stale"]) == ("off", True)
+
+    # The wizard (or an admin) reclassifies the row to a dial under a stored
+    # switch id: the default with the stale flag, the config the new one.
+    assert (await put_prefs(prefs)).status_code == 200
+    columns = reasoning.validate_struct(reasoning.preset_values("dial_reasoning_effort")).columns()
+    db = await connect(db_path(app.state.settings.data_dir))
+    try:
+        await db.execute(
+            "UPDATE model_settings SET reasoning_shape = ?, reasoning_levels = ?,"
+            " reasoning_default = ?, reasoning_fragments = ?, resend_reasoning = ?",
+            tuple(columns[field] for field in reasoning.STRUCT_FIELDS),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    detail = await detail_of(client, conversation["id"])
+    assert detail["reasoning"] == {
+        "shape": "dial",
+        "levels": ["low", "medium", "high"],
+        "default": "medium",
+    }
+    assert (detail["reasoning_level"], detail["reasoning_level_stale"]) == ("medium", True)
+    assert detail["composer_prefs"]["reasoning_level"] == "on"  # stored, untouched
+    # A send with no level goes out at the new default; the stale pref is
+    # not consulted (the client sends what it shows).
+    fake_openai.script_stream(["ok"])
+    assert (await send(client, conversation["id"], "hi")).status_code == 201
+    assert fake_openai.last_body()["reasoning_effort"] == "medium"
+
+    # The row gone: no config, no level, not stale; the M2 vision rule holds.
+    db = await connect(db_path(app.state.settings.data_dir))
+    try:
+        await db.execute("DELETE FROM model_settings")
+        await db.commit()
+    finally:
+        await db.close()
+    detail = await detail_of(client, conversation["id"])
+    assert detail["reasoning"] is None
+    assert (detail["reasoning_level"], detail["reasoning_level_stale"]) == (None, False)
+    assert detail["vision"] is False
+
+
+async def test_models_carry_reasoning_config(app: FastAPI, client: httpx.AsyncClient) -> None:
+    await seed_model(app, preset="dial_reasoning_effort_replay")
+    await seed_model(app, endpoint_id="ep-2", model="test-model", preset="switch_enable_thinking")
+    response = await client.get("/api/models", headers=as_user("alice"))
+    assert response.status_code == 200
+    by_endpoint = {m["endpoint_id"]: m["reasoning"] for m in response.json()}
+    assert by_endpoint == {
+        "ep-1": {"shape": "dial", "levels": ["low", "medium", "high"], "default": "medium"},
+        "ep-2": {"shape": "switch", "levels": ["off", "on"], "default": "off"},
+    }
+    assert all(m["live"] for m in response.json())
+
+
+# --- replayed reasoning (resend_reasoning) -------------------------------------
+
+
+async def test_history_replays_traces_when_resend_reasoning(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """Under ``resend_reasoning`` every stored assistant trace rides as
+    ``reasoning_content`` on its turn — exact shape, a traceless turn bare,
+    user turns untouched; a row without the flag strips as before."""
+    await seed_model(app, preset="dial_reasoning_effort_replay")
+    await seed_model(app, endpoint_id="ep-2", model="test-model", preset="dial_reasoning_effort")
+    replay = await create_conversation(client, system_prompt=SYSTEM)
+    fake_openai.script_stream([{"reasoning_content": "chain one"}, "Answer one"])
+    assert (await send(client, replay["id"], "q1")).status_code == 201
+    fake_openai.script_stream(["Answer two"])  # no trace this turn
+    assert (await send(client, replay["id"], "q2")).status_code == 201
+    assert fake_openai.last_body()["messages"] == [
+        {"role": "system", "content": SYSTEM["body"]},
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "Answer one", "reasoning_content": "chain one"},
+        {"role": "user", "content": "q2"},
+    ]
+    fake_openai.script_stream([{"reasoning": "chain three"}, "Answer three"])
+    assert (await send(client, replay["id"], "q3")).status_code == 201
+    fake_openai.script_stream(["Answer four"])
+    assert (await send(client, replay["id"], "q4", reasoning_level="low")).status_code == 201
+    sent = fake_openai.last_body()
+    assert sent["reasoning_effort"] == "low"
+    assert [(m["role"], m.get("reasoning_content")) for m in sent["messages"]] == [
+        ("system", None),
+        ("user", None),
+        ("assistant", "chain one"),
+        ("user", None),
+        ("assistant", None),
+        ("user", None),
+        ("assistant", "chain three"),
+        ("user", None),
+    ]
+
+    # Control: the same exchange on the row without the flag strips.
+    plain = await create_conversation(client, endpoint_id="ep-2")
+    fake_openai.script_stream([{"reasoning_content": "chain one"}, "Answer one"])
+    assert (await send(client, plain["id"], "q1")).status_code == 201
+    fake_openai.script_stream(["Answer two"])
+    assert (await send(client, plain["id"], "q2")).status_code == 201
+    assert fake_openai.last_body()["messages"] == [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "Answer one"},
+        {"role": "user", "content": "q2"},
+    ]
+    assert "chain one" not in json.dumps(fake_openai.last_body())
+
+
+async def test_fit_recheck_counts_replayed_reasoning(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: ChatFlakyFake
+) -> None:
+    """A replayed trace is prompt text upstream, so the send-time fit
+    re-check charges it (``chars // 4``): the same history that fits on a
+    stripping row is 422 on the replaying one, with the trace's characters
+    in the estimate, before any insert and with no chat request."""
+    await seed_model(app, preset="dial_reasoning_effort_replay", context_length=4452)  # room 100
+    await seed_model(
+        app,
+        endpoint_id="ep-2",
+        model="test-model",
+        preset="dial_reasoning_effort",
+        context_length=4452,
+    )
+    trace = "t" * 380  # 95 tokens on its own
+    outcomes: dict[str, int] = {}
+    for endpoint_id in ("ep-1", "ep-2"):
+        conversation = await create_conversation(client, endpoint_id=endpoint_id)
+        fake_openai.script_stream([{"reasoning_content": trace}, "ok"])
+        assert (await send(client, conversation["id"], "abcd")).status_code == 201
+        before = len(fake_openai.requests)
+        fake_openai.script_stream(["fine"])
+        response = await send(client, conversation["id"], "y" * 40)
+        outcomes[endpoint_id] = response.status_code
+        if response.status_code == 422:
+            detail = response.json()["detail"]
+            # M5.2 reckoning: the first reply's measured prompt_tokens — the
+            # fake counts "abcd" // 4 = 1 — plus the estimate of the reply
+            # with its replayed trace (2 + 380 chars → 95) and this message
+            # (40 chars → 10): 1 + 95 + 10 = 106, the same 106 the whole-
+            # payload estimate gave, by construction of the fake's counting.
+            assert (detail["error"], detail["estimate"], detail["room"]) == (
+                "context_overflow",
+                106,
+                100,
+            )
+            probes = fake_openai.requests[before:]
+            assert [r.url.path.endswith("/v1/models") for r in probes] == [True]
+            assert len((await detail_of(client, conversation["id"]))["messages"]) == 2
+    assert outcomes == {"ep-1": 422, "ep-2": 201}

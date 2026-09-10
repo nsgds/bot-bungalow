@@ -1,5 +1,6 @@
 """App factory: settings, migrations at startup, middleware, routers, SPA serving."""
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,18 +10,24 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
 from bungalow import __version__, security
+from bungalow.attachments import run_janitor
 from bungalow.config import Settings, load_settings
 from bungalow.db import db_path, run_migrations
 from bungalow.log import configure_logging, logger
-from bungalow.routes import admin, conversations, me, models
+
+# ``settings`` is aliased: create_app's parameter of that name would shadow
+# the module inside the factory.
+from bungalow.routes import admin, attachments, conversations, me, models, prompts
+from bungalow.routes import settings as settings_routes
 from bungalow.streamhub import hub
 from bungalow.upstream import make_client
 
-# M1.9 (audit D6, backend half): one static header set, API and SPA alike.
-# The CSP permits what the built SPA needs — same-origin scripts/styles (the
-# current bundle has no inline ones) and same-origin fetch/SSE via
-# default-src — while img-src stays 'self' plus data: (no remote images;
-# data: is the M2 vision-preview carrier), form-action 'none' blunts
+# One static header set, API and SPA alike. The CSP permits what the built
+# SPA needs — same-origin scripts/styles (the current bundle has no inline
+# ones) and same-origin fetch/SSE via default-src — while img-src stays
+# 'self' plus data: (no remote images; the markdown sanitizer lets an <img>
+# through, so an inline data: image in a reply renders and a remote one
+# does not), form-action 'none' blunts
 # injected-form phishing behind the tightened DOMPurify profile, and
 # frame-ancestors 'none' + X-Frame-Options DENY refuse framing.
 SECURITY_HEADERS: dict[str, str] = {
@@ -47,6 +54,27 @@ async def security_headers_middleware(
     that silently goes missing."""
     response = await call_next(request)
     response.headers.update(SECURITY_HEADERS)
+    return response
+
+
+# Shared browsers (the same rationale as the attachment route's, extended to every
+# API body): a JSON response — a conversation, a draft, /api/me — must never
+# land in a cache the next user of the same browser can read. Routes that set
+# their own value (SSE's no-store, the attachment FileResponse) keep it; the
+# SPA and its assets are outside /api/ and keep the M2 split below.
+API_CACHE_CONTROL = "private, no-store"
+
+
+async def api_cache_control_middleware(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """``Cache-Control: private, no-store`` on every ``/api/`` response that
+    did not choose its own — routed, error paths and CSRF short-circuits
+    alike (it wraps the CSRF middleware)."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api/") and "cache-control" not in response.headers:
+        response.headers["Cache-Control"] = API_CACHE_CONTROL
     return response
 
 
@@ -77,13 +105,32 @@ def create_app(
         resolved.data_dir.mkdir(parents=True, exist_ok=True)
         await run_migrations(db_path(resolved.data_dir))
         app.state.http = make_client(resolved, transport=transport)
+        # The orphan-upload janitor (startup sweep, then hourly) as a
+        # lifespan task — it must run on an idle deployment too, so it cannot
+        # be a request-time side effect. After migrations: it reads the
+        # attachments table.
+        app.state.janitor = asyncio.create_task(run_janitor(resolved.data_dir))
         logger.info(
             "startup data_dir=%s single_user_mode=%s",
             resolved.data_dir,
             resolved.single_user is not None,
         )
         yield
-        # M1.9 (audit D8): drain in-flight generations BEFORE closing the
+        # Shutdown order: the janitor goes FIRST. It is a DB writer with no
+        # settlement protocol of its own (a sweep mid-unlink at process exit
+        # leaves a row-less file at worst), it does not use the http client,
+        # and stopping it costs microseconds — so the bounded drain below
+        # keeps its whole budget and runs with the generations as the only
+        # remaining writers. A janitor that somehow died must not abort the
+        # drain either.
+        app.state.janitor.cancel()
+        try:
+            await app.state.janitor
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001 — the drain below must still run
+            logger.error("attachment janitor ended abnormally: %s", type(exc).__name__)
+        # Drain in-flight generations BEFORE closing the
         # client they stream through — each gets the same rollback-to-draft
         # as a user Cancel (bounded total wait), so a restart mid-generation
         # returns the interrupted turn to the composer instead of stranding
@@ -96,15 +143,36 @@ def create_app(
 
     app = FastAPI(title="Bot Bungalow", version=__version__, lifespan=lifespan)
     app.state.settings = resolved
+    # M3 audit fix: the per-user decode gates of routes.attachments live on
+    # the app (one app per loop, in production and under test), populated
+    # lazily by the upload route.
+    app.state.decode_gates = {}
+    # Per-step progress of the configuration wizards running RIGHT NOW,
+    # keyed (endpoint_id, model), written by the wizard route and polled by
+    # its GET twin. Since M4 also the in-flight registry the context probe
+    # claims under (endpoint_id, model, "measure-context") -> True, and both
+    # admin routes 409 off either key (routes.admin._claim_in_flight).
+    # In-process like the stream hub, and deliberately not persisted: it
+    # describes a run in flight, not a result.
+    app.state.wizard_progress = {}
+    # When each in-flight run started, keyed like wizard_progress.
+    app.state.run_started_at = {}
 
-    # Registration order matters: the last-added middleware runs outermost,
-    # so the security headers wrap even the CSRF 403/415 short-circuits.
+    # Registration order matters: the last-added middleware runs outermost.
+    # The body cap goes in first, innermost, so its 413s ride out
+    # through the cache rule and the security headers exactly as the CSRF
+    # 403/415 short-circuits do.
+    app.add_middleware(security.BodyCapMiddleware, max_bytes=resolved.max_body_kb * 1024)
     app.middleware("http")(security.csrf_middleware)
+    app.middleware("http")(api_cache_control_middleware)
     app.middleware("http")(security_headers_middleware)
 
     app.include_router(me.router)
     app.include_router(models.router)
     app.include_router(conversations.router)
+    app.include_router(attachments.router)
+    app.include_router(prompts.router)
+    app.include_router(settings_routes.router)
     app.include_router(admin.router)
 
     dist = _static_dir()

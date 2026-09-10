@@ -85,7 +85,7 @@ describe("parseSSE framing", () => {
 });
 
 describe("parseSSE event vocabulary", () => {
-  it("yields all five event types", async () => {
+  it("yields reasoning, content, error and done frames unchanged", async () => {
     const events = await collect([
       frame({ type: "reasoning", text: "r" }),
       frame({ type: "content", text: "c" }),
@@ -97,6 +97,17 @@ describe("parseSSE event vocabulary", () => {
       { type: "content", text: "c" },
       { type: "error", error: "upstream_unreachable", status: null, detail: "x" },
       { type: "done", content: "c", reasoning: null, finish_reason: "length" },
+    ]);
+  });
+
+  it("yields the notice advisory (M3 audit fix set) — an unlisted type would be dropped", async () => {
+    const events = await collect([
+      frame({ type: "notice", code: "images_omitted", detail: "images not sent" }),
+      frame({ type: "content", text: "c" }),
+    ]);
+    expect(events).toEqual([
+      { type: "notice", code: "images_omitted", detail: "images not sent" },
+      { type: "content", text: "c" },
     ]);
   });
 
@@ -126,6 +137,15 @@ describe("parseSSE event vocabulary", () => {
       frame({ type: "content", text: "kept" }),
     ]);
     expect(events).toEqual([{ type: "content", text: "kept" }]);
+  });
+
+  it("yields the compacted terminal — a compaction stream ends on it, not on done", async () => {
+    const events = await collect([
+      frame({ type: "compacted", upto_message_id: "m4", created_at: "2026-09-05T00:00:00+00:00" }),
+    ]);
+    expect(events).toEqual([
+      { type: "compacted", upto_message_id: "m4", created_at: "2026-09-05T00:00:00+00:00" },
+    ]);
   });
 
   it("skips comment-only frames", async () => {

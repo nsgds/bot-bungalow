@@ -1,0 +1,315 @@
+/* The monochrome layer: Black & White and B&W Inverted. Their
+ * tokens are pure — every one `--fg` or `--bg` (#000000 / #ffffff one way or
+ * the other, tokens.css) — which removes the three things the other schemes
+ * say with a grey: secondary text (--fg-dim), a raised or hovered surface
+ * (--bg-elev, --bg-hover, the tints) and a disabled control (an opacity
+ * fade). This file says them another way, scoped to the two schemes so the
+ * others are untouched, and in terms of `var(--fg)` / `var(--bg)` so ONE
+ * file serves both orientations:
+ *
+ * - de-emphasis is WEIGHT AND SIZE: the classes that carried --fg-dim text
+ *   are lighter and slightly smaller, still --fg;
+ * - hover, selection and the tints are a --fg OUTLINE (inset, so nothing
+ *   reflows) or a heavier weight, never a fill;
+ * - disabled is a DASHED border or outline and a lighter weight, never a
+ *   fade;
+ * - shadows go (a grey by definition); the elements that cast them have a
+ *   --fg border already;
+ * - the two backdrops are a --fg hatch on transparent, not a grey wash;
+ * - the context meter's three bands are solid, striped and hollow;
+ * - the focus ring is --fg held off the element by a --bg gap.
+ *
+ * Every selector is `html:is([data-scheme="bw"], [data-scheme="bw-dark"]) …`
+ * so it outranks a component's scoped rule of the same shape. The class
+ * names are the components' own — Svelte adds its hash but keeps the class.
+ * The acceptance test is empirical: in either scheme, every rendered colour
+ * on the main views is the two tokens or transparent (measured in
+ * Chromium); theme.test.ts pins the scoping and that no literal colour
+ * appears here. */
+
+/* ---- de-emphasis: weight and size ------------------------------------------ */
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"])
+  :is(
+    .hint,
+    .muted,
+    .meta,
+    .detail,
+    .status,
+    .ran,
+    .why,
+    .stamp,
+    .day-sep,
+    .seam,
+    .elapsed,
+    .stub,
+    .stub-note,
+    .truncated,
+    .turn-notice,
+    .compacting,
+    .caveat,
+    .count,
+    .empty,
+    .reach,
+    .display,
+    .size,
+    .warn,
+    .notfound,
+    .prompt-meta,
+    .state,
+    .unmeasured,
+    .verdict.inconclusive,
+    .probe-steps,
+    .notice.quiet,
+    .extras dt,
+    .proposal dt,
+    .preview-head label,
+    .forms label:not(.check),
+    .toggle,
+    legend,
+    footer,
+    blockquote
+  ):not(.error, .over, [role="alert"]) {
+  font-weight: 300;
+}
+
+/* NOT in the list, deliberately (a review's finds): `th` — a table header
+ * was bold, and lighter than its cells would invert the hierarchy;
+ * `.label` — the wizard's step NAME shares the class with a dim label
+ * elsewhere; `.forms label.check` — a checkbox row's own text is primary. */
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"])
+  :is(.hint, .meta, .stamp, .day-sep, .seam, .caveat, .why, .detail, .ran, .count, .size) {
+  font-size: 0.94em;
+}
+
+/* The reasoning trace: its head and body were dim text. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .reasoning :is(.head, .body) {
+  font-weight: 300;
+}
+
+/* The stacked models table's field labels are already uppercase; lighter
+ * instead of grey. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .models td[data-label]::before {
+  font-weight: 300;
+}
+
+/* ---- hover, focus, selection: outlines, never fills --------------------------- */
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"])
+  :is(
+    button,
+    a,
+    summary,
+    [role="button"],
+    [role="menuitem"],
+    nav .row,
+    .turn,
+    .endpoint,
+    .swatch,
+    button.chip,
+    .item,
+    button.title,
+    a.title,
+    .tool
+  ):hover:not(:disabled) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+/* The primary button is black on white already; hovering it inverts. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .forms .primary:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--bg);
+  color: var(--fg);
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+/* Selected / marked: the tints. A 2 px inset outline and weight. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"])
+  :is(
+    .row.active,
+    tr.editing td,
+    .badge.verified,
+    .chip[aria-pressed="true"],
+    .swatch.selected,
+    .user-msg,
+    .sys-prompt,
+    .retry,
+    .badge,
+    .notice,
+    .notice.info,
+    .flags,
+    .chip.failed,
+    .badge.not_listed,
+    .chip.prompt
+  ) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.row.active, .swatch.selected, .chip[aria-pressed="true"]) {
+  font-weight: 700;
+}
+
+/* The danger tint on hover: an outline is enough; the label already says. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.forms .danger:hover:not(:disabled), .delete:hover) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+/* Focus rings must not vanish against a black border OR a black fill (the
+ * primary button, the New button): a black ring held off the element by a
+ * white gap reads on either — the gap separates it from a black edge, the
+ * ring from the white page. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :focus-visible {
+  outline: 2px solid var(--fg) !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 2px var(--bg) !important;
+}
+
+/* Inside an overflow-hidden parent (the turn navigator, the rename title)
+ * an outer ring is clipped: an inset ring instead. The top bar is focused
+ * by script on a route change and must not wear a ring. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.turn-nav .turn, h1 .title):focus-visible {
+  outline-offset: -3px !important;
+  box-shadow: none !important;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .topbar:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+/* Links and placeholders take the browser's own colours when nothing sets
+ * them (a link default blue, a placeholder grey): black, the placeholder
+ * lighter like the other secondary text. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) a {
+  color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) ::placeholder {
+  color: var(--fg);
+  opacity: 1;
+  font-weight: 300;
+}
+
+/* ---- disabled: dashed, lighter, never faded -------------------------------- */
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"])
+  :is(
+    button,
+    input,
+    select,
+    textarea,
+    .swatch,
+    .item,
+    .retry,
+    .act,
+    .attach,
+    .x,
+    .send
+  ):disabled,
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .toggle:has(select:disabled) {
+  opacity: 1;
+  border-style: dashed;
+  font-weight: 300;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+/* Disabled controls that have no border to dash (a menu item, a notice's
+ * action): a dashed outline instead. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.item, .act, .retry, .primary, .send, .new, .x):disabled {
+  outline: 1px dashed var(--fg);
+  outline-offset: -1px;
+}
+
+/* A locked checkbox toggle was faded like the select twin. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .toggle:has(input:disabled) {
+  opacity: 1;
+  font-weight: 300;
+}
+
+/* A pending upload chip and a queued wizard step were faded. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .chip.pending {
+  opacity: 1;
+  border-style: dashed;
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .step.state-queued :is(.status, .label) {
+  opacity: 1;
+  font-weight: 300;
+}
+
+/* ---- shadows and backdrops ----------------------------------------------------- */
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(dialog.panel, dialog, .menu, .turn-nav) {
+  box-shadow: none;
+}
+
+/* The drawer's and the modal's backdrops: a hatch, not a wash. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .backdrop {
+  opacity: 1;
+  background: repeating-linear-gradient(
+    45deg,
+    var(--fg) 0,
+    var(--fg) 1px,
+    transparent 1px,
+    transparent 7px
+  );
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) dialog::backdrop {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--fg) 0,
+    var(--fg) 1px,
+    transparent 1px,
+    transparent 7px
+  );
+}
+
+/* ---- the context meter: solid, striped, hollow ----------------------------------- */
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .meter .bar {
+  background: var(--bg);
+  outline: 1px solid var(--fg);
+  outline-offset: -1px;
+  height: 6px;
+  border-radius: 3px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .meter .fill {
+  background: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .meter.amber .fill {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--fg) 0,
+    var(--fg) 2px,
+    var(--bg) 2px,
+    var(--bg) 5px
+  );
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .meter.red .fill {
+  background: var(--bg);
+  box-shadow: 0 0 0 2px var(--fg) inset;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .meter.red .nums {
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+/* The reasoning shimmer is a gradient of greys by construction: static. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .shimmer {
+  background: none;
+  -webkit-text-fill-color: var(--fg);
+  color: var(--fg);
+  animation: none;
+}

@@ -1,7 +1,7 @@
-"""M1.9 pinning tests for the audit's mutation-proven backend gaps (§5): code
-that was present and correct but that no test executed, so the audit's
-mutations left the whole suite green. Each test here was verified to turn RED
-under the audit's exact mutation, temporarily reapplied during M1.9:
+"""Pinning tests for backend code that was present and correct but that no
+test executed — a review proved each gap by mutation, and the whole suite
+stayed green. Each test here was verified to turn RED under that exact
+mutation, temporarily reapplied:
 
 - ``raise`` as the first statement of main.py's SPA handler.
 - Removing ``and candidate.is_relative_to(root)`` — the static-file traversal
@@ -9,13 +9,13 @@ under the audit's exact mutation, temporarily reapplied during M1.9:
   httpx included, dot-segment-normalize a literal ``..`` away before the
   request is sent — the encoded form is what actually reaches the guard.
 - ``raise`` in place of each ``<think>`` parser branch the streaming matrix
-  missed (the audit's upstream.py:414 / :421): reasoning buffered ahead of a
+  missed: reasoning buffered ahead of a
   ``</think>`` landing in the SAME delta, and a held partial close tag flushed
   when the stream ends inside a think block. The existing matrix always shreds
   tags across deltas, which is why neither branch ran.
 
-The fifth §5 gap (the blocks.ts frozen-wins guard) is frontend and is pinned
-in the web suite.
+The fifth gap (the blocks.ts frozen-wins guard) is frontend and is pinned in
+the web suite.
 """
 
 from collections.abc import AsyncIterator
@@ -58,11 +58,13 @@ async def spa_client(dist: Path, settings: Settings) -> AsyncIterator[httpx.Asyn
             yield c
 
 
-# --- the SPA handler (audit §5: "no test ever invokes it") ---
+# --- the SPA handler (a review found no test ever invoked it) ---
 
 
 async def test_spa_serves_index_for_non_api_paths(spa_client: httpx.AsyncClient) -> None:
-    for path in ("/", "/some/client/route"):
+    # The M3 client routes are among these: a reload on a deep link is served
+    # by this fallback, with nothing route-specific server-side.
+    for path in ("/", "/some/client/route", "/c/x", "/settings", "/admin", "/admin/endpoints/x"):
         response = await spa_client.get(path)
         assert response.status_code == 200, path
         assert response.text == INDEX_HTML, path
@@ -81,7 +83,7 @@ async def test_spa_keeps_unmatched_api_paths_404(spa_client: httpx.AsyncClient) 
     assert response.status_code == 404
 
 
-# --- the traversal guard (audit §5: "traversal guard unpinned") ---
+# --- the traversal guard (unpinned until a review noticed) ---
 
 
 async def test_spa_traversal_guard_never_serves_outside_dist_root(
@@ -102,7 +104,7 @@ async def test_spa_traversal_guard_never_serves_outside_dist_root(
     assert response.text == INDEX_HTML
 
 
-# --- the two unexecuted <think> parser branches (audit §5, :414 / :421) ---
+# --- the two unexecuted <think> parser branches ---
 
 
 async def collect_stream(fake: FakeOpenAI) -> list[dict[str, Any]]:
@@ -113,8 +115,6 @@ async def collect_stream(fake: FakeOpenAI) -> list[dict[str, Any]]:
             model_row(),
             MESSAGES,
             client=client,
-            reasoning_enabled=False,
-            long_response=False,
         ):
             events.append(event)
     return events
@@ -128,7 +128,13 @@ async def test_stream_whole_think_block_in_one_delta(fake_openai: FakeOpenAI) ->
     assert events == [
         {"type": "reasoning", "text": "plan"},
         {"type": "content", "text": "answer"},
-        {"type": "done", "content": "answer", "reasoning": "plan", "finish_reason": "stop"},
+        {
+            "type": "done",
+            "content": "answer",
+            "reasoning": "plan",
+            "finish_reason": "stop",
+            "prompt_tokens": 1,
+        },
     ]
 
 
@@ -148,5 +154,6 @@ async def test_stream_end_inside_think_flushes_held_partial_close_tag(
             "content": "",
             "reasoning": "half a thought </thi",
             "finish_reason": "stop",
+            "prompt_tokens": 1,
         },
     ]

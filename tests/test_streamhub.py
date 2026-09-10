@@ -213,7 +213,7 @@ async def test_module_level_hub_exists() -> None:
     assert isinstance(hub, StreamHub)
 
 
-# --- cancellation (M1.5) -----------------------------------------------------
+# --- cancellation -----------------------------------------------------
 
 CANCELLED = {"type": "cancelled", "draft": "hi"}
 
@@ -428,7 +428,7 @@ async def test_cancel_delivered_during_contended_finish_still_settles() -> None:
 
 
 async def test_wind_down_cancels_and_waits_for_the_rollback() -> None:
-    """The delete route's path (audit D1): a hub cancel — so the rollback
+    """The delete route's path: a hub cancel — so the rollback
     stand-in runs and subscribers get the "cancelled" terminal — and the call
     returns only once the task is gone."""
     streamhub = StreamHub()
@@ -491,7 +491,7 @@ async def test_wind_down_timeout_reports_false_and_gives_up_waiting() -> None:
 
 
 async def test_drain_cancels_every_active_generation_with_rollback() -> None:
-    """The shutdown path (audit D8): every in-flight generation gets the
+    """The shutdown path: every in-flight generation gets the
     user-Cancel rollback semantics, waited for before drain returns."""
     streamhub = StreamHub()
     one, two = Script(), Script(deltas=[content("x")])

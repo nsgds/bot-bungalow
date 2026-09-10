@@ -40,11 +40,18 @@ async def get_db(request: Request) -> AsyncIterator[aiosqlite.Connection]:
 DbConnection = Annotated[aiosqlite.Connection, Depends(get_db)]
 
 
-def _split_statements(script: str) -> list[str]:
+def _split_statements(script: str, *, source: str) -> list[str]:
     """Split a migration script on statement boundaries.
     ``sqlite3.complete_statement`` understands literals and comments, unlike a
     bare split; needed because ``execute()`` runs one statement and
-    ``executescript()`` would COMMIT the migration transaction first."""
+    ``executescript()`` would COMMIT the migration transaction first.
+
+    A trailing remainder that never completes — an unterminated literal, a
+    trigger body without END — raises ``RuntimeError`` naming ``source``
+    rather than being dropped: the caller's transaction then rolls back and
+    ``user_version`` stays put, so the file can be fixed and re-run. Trailing
+    comments after the last ``;`` are a remainder too, but one that
+    completes with a bare terminator: executed as the no-op they are."""
     statements: list[str] = []
     buffer = ""
     for chunk in script.split(";"):
@@ -54,6 +61,11 @@ def _split_statements(script: str) -> list[str]:
             if statement != ";":
                 statements.append(statement)
             buffer = ""
+    remainder = buffer.strip()
+    if remainder:
+        if not sqlite3.complete_statement(remainder + "\n;"):
+            raise RuntimeError(f"migration {source}: incomplete trailing statement")
+        statements.append(remainder)
     return statements
 
 
@@ -102,7 +114,7 @@ async def _apply_migrations(path: Path, migrations_dir: Path) -> None:
                 sql = file.read_text().strip()
                 if not sql.endswith(";"):
                     sql += ";"
-                for statement in _split_statements(sql):
+                for statement in _split_statements(sql, source=file.name):
                     await db.execute(statement)
                 await db.execute(f"PRAGMA user_version = {number}")
                 await db.commit()

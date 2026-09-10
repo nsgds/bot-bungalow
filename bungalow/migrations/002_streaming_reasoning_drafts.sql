@@ -1,5 +1,5 @@
--- M1: streaming, reasoning, extra-long, drafts. ALTERs only — the DB is user
--- data. NO prompt_tokens (M4), no prompts/user_settings/attachments tables.
+-- Streaming, reasoning, extra-long, drafts. ALTERs only — the DB is user
+-- data. NO prompt_tokens, no prompts/user_settings/attachments tables.
 
 -- Server-synced composer draft (NULL = none). The new-chat composer has no
 -- conversation row yet and keeps its draft in localStorage instead.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bungalow"
-version = "0.1.0"
+version = "0.2.0"
 description = "Bot Bungalow: a minimal, self-hosted, multi-user LLM chat frontend"
 readme = "README.md"
 license = "0BSD"
@@ -14,6 +14,8 @@ dependencies = [
     "uvicorn[standard]",
     "aiosqlite",
     "httpx",
+    "pillow",
+    "python-multipart",
 ]
 
 [project.optional-dependencies]
@@ -37,3 +39,8 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.ruff.lint]
+# `ruff check .` is the gate and CI step; `ruff format` is neither, so
+# without E501 the line length above is advisory only.
+extend-select = ["E501"]

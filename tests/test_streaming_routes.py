@@ -47,8 +47,9 @@ class _GatedStream(httpx.AsyncByteStream):
 class GatedFake(FakeOpenAI):
     """FakeOpenAI whose chat responses pause at a chosen point until ``gate``
     is set. ``gate_after=N`` pauses a STREAMED reply before its Nth SSE chunk
-    (the role chunk is 0); for a NON-streaming reply any ``gate_after`` gates
-    the whole JSON body. ``gate_after=None`` (default) means no gating."""
+    (the role chunk is 0); for a NON-streaming reply only ``gate_after=0``
+    gates (the whole JSON body is one chunk) — a higher value never fires.
+    ``gate_after=None`` (default) means no gating."""
 
     def __init__(self, models: list[str] | None = None) -> None:
         super().__init__(models)
@@ -116,11 +117,11 @@ async def send(
     content: str,
     *,
     uid: str = "alice",
-    **toggles: bool,
+    **fields: Any,
 ) -> httpx.Response:
     return await client.post(
         f"/api/conversations/{conversation_id}/messages",
-        json={"content": content, **toggles},
+        json={"content": content, **fields},
         headers=as_user(uid),
     )
 
@@ -166,7 +167,8 @@ async def test_streaming_happy_path(
     app: FastAPI, client: httpx.AsyncClient, fake_openai: GatedFake
 ) -> None:
     """SSE frames in order — reasoning deltas, content deltas, one done — and
-    the whole exchange persisted with its toggle snapshots."""
+    the whole exchange persisted with its toggle snapshots. The seeded row
+    is Always on (no control): the send names no level and goes out plain."""
     await seed_model(app)
     conversation_id = await start_conversation(client)
     fake_openai.script_stream(
@@ -174,7 +176,7 @@ async def test_streaming_happy_path(
         finish_reason="stop",
     )
 
-    response = await send(client, conversation_id, "First question", stream=True, reasoning=True)
+    response = await send(client, conversation_id, "First question", stream=True)
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     events = sse_events(response.text)
@@ -186,12 +188,16 @@ async def test_streaming_happy_path(
         "content": "Hello",
         "reasoning": "Thinking",
         "finish_reason": "stop",
+        "prompt_tokens": 3,  # M4: the fake counts the prompt's chars // 4
     }
 
-    # The upstream request streamed and did NOT ask for usage (that is M4).
+    # The upstream request streamed and asked for usage — the seeded
+    # endpoint has send_include_usage on, 001's default; an Always-on row's
+    # single fragment is {}.
     sent = fake_openai.last_body()
     assert sent["stream"] is True
-    assert "stream_options" not in sent
+    assert sent["stream_options"] == {"include_usage": True}
+    assert "chat_template_kwargs" not in sent and "reasoning_effort" not in sent
 
     detail = await get_detail(client, conversation_id)
     assert detail["generating"] is False and "in_flight" not in detail
@@ -202,9 +208,17 @@ async def test_streaming_happy_path(
     assert assistant["role"] == "assistant"
     assert assistant["content"] == "Hello"
     assert assistant["reasoning"] == "Thinking"
-    assert assistant["reasoning_enabled"] is True
+    assert assistant["reasoning_enabled"] is True  # a trace was received
+    assert user["reasoning_enabled"] is False
+    # The resolved level rides both rows — the row's default, 'on'.
+    assert (user["reasoning_level"], assistant["reasoning_level"]) == ("on", "on")
     assert assistant["streamed"] is True
     assert assistant["long_response"] is False
+    # The assistant row stores the usage frame's count; user rows have none.
+    assert (user["prompt_tokens"], assistant["prompt_tokens"]) == (None, 3)
+    # Every message object carries attachments, an empty array when none.
+    assert user["attachments"] == []
+    assert assistant["attachments"] == []
 
 
 async def test_stream_send_checks_availability_first(
@@ -396,6 +410,7 @@ async def test_midstream_error_rolls_back_and_writes_draft(
         "type": "error",
         "error": "upstream_unreachable",
         "status": None,
+        "code": None,
         "detail": "endpoint unreachable",
         "draft": "doomed",
     }
@@ -407,12 +422,12 @@ async def test_midstream_error_rolls_back_and_writes_draft(
     assert detail["title"] == "turn one"
 
 
-async def test_midstream_timeout_error_event_names_the_timeout(
+async def test_midstream_timeout_error_event_is_upstream_timeout(
     app: FastAPI, client: httpx.AsyncClient, fake_openai: GatedFake
 ) -> None:
-    """PLAN: timeouts funnel into the normal error path AND the notice names
-    the timeout — the error event must be distinguishable from a plain
-    unreachable while keeping the same error code (availability mapping)."""
+    """The idle-gap timeout funnels into the normal error path under its
+    OWN code: the model was reached and went quiet, so the client must
+    not flip availability — a plain unreachable stays a distinct event."""
     await seed_model(app)
     conversation_id = await start_conversation(client)
     fake_openai.script_stream(["par", "tial"], timeout_after=2)
@@ -421,14 +436,40 @@ async def test_midstream_timeout_error_event_names_the_timeout(
     events = sse_events(response.text)
     assert events[-1] == {
         "type": "error",
-        "error": "upstream_unreachable",
+        "error": "upstream_timeout",
         "status": None,
-        "detail": "timed out waiting for the model",
+        "code": None,
+        "detail": "the model was reached but did not answer in time",
         "draft": "too slow",
     }
     detail = await get_detail(client, conversation_id)
     assert detail["messages"] == []
     assert detail["draft"] == "too slow"
+
+
+async def test_stream_rejection_error_event_carries_the_gateway_code(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: GatedFake
+) -> None:
+    """The error event's ``code`` is the router's reason token — the
+    client maps 503 + ``model_not_running`` to "not listed" and a 504
+    ``upstream_timeout`` to "retry", never to "start the model"."""
+    await seed_model(app)
+    conversation_id = await start_conversation(client)
+    fake_openai.fail_status = 504
+    fake_openai.fail_body = {"error": {"code": "upstream_timeout", "message": "slow"}}
+    response = await send(client, conversation_id, "patience", stream=True)
+    events = sse_events(response.text)
+    assert events == [
+        {
+            "type": "error",
+            "error": "upstream_rejected",
+            "status": 504,
+            "code": "upstream_timeout",
+            "detail": "upstream rejected (504)",
+            "draft": "patience",
+        }
+    ]
+    assert (await get_detail(client, conversation_id))["messages"] == []
 
 
 # --- mid-flight rename is never reverted -------------------------------------
@@ -511,31 +552,43 @@ async def test_rename_during_first_send_beats_auto_title(
 async def test_toggle_snapshots_persisted_on_message_rows(
     app: FastAPI, client: httpx.AsyncClient, fake_openai: GatedFake
 ) -> None:
-    await seed_model(app)
+    """The streaming toggle snapshots as before; M3.5: ``reasoning_level`` is
+    the RESOLVED id on both rows (the switch's ``on`` when asked, its default
+    ``off`` when not) and ``reasoning_enabled`` records a received trace —
+    never on the user row, on the assistant row only when one arrived. M5.2:
+    ``long_response`` is history — a request field that is ignored, a column
+    that stays 0 on every new row, still on the wire for old rows."""
+    await seed_model(app, preset="switch_enable_thinking")
     conversation_id = await start_conversation(client)
-    fake_openai.script_stream(["long answer"], finish_reason="length")
+    fake_openai.script_stream(
+        [{"reasoning_content": "hmm"}, "long answer"], finish_reason="length"
+    )
     response = await send(
-        client, conversation_id, "go long", stream=True, reasoning=True, long_response=True
+        client, conversation_id, "go long", stream=True, reasoning_level="on", long_response=True
     )
     # Truncation honesty reaches the client for the footer...
     assert sse_events(response.text)[-1]["finish_reason"] == "length"
-    # ...and "Allow longer responses" selected the extended cap (standard: 4096).
-    assert fake_openai.last_body()["max_tokens"] > 4096
+    # ...the one cap went out whole (the gate reserved it plus the margin),
+    # and the level picked the switch's ON fragment.
+    assert fake_openai.last_body()["max_tokens"] == 4096
+    assert fake_openai.last_body()["chat_template_kwargs"] == {"enable_thinking": True}
 
     fake_openai.script_stream(["plain answer"])
     response = await send(client, conversation_id, "and normally")
     assert response.status_code == 201
+    assert fake_openai.last_body()["chat_template_kwargs"] == {"enable_thinking": False}
     assistant = response.json()["assistant_message"]
     assert (assistant["reasoning_enabled"], assistant["streamed"], assistant["long_response"]) == (
         False,
         False,
         False,
     )
+    assert assistant["reasoning_level"] == "off"
 
     db = await connect(db_path(app.state.settings.data_dir))
     try:
         cursor = await db.execute(
-            "SELECT role, reasoning_enabled, streamed, long_response FROM messages"
+            "SELECT role, reasoning_enabled, reasoning_level, streamed, long_response FROM messages"
             " WHERE conversation_id = ? ORDER BY created_at, rowid",
             (conversation_id,),
         )
@@ -543,23 +596,25 @@ async def test_toggle_snapshots_persisted_on_message_rows(
     finally:
         await db.close()
     assert rows == [
-        ("user", 1, 1, 1),
-        ("assistant", 1, 1, 1),
-        ("user", 0, 0, 0),
-        ("assistant", 0, 0, 0),
+        ("user", 0, "on", 1, 0),
+        ("assistant", 1, "on", 1, 0),
+        ("user", 0, "off", 0, 0),
+        ("assistant", 0, "off", 0, 0),
     ]
 
 
 # --- reasoning stripped from history -----------------------------------------
 
 
-async def test_reasoning_never_resent_in_history(
+async def test_reasoning_not_resent_in_history_without_resend_reasoning(
     app: FastAPI, client: httpx.AsyncClient, fake_openai: GatedFake
 ) -> None:
+    """The M1 rule holds for every row without ``resend_reasoning`` (the
+    shipped default); the replay case is in test_conversations."""
     await seed_model(app)
     conversation_id = await start_conversation(client)
     fake_openai.script_stream([{"reasoning_content": "secret chain"}, "The answer"])
-    response = await send(client, conversation_id, "why?", stream=True, reasoning=True)
+    response = await send(client, conversation_id, "why?", stream=True)
     assert sse_events(response.text)[-1]["reasoning"] == "secret chain"
 
     fake_openai.script_stream(["second reply"])
@@ -597,7 +652,14 @@ async def test_nonstream_send_registers_in_flight_and_reattach(
             return hub.get(conversation_id) is not None
 
         await wait_for(registered)
-        detail = await get_detail(client, conversation_id)
+        # Registration and the user-row INSERT are separate awaits inside the
+        # detached task, so registration alone does not imply the row is
+        # committed; the gated reply holds the flight open while we poll.
+        async def user_row_visible() -> dict[str, Any] | None:
+            detail = await get_detail(client, conversation_id)
+            return detail if detail["messages"] else None
+
+        detail = await wait_for(user_row_visible)
         assert detail["generating"] is True
         # The user message is already visible to other devices mid-flight.
         assert [m["role"] for m in detail["messages"]] == ["user"]
@@ -624,14 +686,21 @@ async def test_nonstream_send_registers_in_flight_and_reattach(
     # for the buffered shape — the withholding is the SENDER's presentation.
     assert sse_events((await reattach).text) == [
         {"type": "content", "text": "late reply"},
-        {"type": "done", "content": "late reply", "reasoning": None, "finish_reason": "stop"},
+        {
+            "type": "done",
+            "content": "late reply",
+            "reasoning": None,
+            "finish_reason": "stop",
+            "prompt_tokens": 2,
+        },
     ]
+    assert result["assistant_message"]["prompt_tokens"] == 2
     detail = await get_detail(client, conversation_id)
     assert detail["generating"] is False
     assert [m["role"] for m in detail["messages"]] == ["user", "assistant"]
 
 
-# --- always-stream (M1.5) -----------------------------------------------------
+# --- always-stream -----------------------------------------------------
 
 
 async def test_always_stream_upstream_for_both_presentation_modes(
@@ -661,10 +730,11 @@ async def test_always_stream_upstream_for_both_presentation_modes(
 async def test_endpoint_that_ignores_stream_true_fails_loudly(
     app: FastAPI, client: httpx.AsyncClient, fake_openai: GatedFake
 ) -> None:
-    """PLAN non-goal: an endpoint that cannot stream fails loudly at send. A
-    200 JSON completion in answer to stream:true must surface as the error
-    event (SSE) / 502 (buffered) with rollback-to-draft — never persist an
-    empty assistant message, set the title, or eat the reply as success."""
+    """An endpoint that cannot stream fails loudly at send — degrading to a
+    buffered reply is a non-goal. A 200 JSON completion in answer to
+    stream:true must surface as the error event (SSE) / 502 (buffered) with
+    rollback-to-draft — never persist an empty assistant message, set the
+    title, or eat the reply as success."""
     await seed_model(app)
     conversation_id = await start_conversation(client)
     # The fake now ignores stream:true and answers the buffered JSON shape.

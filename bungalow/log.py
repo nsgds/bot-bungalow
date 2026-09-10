@@ -7,7 +7,7 @@ prompts, and attachment bytes stay out, error paths included: upstream error
 bodies can echo the prompt back, so they are scrubbed/truncated before they
 reach a logger (see bungalow.upstream.UpstreamRejected). DEBUG is outside the
 rule: third-party loggers (aiosqlite among them) emit SQL statement parameters
-— message content included — at that level (audit §3).
+— message content included — at that level.
 """
 
 import logging

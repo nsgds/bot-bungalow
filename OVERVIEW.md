@@ -1,557 +1,2048 @@
 # Bot Bungalow — OVERVIEW
 
-Code map for cold readers (and LLM reviewers). Convention: any change that
-alters behavior or structure updates this file **in the same commit**.
-This file is the reference for what exists and why it is shaped this way.
+A code map for cold readers and for LLM reviewers. It describes the code as
+it is, organised by system; the CHANGELOG records what changed and when.
+Convention: **any change that alters behaviour or structure updates this
+file in the same commit.**
 
-**Status: M0 + M1 + M1.5 + M1.9 implemented.** Auth (header + single-user modes),
-endpoint/model admin API, conversation CRUD, availability handling, and the
-SPA all work end to end. M1 adds: the SSE streaming relay speaking our own
-event vocabulary; detached generation tasks that persist on client
-disconnect; the cross-device in-flight indicator + reattach; the Reasoning
-toggle (request fragments + response parsing, both field names and `<think>`
-fallback, streaming included); the Extra-long toggle + `finish_reason:
-"length"` truncation footer; per-message toggle snapshots; server-synced
-drafts with rollback-to-draft on failure; and the streaming interaction
-contract in the UI. M1.5 (the usability round) adds: **always-stream** — the
-generation task always uses `chat_completion_stream` upstream and the
-Streaming toggle is presentation-only (an endpoint that cannot stream fails
-loudly; documented non-goal); **Cancel** (reversing M1's no-Stop decision) —
-`StreamHub.cancel` + `POST …/cancel`, rollback-to-draft with a distinct
-`cancelled` terminal event, a no-op once the outcome is settling
-(`Generation.settle` — persistence begun via `begin_persist`, or a failure's
-rollback in progress), the send button morphing into Cancel;
-**timeouts defaulting OFF** (`BUNGALOW_UPSTREAM_TIMEOUT_S=0` = no timeout; a
-positive value is an idle-gap net between chunks — the wall-clock bound is
-gone with always-stream); the server-anchored elapsed timer
-(`generating_since` from `Generation.started_at`); per-conversation composer
-prefs (migration 003, `conversations.composer_prefs`, riding the draft PUT);
-the "Allow longer responses" relabel (internals keep `long_response`); the
-turn-navigation cluster + Alt+↑/↓; and the mid-stream horizontal-scroll fix
-(append-only open code fences + scrollLeft restore). M1.9 (the audit-fix
-round, answering an independent adversarial review) adds: owner-is-gone
-lifecycle paths — deleting a conversation cancels its in-flight generation
-and shutdown drains them all with the same rollback-to-draft (audit
-D1/D8/T3); client resync on `cancelled`/`error` terminals (D2/T2);
-app-level security headers + a tightened DOMPurify profile (D6);
-source-anchored `blocks.ts` segmentation with its invariant re-scoped
-(D3/D4/T5); uid-scoped localStorage (D5); the mobile drawer `inert` while
-closed (D7); the elapsed timer on the server's clock (D9); the README's
-admin-API section (D10); pinning tests for the audit's five mutation-proven
-gaps (§5); and a scoping pass over the absolute invariant comments the
-audit falsified (T1, §3). Nothing from M2+ is
-present: no attachments, no system prompts, no settings or admin UI, no
-usage capture (`stream_options` is never sent, `prompt_tokens` never
-stored), no compaction.
+Bot Bungalow is a self-hosted, multi-user chat frontend for OpenAI-compatible
+LLM endpoints. A reverse proxy authenticates users and injects identity
+headers; the app keys everything on the user id it is handed. Admins register
+endpoints and enable models per endpoint, measure how each model reasons with
+a configuration wizard, and can measure a model's real context window. Users
+get conversations pinned to an endpoint and model, streaming replies with
+reasoning shown separately, attachments, a prompt library, a context meter
+with manual compaction, and ten colour schemes.
 
-## Architecture
+Contents: architecture and request flow · backend modules (platform;
+reasoning, measurement, compaction, attachments) · API surface · database and
+migrations · frontend (shell; conversation view; admin pages) · tests · build,
+run and conventions.
+
+Where to look first, for the changes people most often make:
+
+| to change… | start at |
+|---|---|
+| how the output cap is clamped or reserved | `upstream._output_cap`, `upstream.prompt_size`; the gates in `routes/conversations.py` |
+| what a streaming client does on a dropped connection | `ChatView.svelte` → `watchLive`, `reattachStream`, `refreshAfterMiss` |
+| how the upstream history is assembled | `routes/conversations._assemble_history` and "What goes into context" below |
+| a colour scheme | one block in `styles/tokens.css` + one `SCHEMES` entry in `theme.ts`; `theme.test.ts` computes contrast |
+| the wizard's verdicts | `wizard.py` step methods and `classify_matrix`; `WizardReport.svelte` for the wording |
+| an env variable | `config.py` (`_value` and its two literal exceptions), the README table, `compose.yml` pass-through |
+| the schema | a new `bungalow/migrations/NNN_name.sql`; never edit an applied one |
+
+## Architecture and request flow
 
 One container, three layers:
 
 ```
-Browser (Svelte 5 SPA, static files, same-origin fetch)
+Browser (Svelte 5 SPA — static files from the same process, same-origin fetch/SSE)
    │
-FastAPI backend ── SQLite (WAL) at {BUNGALOW_DATA_DIR}/bungalow.db
-   │  async httpx, OpenAI-compatible
+FastAPI backend ── SQLite (WAL) at {data_dir}/bungalow.db
+   │              + attachment files under {data_dir}/attachments/
+   │  one shared httpx.AsyncClient (app.state.http), OpenAI-compatible
 Admin-configured LLM endpoints ({base_url}/v1/models, /v1/chat/completions)
 ```
 
 A reverse proxy (not in this repo) authenticates users and injects identity
-headers; Bungalow trusts those and nothing else (see README).
+headers; the app trusts those and nothing else. The `Dockerfile` builds the
+SPA in a `node:18-alpine` stage and copies `web/dist` into a
+`python:3.12-slim` image (`main._static_dir` resolves it cwd-relative, then
+package-relative). `compose.yml` publishes `127.0.0.1:8080:8000` only, mounts
+`./data:/data`, sets `mem_limit: 2g`, `restart: unless-stopped` and
+`stop_grace_period: 15s`; deployment specifics go in an uncommitted
+`compose.override.yml`.
 
-## Request flow
-
-Every request passes `security.csrf_middleware` (mutating methods only:
-`Sec-Fetch-Site: cross-site` → 403; Content-Type must be `application/json` →
-415, bodyless DELETEs included). Every response the app stack produces
-leaves through `main.security_headers_middleware` (M1.9, audit D6): one
-static header set — a CSP (self scripts/styles, `img-src 'self' data:` so
-remote images are out, `form-action 'none'`, `frame-ancestors 'none'`),
-nosniff, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY` —
-registered outermost, so CSRF rejections and HTTPException errors carry it
-too (a crash escaping to Starlette's server-error handler is the one bare
-500 without it). Every `/api` route then depends on
-`identity.resolve_identity`, which authenticates (below) and lazily upserts
-the user, and on `db.get_db`, which opens one SQLite connection for the
-request (WAL, foreign keys on). Routes commit explicitly. Sends go out through
-the single shared `httpx.AsyncClient` on `app.state.http`. Unmatched non-API
-paths fall through to the SPA's `index.html`; unmatched `/api` paths stay 404.
-
-## Auth modes
-
-- **Header mode (default):** uid, username, and groups come from
-  proxy-injected headers with configurable names (`BUNGALOW_UID_HEADER` etc.).
-  Missing or blank uid → 401 — fail closed, no default user. Admin iff the
-  configured group is present or the uid is in `BUNGALOW_ADMIN_USERS`,
-  evaluated from the live headers on every request; `users.is_seen_admin` is a
-  display cache and is never read for authorization.
-- **Single-user mode:** `BUNGALOW_SINGLE_USER=<name>` bypasses header auth
-  entirely — every request is that user, and that user is admin. Doubles as
-  the local-dev identity.
-
-Both modes resolve through the same `resolve_identity` dependency and the same
-uid-keyed lazy upsert; everything downstream is identical.
-
-## Backend (`bungalow/`)
-
-| module | responsibility |
+| file | what it owns |
 |---|---|
-| `config.py` | `Settings` frozen dataclass; `load_settings(env)` reads `BUNGALOW_*` once at app creation. Data dir defaults to `/data`, falling back to `./data` when `/data` isn't writable (host dev). |
-| `db.py` | `connect()` (WAL, `foreign_keys=ON`, row factory), `get_db` per-request dependency, `run_migrations()` (below). |
-| `log.py` | Logger setup. **Metadata-only rule**, scoped (M1.9, audit §3): at the shipped log levels (INFO and up; nothing in the repo lowers it) no message content, reasoning, prompts, or upstream bodies — error paths included. DEBUG is outside the rule: third-party loggers (aiosqlite among them) emit SQL parameters, message content included. |
-| `identity.py` | `Identity(uid, username, is_admin)`; `resolve_identity` dependency (both auth modes, lazy upsert); `require_admin` → 403. |
-| `security.py` | `csrf_middleware` as described under Request flow. |
-| `upstream.py` | OpenAI-compatible client. `make_client()` builds the one shared `httpx.AsyncClient`: `BUNGALOW_UPSTREAM_TIMEOUT_S` ≤ 0 (the default since M1.5) means NO read/write/pool timeout — generation is unbounded; the visible elapsed timer and Cancel are the escape — while a positive value becomes httpx's per-phase timeout, which on a streamed response is the optional idle-gap watchdog between chunks; `connect` is always `CONNECT_TIMEOUT_S` (10 s), so a dead host still fails fast. The M1 *total* wall-clock bound for non-streaming sends is REMOVED with always-stream: `chat_completion` is probe/tool-only (kept working for the M3 verification probe; routes send via `chat_completion_stream`). Tests inject a transport there. `list_models()` and `chat_completion()` raise `UpstreamUnreachable` (any `httpx.HTTPError` or `InvalidURL` — a bad stored base_url degrades, never 500s) or `UpstreamRejected(status, detail)`; httpx timeouts raise `UpstreamTimeout` from two sources (M1.9 rescope, audit §3 — this line used to say "positive setting only" while stating the always-on connect timeout in the same breath): the idle gap between chunks when the setting is positive, and `CONNECT_TIMEOUT_S` at ANY setting — the 0 default unbounds generation, not TCP. An `UpstreamUnreachable` subclass kept distinct so the send route can NAME the timeout in the user-facing detail. `list_models()` is the availability probe and fails fast with its own per-request `PROBE_TIMEOUT_S` (5 s) — a black-holed endpoint must not stall the picker or a send behind an unbounded generation. Error detail is scrubbed: truncated to 200 chars, dropped entirely if the body echoes any message content verbatim *or JSON-escaped*; it stays server-side on the exception (see send route). The output cap is always explicit — `min(max_output_tokens, context_length − est_prompt_tokens − 256)`, floored at 16, estimator `chars // 4` — sent under the endpoint's `output_cap_param`. **M1:** `resolve_fragments` picks the reasoning request-body fragment for the toggle state — model-settings JSON unless NULL (the only inherit signal), else the endpoint's; invalid or non-object JSON degrades to `{}` with one metadata-only warning, never an exception. `split_reasoning` extracts a *leading* `<think>…</think>` block (unclosed tag ⇒ everything is reasoning; a later tag is not reasoning and stays put). `chat_completion` returns `{content, reasoning, finish_reason}` — field-carried reasoning (`reasoning_content` or `reasoning`, stripped, empty→None) wins and leaves content untouched; inline `<think>` is the fallback. `chat_completion_stream` relays upstream SSE as our events: `reasoning`/`content` deltas then one terminal `done` carrying the full assembled texts (the caller persists from `done`, never by re-concatenating); partial `<think>` tags are buffered and never emitted as content; malformed data-lines are skipped, a clean end without `[DONE]`/finish_reason degrades to `"stop"`; an endpoint that cannot stream fails LOUDLY (the PLAN non-goal): a 2xx response whose Content-Type is not `text/event-stream` (a shim ignoring `stream: true`), or whose body ends with zero `data:` lines, raises `UpstreamRejected` pre-yield instead of relaying an empty `done` the route would persist as an empty success; mid-stream transport death raises `UpstreamUnreachable`, the idle-gap timeout `UpstreamTimeout` (no `done` after an error) — deliberately no total bound on the streaming path, which would kill long legitimate generations. Extended cap when `long_response`; never sends `stream_options` (usage capture is M4). |
-| `streamhub.py` | **Implemented (M1; cancellation M1.5).** In-process registry of active generations. `Generation`: append-only event buffer + done flag + `asyncio.Condition`; `subscribe()` replays buffered events then follows live; `started_at` (wall-clock UTC) is the server-anchored `generating_since`; `settle()` marks the outcome-settlement barrier — set synchronously at the ENTRY of every terminal path: `begin_persist()` (which implies it) before the first persistence write, and the send task's failure handlers before their rollback awaits. `StreamHub.start(conversation_id, coro_factory)` runs `coro_factory(generation)` as a DETACHED task (persistence never depends on an HTTP client staying connected), raises `AlreadyGenerating` while one is in flight, guarantees `finish()` and appends a generic internal `error` event if the coroutine crashes; its wind-down is itself cancel-proof — the hub entry is deregistered synchronously before any await and the finish notify is shielded, so a cancel delivered mid-finally can neither leak the entry (which would 409 the conversation forever) nor leave subscribers parked. `get()` answers "is this conversation generating?". `cancel(conversation_id)` returns True only when THIS call initiated a cancellation — False when nothing is active, already done, past `settle` (cancel-after-persistence is a no-op by contract; a failure's rollback-in-progress must not be interrupted mid-write, its `error` event still arrives), or already being cancelled; it sets `generation.cancelled` BEFORE cancelling the task, so the coroutine's CancelledError handler can tell a hub cancel (roll back, append the distinct `cancelled` event) from a task cancelled around the hub, e.g. loop teardown (re-raise untouched); the hub wrapper appends no event for either kind of cancellation. **M1.9 owner-is-gone paths (audit D1/D8/T3 — `cancel` alone had one call site, behind the conversation row):** `wind_down(conversation_id)` (conversation delete) and `drain()` (process shutdown) both cancel through `cancel()` — so the rollback-to-draft still runs and subscribers still get a terminal event — then wait for the task(s), bounded by `WIND_DOWN_TIMEOUT_S` (per conversation / in total respectively); an outcome already settling is waited out, not cancelled, and on timeout the caller proceeds (a wedged task cannot hold a delete or shutdown hostage). Module-level `hub`; single-process by design. |
-| `main.py` | `create_app(settings=None, *, transport=None)` factory: migrations in lifespan, CSRF + security-headers middleware (`SECURITY_HEADERS`, M1.9 audit D6 — see Request flow), routers, SPA static serving from `web/dist` (cwd- or package-relative) with `index.html` fallback. Cache split: hashed `assets/` are `immutable`, every stable name (index, favicon, the SPA fallback) is `no-cache` — without it a deploy serves the stale bundle under heuristic freshness until a hard refresh. Lifespan shutdown (M1.9, audit D8) runs `hub.drain()` BEFORE closing the shared http client: every in-flight generation gets the same rollback-to-draft as a user Cancel (bounded total wait), so a restart mid-generation returns the interrupted turn to the composer instead of stranding an unanswered user message. Under uvicorn the drain is only REACHED once open connections close, and a send holds its POST open for the whole generation — the Dockerfile CMD's `--timeout-graceful-shutdown 3` is the other half of the D8 fix (audit residual): at the deadline uvicorn cancels the subscriber request tasks (the hub-owned generation task survives to be drained), at the cost that clients attached at shutdown miss the terminal event and refetch on reconnect. |
+| `bungalow/main.py` | `create_app`, lifespan (migrate, client, janitor, drain), middleware stack, `SECURITY_HEADERS`, SPA route |
+| `bungalow/config.py` | frozen `Settings` and `load_settings` — the environment is read once, at app creation; `_value` maps absent OR EMPTY to the default (compose's bare pass-through hands the container `""`, and `float("")` would crash-loop), while `BUNGALOW_ADMIN_GROUP`/`BUNGALOW_ADMIN_USERS` keep literal reads |
+| `bungalow/identity.py` | `resolve_identity`, `Identity`, `CurrentUser`, `AdminUser` (`require_admin`, 403) |
+| `bungalow/security.py` | `csrf_middleware`, `BodyCapMiddleware`, `MULTIPART_ROUTES` |
+| `bungalow/db.py` | `get_db` (one connection per request), `run_migrations` — `bungalow/migrations/NNN_name.sql` newer than `PRAGMA user_version`, one transaction each, concurrent starters serialised by an OS flock on `bungalow.db.migrate-lock` |
+| `bungalow/streamhub.py` | `StreamHub`, `Generation`, the process-wide `hub` |
+| `bungalow/log.py` | `logger`, `configure_logging` — metadata only (uid, ids, model, tokens, durations, status) at INFO+; content never reaches a logger, DEBUG is outside the rule |
+| `bungalow/routes/me.py` | `GET /api/me` → `{uid, username, is_admin}` |
+| `bungalow/routes/models.py` | `GET /api/models` — enabled `model_settings` rows across endpoints, one `probe_listing` per endpoint for `live` (`true`/`false`/`null` = inconclusive) |
+
+**Lifespan.** Startup: create `data_dir`, `run_migrations`, `app.state.http
+= make_client(...)` (connect bounded by `CONNECT_TIMEOUT_S`; read unbounded
+unless `BUNGALOW_UPSTREAM_TIMEOUT_S` > 0, an idle-gap bound between chunks),
+then `app.state.janitor` (`run_janitor`: orphan sweep at startup, hourly).
+
+**Middleware**, inner to outer (the last-registered runs outermost):
+
+1. `security.BodyCapMiddleware` (pure ASGI, wraps `receive`): every body
+   except `MULTIPART_ROUTES` (`POST /api/attachments`, which counts its own
+   bytes against `BUNGALOW_MAX_UPLOAD_MB`) is bounded at `max_body_kb` × 1024:
+   a declared `Content-Length` above the cap is refused unread; otherwise
+   bytes are counted as they arrive and the request fails with 413 `request
+   body too large` when the count passes the cap (Starlette buffers a JSON
+   body whole before Pydantic's bounds run).
+2. `security.csrf_middleware`, `MUTATING_METHODS` (`POST`, `PUT`, `DELETE`)
+   only: `Sec-Fetch-Site: cross-site` → 403; Content-Type not
+   `application/json` (`ALLOWED_CONTENT_TYPES`) → 415, bodyless DELETEs
+   included. The one exception is `multipart/form-data` at an exact
+   `MULTIPART_ROUTES` match, which must carry `x-bungalow-upload: 1`
+   (`UPLOAD_HEADER`) → 403 otherwise — a form cannot set a custom header.
+3. `main.api_cache_control_middleware`: `API_CACHE_CONTROL` (`private,
+   no-store`) on every `/api/` response that did not set its own.
+4. `main.security_headers_middleware`, outermost: `SECURITY_HEADERS` on every
+   response the stack produces, error paths and CSRF short-circuits included
+   — CSP `default-src 'self'; script-src 'self'; style-src 'self'; img-src
+   'self' data:; form-action 'none'; frame-ancestors 'none'`,
+   `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
+   `X-Frame-Options: DENY`. Static by design; only a bare 500 from the
+   server-error handler lacks them.
+
+**Routing.** Routers in order: `me`, `models`, `conversations`, `attachments`,
+`prompts`, `settings`, `admin`, all under `/api`. Every `/api` route depends
+on `CurrentUser` (authenticates, lazily upserts `users`) and `DbConnection`
+(`get_db`: WAL, `foreign_keys=ON`, `aiosqlite.Row`; routes commit
+explicitly, an unhandled exception drops uncommitted work). The SPA catch-all
+`GET /{path:path}` is registered last, and only when `_static_dir` finds a
+`web/dist/index.html`: `api/...` stays 404; a real file under `web/dist`
+gets `public, max-age=31536000, immutable` under `assets/` and `no-cache`
+otherwise; anything else falls through to `index.html` (`no-cache`), which
+keeps `web/src/lib/router.ts` routes reload-safe.
+
+**Send → detached generation → subscribers.** `POST
+/api/conversations/{id}/messages` calls `hub.start(conversation_id,
+generate)`; `AlreadyGenerating` → 409 `{"error": "already_generating"}`. The
+coroutine is a detached task the request never awaits — it owns the upstream
+call, persistence and rollback-to-draft — and appends events to its
+`Generation`. Clients are pure subscribers (`Generation.subscribe`: buffered
+events replayed, then live; closing one never affects the task).
+`stream=true` returns `text/event-stream` from `_sse_frames` (`event:
+<type>\ndata: <json>\n\n`, `SSE_HEADERS` = `Cache-Control: no-store`);
+`stream=false` subscribes server-side and returns the buffered outcome.
+`GET …/stream` reattaches from any device (404 when idle — the client
+refetches); `POST …/cancel` → `hub.cancel`; `POST …/compact` takes the same
+per-conversation slot with `kind="compaction"`. Events (routes produce, hub
+relays verbatim): `notice` (pre-delta), `reasoning`, `content`, then exactly
+one terminal — `done`, `compacted`, `cancelled` or `error` — appended only
+AFTER the DB holds the outcome; `_run` guarantees `finish()` however the
+task ends. `Generation.settle` (entry of every terminal path) and
+`begin_persist` (first DB write) make `hub.cancel` a no-op from then on, so
+a cancel never interrupts a rollback or tears out a response already
+landing. `Generation.cancelled` is set BEFORE the task is cancelled: a
+`CancelledError` with it unset means loop teardown — re-raise, touch nothing.
+`hub.wind_down(id)` (conversation delete) cancels the same way and waits up
+to `WIND_DOWN_TIMEOUT_S` (5 s) before the row is destroyed.
+
+**Shutdown drain.** Lifespan exit cancels `app.state.janitor` first (cheap
+to stop, so the drain keeps its whole budget), then `hub.drain()` — every
+in-flight generation gets the same rollback-to-draft as a user Cancel,
+waited on for `WIND_DOWN_TIMEOUT_S` in total — then `app.state.http.aclose()`.
+The drain is reachable only because the Dockerfile CMD passes
+`--timeout-graceful-shutdown 3`: uvicorn otherwise waits unboundedly for open
+connections, and a send holds its POST open for the whole generation. At 3 s
+uvicorn cancels the request handlers (subscribers only; the hub-owned task
+survives to be drained), so attached clients miss the terminal event and
+refetch on reconnect. 3 s + 5 s + client close must fit inside
+`stop_grace_period: 15s`.
+
+**Process memory (never persisted).** `streamhub.hub` — single-process by
+design; multi-worker uvicorn would need shared state (out of scope).
+`app.state.wizard_progress` and `app.state.run_started_at` — the in-flight
+registry of admin runs, keyed `(endpoint_id, model)` for the wizard and
+`(endpoint_id, model, "measure-context")` for the probe; either in flight
+→ 409 (`routes.admin._claim_in_flight`).
+
+### Auth modes
+
+- **Header mode (default):** `resolve_identity` reads uid from
+  `BUNGALOW_UID_HEADER` (`X-Forwarded-User`), username from
+  `BUNGALOW_USERNAME_HEADER` (`X-Forwarded-Preferred-Username`, falls back to
+  the uid), groups from `BUNGALOW_GROUPS_HEADER` (`X-Forwarded-Groups`) split
+  on `BUNGALOW_GROUPS_SEPARATOR` (`|`). Missing or blank uid → 401 — fail
+  closed, no default user. `is_admin` iff a NON-EMPTY `admin_group`
+  (`BUNGALOW_ADMIN_GROUP`, default `admins`) is among the groups or the uid
+  is in `admin_users`, evaluated from the live headers on every request;
+  `users.is_seen_admin` is a display cache never read for authorization.
+  With `BUNGALOW_PROXY_SECRET` set (stripped; empty = off), the request
+  must first carry it in `BUNGALOW_PROXY_SECRET_HEADER`
+  (`X-Bungalow-Proxy-Secret`) — missing or mismatched → 401 before any
+  identity header is read and before the upsert (`_require_proxy_secret`,
+  `hmac.compare_digest`; the detail names the rule, never the value). It
+  closes the direct-reach path only: a proxy that fails to strip client
+  copies of the identity headers still lets a logged-in user claim another
+  identity, because the proxy adds the secret to that request too.
+- **Single-user mode:** `BUNGALOW_SINGLE_USER=<name>` bypasses header auth
+  and the proxy secret entirely — every request is that user, `is_admin`
+  true (the local-dev identity).
+
+Both modes end in the same uid-keyed upsert into `users` (renames are safe).
+
+## Backend modules: platform
+
+| module | what it owns |
+|---|---|
+| `config.py` | `Settings` (frozen dataclass) and `load_settings(env)`: every `BUNGALOW_*` variable, read once at app creation. |
+| `identity.py` | `Identity(uid, username, is_admin)`; `resolve_identity` (`CurrentUser`), `require_admin` (`AdminUser`); the proxy-secret gate. |
+| `security.py` | `csrf_middleware` (cross-site + Content-Type rules), `BodyCapMiddleware`, `MULTIPART_ROUTES` and the upload header. |
+| `log.py` | The `bungalow` logger, `configure_logging`, the metadata-only rule. |
+| `db.py` | `connect`, the per-request `get_db` (`DbConnection`), `run_migrations` and its lock. |
+| `streamhub.py` | `Generation`, `StreamHub`, module-level `hub`: the in-process registry of generations and the cancel contract. |
+| `availability.py` | The tri-state table: `classify_listing_failure`, `probe_listing`/`Listing`, `check_availability`/`Availability`. |
+| `upstream.py` | The OpenAI-compatible client: `make_client`, `list_models`, `chat_completion`, `chat_completion_stream`, `probe_stream`, the clamp, `prompt_size`, the SSE and `<think>` parsers. |
+| `routes/me.py` | `GET /api/me` → `{uid, username, is_admin}`. |
+| `routes/models.py` | `GET /api/models`, the picker source. |
+| `routes/settings.py` | `GET`/`PUT /api/settings`, per-user settings. |
+| `routes/prompts.py` | `/api/prompts`, the user surface of the prompt library; `PromptIn`/`prompt_out` are shared with the admin presets and conversation create. |
+
+**config.** Every variable reads absent OR empty as its default (`_value`),
+because compose's bare pass-through and `NAME=` in an env file both hand the
+process `""` — except the three marked literal. `BUNGALOW_DATA_DIR` (literal;
+unset ⇒ `/data` when writable, else relative `data`); `BUNGALOW_UID_HEADER`,
+`BUNGALOW_USERNAME_HEADER`, `BUNGALOW_GROUPS_HEADER`,
+`BUNGALOW_GROUPS_SEPARATOR` (`X-Forwarded-User`,
+`X-Forwarded-Preferred-Username`, `X-Forwarded-Groups`, `|`);
+`BUNGALOW_ADMIN_GROUP` (`admins`; literal — empty means no group grants admin);
+`BUNGALOW_ADMIN_USERS` (comma-separated uids; literal — empty means no fallback
+admins); `BUNGALOW_SINGLE_USER` (empty ⇒ `None` = header mode);
+`BUNGALOW_UPSTREAM_TIMEOUT_S` (`0` = no read timeout; positive = idle gap
+between streamed chunks); `BUNGALOW_MAX_UPLOAD_MB` (`20`);
+`BUNGALOW_MAX_IMAGE_DIM` (`2048`); `BUNGALOW_MAX_BODY_KB` (`256`);
+`BUNGALOW_PROXY_SECRET` (whitespace-stripped, empty ⇒ `None` = off);
+`BUNGALOW_PROXY_SECRET_HEADER` (`X-Bungalow-Proxy-Secret`).
+
+**identity.** Single-user mode (`settings.single_user` set): every request is
+that uid with `is_admin=True` (headers and proxy secret ignored). Header mode:
+`_require_proxy_secret` first when `settings.proxy_secret` is set — absent or
+mismatched (`hmac.compare_digest`) → 401 before anything is written; it closes
+the direct-reach path only, not a proxy that forwards client copies of the
+identity headers. Then `_resolve_headers`: blank uid ⇒ 401 (fail closed);
+username defaults to the uid; `is_admin` iff a NON-EMPTY `admin_group` is among
+the groups or the uid is in `admin_users` — from the live headers every
+request, never the DB. Both modes end in `_upsert_user` (`users.is_seen_admin`
+is a display cache); `require_admin` → 403.
+
+**security.** `csrf_middleware` covers `MUTATING_METHODS` (`POST`, `PUT`,
+`DELETE`) only. `Sec-Fetch-Site: cross-site` → 403; Content-Type not in
+`ALLOWED_CONTENT_TYPES` (`application/json`) → 415, bodyless DELETEs included.
+The one exception: `multipart/form-data` at a `MULTIPART_ROUTES` entry
+(`("POST", "/api/attachments")`) must instead carry `UPLOAD_HEADER`
+(`x-bungalow-upload`) = `UPLOAD_HEADER_VALUE` (`1`) → 403 otherwise.
+`BodyCapMiddleware(app, max_bytes=)` is pure ASGI (it wraps `receive`), wired
+with `max_body_kb * 1024`, skipping `MULTIPART_ROUTES` (bounded by
+`BUNGALOW_MAX_UPLOAD_MB` instead): a declared Content-Length above the cap →
+413 before a byte is read; otherwise bytes are counted as they arrive and
+`BodyTooLarge` (an `HTTPException`, 413) is raised inside `receive` the moment
+the count passes.
+
+**log.** Logger `bungalow`; `configure_logging(level=logging.INFO)`. At INFO
+and up, logs carry metadata only (uid, conversation id, model, token counts,
+durations, HTTP status), never message content, reasoning, system prompts or
+attachment bytes, error paths included; DEBUG is outside the rule (aiosqlite
+logs SQL parameters).
+
+**db.** `connect(path)`: `aiosqlite.Row`, `PRAGMA journal_mode=WAL`, `PRAGMA
+foreign_keys=ON`; `get_db` opens one per request. `run_migrations(path)`:
+`NNN_name.sql` files in `MIGRATIONS_DIR`, filename order; each numbered above
+`PRAGMA user_version` runs inside one `BEGIN IMMEDIATE` transaction that also
+sets `user_version`, so a failed migration leaves the version untouched.
+Migrators serialise on an OS `flock` of `bungalow.db.migrate-lock`, taken
+before SQLite is touched, because `busy_timeout` (5000) cannot carry concurrent
+starters — SQLite skips the busy handler on some lock paths, switching INTO WAL
+among them.
+
+**streamhub.** One detached task per conversation owns the whole outcome; HTTP
+clients are subscribers that never keep it alive; single-process only.
+`Generation`: `kind` (`"send"` | `"compaction"`), `started_at` (the API's
+`generating_since`), `events` (append-only; `subscribe()` replays then follows
+live). `settle()` is the barrier at the ENTRY of every terminal path;
+`begin_persist()` implies it before the first DB write.
+`StreamHub.start(conversation_id, coro_factory, *, kind="send")` raises
+`AlreadyGenerating` while one is active (a compaction takes the same slot),
+guarantees `finish()` however the coroutine ends, and appends an `error` event
+(`"error": "internal"`, `"detail": "generation failed"`) on a crash.
+`cancel(conversation_id)` → True only when THIS
+call initiated it (False: nothing active, done, `settling`, or already
+cancelled); it sets `generation.cancelled` BEFORE cancelling the task, and the
+coroutine's `CancelledError` handler MUST check it — True ⇒ roll back and
+append `cancelled`; False ⇒ the hub was bypassed (loop teardown): re-raise,
+touch nothing. `wind_down(conversation_id)` (call BEFORE deleting the row the
+rollback writes to) and `drain()` (shutdown) cancel through `cancel()`, then
+wait, bounded by `WIND_DOWN_TIMEOUT_S` (5.0); on timeout the caller proceeds.
+Exactly one terminal event is appended AFTER the DB commit.
+
+**availability.** `AvailabilityReason` = `endpoint_unreachable` |
+`model_not_listed` | `model_disabled` (definitive); `InconclusiveReason` =
+`probe_timeout` | `upstream_timeout` | `upstream_error`.
+`classify_listing_failure(exc)`: `UpstreamRejected` 504 → `(None,
+"upstream_timeout")`, 502 → `(None, "upstream_error")`, any other status →
+`(False, "endpoint_unreachable")`; `UpstreamTimeout(connect=False)` → `(None,
+"probe_timeout")`; any other `UpstreamUnreachable` → `(False,
+"endpoint_unreachable")`. `probe_listing` → `Listing`; `Listing.live(model)` is
+the picker's tri-state. `check_availability(request, db, conversation)` →
+`Availability(available, reason, endpoint, settings)`: a missing or disabled
+`model_settings` row is `(False, "model_disabled")` before any probe; then the
+listing verdict; then `(False, "model_not_listed")`; else `(True, None)`;
+`.wire()` is `{available, reason}`. Only `False` refuses a send.
+
+**upstream.** Constants: `CLAMP_MARGIN_TOKENS` 256, `CLAMP_FLOOR_TOKENS` 16,
+`PROBE_TIMEOUT_S` 5.0, `CONNECT_TIMEOUT_S` 10.0, `DETAIL_MAX_CHARS` 200.
+`make_client(settings, transport=None)` builds the one shared
+`httpx.AsyncClient` (`app.state.http`): `upstream_timeout_s <= 0` ⇒ no
+read/write/pool timeout (Cancel is the escape), positive ⇒ per-phase, which on
+a stream bounds each gap between chunks; `connect` is always
+`CONNECT_TIMEOUT_S`. Errors: `UpstreamUnreachable`;
+`UpstreamTimeout(connect=)`, its subclass, `connect=True` only for
+`httpx.ConnectTimeout`; `UpstreamRejected(status, detail, code)` — `detail` is
+dropped entirely if the body echoes any message text (raw or JSON-escaped), a
+replayed `reasoning_content` or the `api_key`, then truncated to
+`DETAIL_MAX_CHARS`; `code` is the body's `error.code` when it matches
+`_ERROR_CODE_RE`. Clamp: `_output_cap(model_settings, size)` =
+`max(min(max_output_tokens, context_length - size - CLAMP_MARGIN_TOKENS),
+CLAMP_FLOOR_TOKENS)`, sent under the endpoint's `output_cap_param`
+(`max_tokens` when unset); an explicit `output_cap` bypasses it verbatim.
+`prompt_size(messages, measured)` = `measured` (the engine's `prompt_tokens`
+for the latest assistant reply's request) + `est_prompt_tokens` of that reply
+onward, never below `est_prompt_tokens` of the whole payload (chars // 4 plus
+`IMAGE_TOKEN_ESTIMATE` per image). `fragment_for_level` returns the level's
+fragment (`None` ⇒ `{}`; unknown level ⇒ `ValueError`), which `_request_body`
+merges over the body (fragment keys win, the cap param included; `extra_body`
+last). `chat_completion` (buffered; only the
+compaction task calls it) → `{content, reasoning, finish_reason,
+prompt_tokens}`; `chat_completion_stream` (the send path) yields
+`reasoning`/`content` events then one `done` with the assembled texts,
+`stream_options.include_usage` following the endpoint's `send_include_usage`.
+Reasoning channels: `choices[0].delta.reasoning_content` OR `.reasoning` (first
+non-empty wins); else a LEADING `<think>…</think>` block in content —
+`split_reasoning`, and `_ThinkStreamParser` for streams, which never emits a
+partial tag; a later `<think>` is content. `_SSEChunks`: `data:` lines until
+`[DONE]`, undecodable payloads skipped; `UpstreamRejected` on an error status,
+a non-`text/event-stream` success, or zero `data:` frames — an endpoint
+ignoring `stream: true` fails loudly rather than persisting an empty reply.
+
+**Small routes.** `GET /api/models`: one entry per ENABLED `model_settings` row
+— `{endpoint_id, endpoint_name, model, display_name, vision, live, reasoning}`
+— one `probe_listing` per endpoint, never an error. `/api/settings`:
+`SettingsIn` is the full `{color_scheme, default_streaming}` (strict: an
+unknown key is a 422); GET answers `DEFAULT_SETTINGS` without creating a row.
+`/api/prompts`: `owner_uid IS ?` (NULL = preset) is the one predicate for every
+read and write, so a preset or another user's row is a 404 on PUT/DELETE, never
+a 403; `PromptIn` is name 1–`NAME_MAX_CHARS` (80) stripped, body
+1–`BODY_MAX_CHARS` (32000) verbatim; `PROMPTS_PER_OWNER_MAX` (100) — create
+counts and inserts in one statement (422 past it), lists `LIMIT` there. `GET`
+returns `{presets, mine}`, each item `prompt_out` = `{id, name, body, shared,
+updated_at}`; `POST` → 201, `DELETE` → 204.
+
+## Backend modules: reasoning, measurement, compaction, attachments
+
+| file | what it owns |
+|---|---|
+| `reasoning.py` | The per-model reasoning struct: types, the one validator, the preset catalogue, level resolution, the derived `verified` badge. |
+| `wizard.py` | The seven-step configuration wizard: measures a model and PROPOSES its settings row; writes nothing. |
+| `contextprobe.py` | The opt-in context-length probe: a descending needle search that proposes `context_length`; writes nothing. |
+| `compaction.py` | The pure half of compaction: cutoff ladder, summary budget, summary block, the two refusal exceptions. |
+| `attachments.py` | Attachment storage: byte sniffing, image transcoding, text inlining, the uid-scoped layout, the orphan janitor. |
+| `routes/attachments.py` | `POST /api/attachments` and `GET /api/attachments/{attachment_id}`. |
+
+### reasoning.py
+
+A `model_settings` row carries `STRUCT_FIELDS`: `reasoning_shape` (`switch` |
+`dial` | `none`), `reasoning_levels` (JSON list, in order), `reasoning_default`,
+`reasoning_fragments` (JSON object level → request-body fragment) and
+`resend_reasoning`. `MEASURED_FIELDS` adds `vision` (what a wizard proposal
+carries); `BADGE_FIELDS` is `MEASURED_FIELDS` minus `reasoning_default`.
+
+`validate_struct(values)` accepts wire values or a row's JSON text and returns
+a frozen `ReasoningConfig` (`.wire()` → `{shape, levels, default}`; `.values()`
+→ the five fields as values; `.columns()` → JSON text plus an int flag). It
+raises `InvalidStruct` (a `ValueError`, so pydantic maps it to 422) when: the
+shape is not in `SHAPES`; levels are empty, repeated, empty strings or longer
+than `LEVEL_ID_MAX_CHARS` (64 — the id is persisted on every message row); a
+`switch` is not exactly `SWITCH_LEVELS` (`("off", "on")`); a `none` has other
+than one level from `on`/`off`; a `dial` has fewer than two; the default is
+not a level; any level lacks an object fragment (a fragment for an unknown
+level is kept); or ANY fragment sets a key in `RESERVED_FRAGMENT_KEYS`
+(`model`, `messages`, `stream`, `stream_options`, `n`, `max_tokens`,
+`max_completion_tokens`) because fragments are merged OVER the request body.
+
+`PRESETS` are templates copied onto a row (no inheritance):
+`switch_enable_thinking` (`chat_template_kwargs.enable_thinking`, default
+`off`), `dial_reasoning_effort` (top-level `reasoning_effort` low/medium/high,
+default `medium`), `dial_reasoning_effort_replay` (same, `resend_reasoning`
+true), `always_on` (`none`/`["on"]`, fragment `{}`) and `no_reasoning`
+(`none`/`["off"]`, `{}`). `presets_out()` is `GET /api/admin/reasoning-presets`
+(`[{id, label, description, values}]`); `ALWAYS_ON` is the validated default.
+
+`config_from_row(row)` degrades a row the validator refuses to `ALWAYS_ON`
+with one warning naming the row id. `effective_level(config, stored)` →
+`(level, stale)`: the stored id when it is a level, else the default (`stale`
+when the stored id names a level the row no longer has). `lowest_level` is a
+switch's `off`, else `levels[0]` — what compaction runs at.
+`derive_verified(row, run)` → `{status, unmeasured, ran_at}` from the
+`wizard_runs` row: `verified` when the run's `proposed` matches the row on
+`BADGE_FIELDS` and `unmeasured` is empty, `partial` when it matches but the
+list is not, `unverified` otherwise. Nothing is stored; an edit to a
+capability field un-badges by construction.
+
+### wizard.py
+
+`run_wizard(endpoint, model, existing, *, client, request_timeout_s, on_step)`
+behind `POST /api/admin/endpoints/{endpoint_id}/models/{model}/wizard`. Every
+request is bounded by `REQUEST_TIMEOUT_S` (120) and every failure lands in the
+report, so the route answers 200 whenever the endpoint resolves (only
+`CancelledError` propagates; a bug inside a step is recorded as
+`inconclusive` on that step by `_step_bug`). Result:
+
+```
+{"ran_at", "report": {"steps": [{id, status, detail, data}] × STEP_IDS,
+                      "endpoint_flags": [{field, configured, measured, detail}]},
+ "proposed": {STRUCT_FIELDS…, "vision"} | None,
+ "unmeasured": ["reasoning" | "resend_reasoning" | "vision", …]}
+```
+
+`Status` is `pass | fail | info | skipped | inconclusive`. Each measured
+condition runs twice (`_twice`: cold, then warm; a cold non-accepted sample
+is final) and is judged on the warm `Sample`, whose `Outcome` is `absent`,
+`present`, `saturated` (trace cut at the cap — presence, never an ordering),
+`rejected`, `timed out` or `error`. Report entries carry lengths, statuses
+and `excerpt`-scrubbed error lines (`DETAIL_EXCERPT_CHARS` 120); `usage` is
+reduced to `USAGE_KEYS` ints by `usage_counts`. Steps, in `STEP_IDS` order:
+
+1. `reachability` — `list_models` must list the model. `fail` on a definitive
+   failure (unreachable, 4xx/503, unlisted); `inconclusive` when
+   `classify_listing_failure` says nothing (timeouts, 502/504). Either stops
+   the run, report only.
+2. `cap` — `CAP_PROMPT` under `CAP_PROBE_TOKENS` (10) once per name in
+   `CAP_PARAMS`; honoured iff `finish_reason == "length"`, demoted to
+   `ignored` when a volunteered `completion_tokens` differs from 10. None
+   honoured stops the run. The endpoint's `output_cap_param` is flagged when
+   it is not the honoured name (also when it is neither probed name).
+3. `usage` — `USAGE_PROMPT` streamed with `include_usage`; `pass` when usage
+   arrives, `info` otherwise; flagged when this differs from
+   `send_include_usage`.
+4. `shape` — `SHAPE_PROMPT` under each of `FORMS` (plain, switch off/on, the
+   `DIAL_LEVELS` effort forms — the catalogue presets' own fragments), then
+   `classify_matrix`, first match wins: (1) plain absent on both repeats and
+   no form present → `no_reasoning`; (2) off absent on both repeats while
+   plain or any other form is present → `switch_enable_thinking` with the on
+   fragment from `on`, else the first unsaturated effort level, else any
+   present effort level, else plain; default `on` iff plain reasoned;
+   (3) every accepted form present and low < high on both repeats with warm
+   high ≥ `ORDERING_MARGIN` (1.5) × warm low → `dial_reasoning_effort` over
+   the accepted levels, default the level nearest the plain length (a
+   saturated pair is retried at `2 * WIZARD_OUTPUT_CAP`; still saturated →
+   `dial` with `ordering: "inconclusive"`, default the highest non-saturated
+   level); (4) every accepted form present, no ordering → `always_on`;
+   (5) `unclassified`. A non-accepted plain request is `inconclusive`.
+   Without a struct the step carries `carried_struct` (the existing row's,
+   else Always on) with `reasoning` in `unmeasured`. `data.channel` records
+   where the trace arrived (`inline` or a field).
+5. `vision` — red and blue `IMAGE_SIZE` (256) squares with `VISION_PROMPT`
+   under `_vision_fragment` of the PROPOSED struct (switch off, dial lowest,
+   none's single; plain when unmeasured). `vision` iff `names_colour` holds
+   for both. A `rejected` image part is `fail`; a timeout/error is `fail` with
+   `vision` unmeasured.
+6. `replay` — skipped without a measured shape (`resend_reasoning` carried,
+   unmeasured) or for No reasoning. Under `_replay_fragment` (switch on, dial
+   default, `{}`): `REPLAY_PROMPTS` as a growing history, series C
+   (content-only) and R (traces replayed as `reasoning_content`), twice each.
+   `replay_verdict` over turns 2–6: `dies` (C 0, R > 0 on ≥ `REPLAY_MIN_TURNS`
+   turns) → true; `shrinks` (C ≥ `SHRINK_MARGIN` × R on ≥ 3 unsaturated
+   turns) → false; `no effect` → false; `not measurable` → false, unmeasured.
+7. `context_length` — `info`, asserted not tested; reports `room =
+   context_length − max_output_tokens − upstream.CLAMP_MARGIN_TOKENS`.
+
+Steps 3–6 send `WIZARD_OUTPUT_CAP` (1024) under step 2's honoured name and
+never read an existing row's fragments. `on_step` (`ProgressCallback`) gets
+`[{id, status, detail}]` of the finished steps after each one; it is
+best-effort and cannot fail the run. Unattempted steps are `skipped` naming
+the step the run stopped at.
+
+### contextprobe.py
+
+`measure_context(endpoint, model, existing, *, client, request_timeout_s,
+run_timeout_s, clock)` behind `POST …/models/{model}/measure-context`. It is
+never part of a wizard run because one accepted probe is a full-window
+prefill; in flight it parks under `(endpoint_id, model, PROGRESS_KEY_SUFFIX)`
+so `routes.admin._claim_in_flight` refuses a concurrent wizard or probe.
+
+`Search` descends from `PROBE_START_TOKENS` (2**20) halving to
+`PROBE_FLOOR_TOKENS` (1024) until a size is accepted, then bisects between
+the last rejection and the first acceptance for at most `BISECTION_MAX_STEPS`
+(6) or until the bracket is within `max(BISECTION_MIN_RESOLUTION, accepted //
+BISECTION_RESOLUTION_DIVISOR)`. `build_prompt` is `NEEDLE_PREFIX` + a fresh
+`make_needle()` (8 letters), `FILLER_WORDS` to `tokens * CHARS_PER_TOKEN`
+chars, then `INSTRUCTION`. Each probe streams via `probe_stream` with
+`include_usage=True`, `PROBE_OUTPUT_CAP` (1024), and `reasoning_level` =
+`OFF_LEVEL` when the row has it, else None, bounded by
+`PROBE_REQUEST_TIMEOUT_S` (600) and the remainder of `PROBE_RUN_TIMEOUT_S`
+(1200). Per-probe `Outcome`: 4xx → `rejected` (a window named after "maximum
+context length" / "context size" in the body, ≤ `ENGINE_HINT_MAX`, becomes
+`engine_hint`); a reply containing the case-folded needle in content or trace
+→ `accepted`; finished without it → `truncated` (counted as too large);
+`finish_reason: length` without it → `error` (stops); any timeout, a 504, or
+any other failure → `timed out`/`error` (stops, inconclusive).
+
+Engine-hint rule: once `engine_hint` is set, the first `accepted` OR
+`truncated` probe whose `prompt_tokens` (nominal when absent) ≥ `engine_hint
+// 2` ends the run with the stated window (`source: "engine"`, plus a `note`
+when that probe lacked the needle). Otherwise the proposal is the largest
+accepted probe's `prompt_tokens` (`"usage"`) or its nominal size
+(`"estimate"`), with a `note` when any size was truncated. Result:
+`{proposed_context_length, source, inconclusive, largest_accepted,
+engine_hint, note, steps: [{tokens, outcome, detail, seconds,
+prompt_tokens}]}`. `inconclusive` is true when the run stopped or nothing was
+accepted. The prompt and needle stay out of the result and the logs.
+
+### compaction.py
+
+Principles: no message row is deleted or rewritten (the payload shrinks, the
+transcript does not); the summary is a SYSTEM block, never an assistant turn
+(a trace-less assistant turn kills a replaying model's reasoning); the last
+two exchanges stay verbatim with their traces. `summary_block` prefixes
+`SUMMARY_BLOCK_HEADER`; `system_content(system_prompt, summary)` is the ONE
+system message (both joined by a blank line, either alone, None when neither
+— templates disagree about a second system message). `SUMMARY_INSTRUCTION` is
+the request's final user message.
+
+`LADDER` is `(2, 1, 0)` kept exchanges. `cutoff_for(messages, kept,
+current_cutoff_id)` returns the id before `U[-kept]` (the last message for
+0), None when too short (`kept` 2 needs `MIN_USER_TURNS` (3) user turns, 1
+needs two, 0 needs any message), before the first message, or when the seam
+would not move past `current_cutoff_id`; `new_cutoff` is `cutoff_for` at
+`LADDER[0]`. `Rung(kept, cutoff_id, prompt_tokens, tail_tokens)` is sized by
+the route. `plan(rungs, *, room, cap, margin, context_length, system_tokens,
+fits_now, has_summary)` → `Plan(kept, cutoff_id, budget, blocked, estimate)`
+(`.wire()` → `{kept_exchanges, cutoff_id, blocked}`). A rung's budget is
+`min(cap, context_length − prompt − margin, room − system_tokens − tail −
+SUMMARY_BLOCK_OVERHEAD_TOKENS (16) − NEXT_TURN_ALLOWANCE_TOKENS (256))`; the
+first rung whose budget ≥ `SUMMARY_MIN_TOKENS` (1024) wins, and a rung whose
+`prompt_tokens > room` ends the search (no lower rung is consulted). `blocked`
+is `too_short` / `unchanged` (no rungs, or the normal rung absent while
+`fits_now`) or `no_room`; lower rungs are consulted only by necessity, never
+on demand. `split_at_cutoff` → `(covered, kept)`, failing open on an unknown
+id. `EmptySummary` (no content) and `TruncatedSummary` (`finish_reason:
+"length"`) both write nothing: the seam cannot move back, so a truncation at
+the chosen rung is a fixed point and raising `max_output_tokens` can LOWER
+the budget.
+
+### attachments.py
+
+`sniff(data)` is phase one (cheap): `Image.open` over `IMAGE_FORMATS` only
+(`PNG`, `JPEG`, `GIF`, `WEBP`, `BMP`, `TIFF`, `AVIF` — an allowlist because
+EPS shells out to Ghostscript and text-encoded formats would become pixels),
+then `_check_pixel_cap` against `MAX_IMAGE_PIXELS` (25 MP, `ImageTooLarge` →
+413; `Image.MAX_IMAGE_PIXELS` is set to None so Pillow's tiering is not
+duplicated); an image returns open for `decode_image`. Otherwise: an ISO-BMFF
+`_HEIF_BRANDS` head, a `%PDF-` prefix (even when ASCII throughout), a NUL, or
+invalid UTF-8 → `UnsupportedType` (415) whose message names HEIC/HEIF, PDF,
+Word/Excel/PowerPoint (`PK\x03\x04` plus `word/`, `xl/`, `ppt/`), ZIP or
+UTF-16 (`_UTF16_BOMS`, or NUL-interleaved text in the first
+`UTF16_PROBE_BYTES`); valid UTF-8 → `Processed(kind="text", mime="text/plain",
+extension="txt")` with `estimate_tokens` = `ceil(chars / CHARS_PER_TOKEN)`.
+`decode_image(image, *, max_dim)` is phase two (peak ≈ `DECODE_PEAK_MULTIPLIER`
+× the raw buffer): JPEG `draft` reduction, in-place `exif_transpose`,
+`thumbnail` to `max_dim`, metadata dropped except palette `transparency`;
+JPEG/MPO → JPEG quality 90 (non-L/RGB → RGB), everything else → PNG;
+`token_estimate` is `IMAGE_TOKEN_ESTIMATE` (1024). `sniff_and_process` is
+both in one call. Classification is by bytes, never extension or MIME.
+
+Layout: `new_stored_path` → `attachments/{uid_segment(uid)}/{id}.{ext}`
+(`uid_segment` is the uid when `[A-Za-z0-9._-]+` and not dot-only, else
+unpadded urlsafe base64); `stored_file` raises `ValueError` outside the root;
+`write_file` is temp + fsync + `os.replace`. `sanitize_filename` is
+display-only (Cc/Zl/Zp and `_BIDI_CONTROLS` dropped, `FILENAME_MAX_CHARS`
+255, `"file"` when empty). `inline_text_block(filename, text, *, preceding)`
+fences the text with a backtick run one longer than any in `text` or
+`preceding` (min 3) and `text name="…"` as the info string, so neither the
+file nor an open fence in the user's message can break out. `rows_out` is the
+`attachments` array on a message; `content_disposition` builds the RFC 6266
+value; `read_data_url`/`read_text` (BOM dropped) run off-thread.
+
+Janitor: `sweep_orphans` deletes rows with `message_id IS NULL` older than
+`ORPHAN_TTL_S` (24 h), re-checking the predicate per DELETE, then unlinks
+files after commit (`now_iso` uses fixed microseconds so the string cutoff
+compares exactly). `run_janitor` sweeps at startup and every
+`JANITOR_INTERVAL_S` (3600); a cancel mid-sweep waits up to
+`SWEEP_WIND_DOWN_S` (2.0) via `asyncio.wait`, abandoning rather than
+cancelling the sweep.
+
+### routes/attachments.py
+
+`POST /api/attachments` (201): multipart `file`, `endpoint_id`, `model`
+(422 when missing or the file is empty; 404 unless the pair is an enabled
+`model_settings` row). The body streams through `_bounded_stream` into
+`MultiPartParser(max_files=1, max_fields=4)` at `cap + FORM_OVERHEAD_BYTES`;
+Content-Length is refused when honestly oversize but never trusted to accept;
+413 over `settings.max_upload_mb`, 400 for a malformed body or a
+`ClientDisconnect` ("upload aborted"). `sniff` runs on the default pool; an
+image needs the row's `vision` (422 "This model can't see images" before any
+decode) and is decoded on `_TRANSCODE_POOL` (`TRANSCODE_CONCURRENCY` 2, sized
+with compose's memory limit) under `_decode_gate`, a per-uid
+`asyncio.Semaphore(1)` on `app.state.decode_gates`. The estimate must fit
+`context_length − (max_output_tokens + upstream.CLAMP_MARGIN_TOKENS)` (422
+naming the numbers). File first, row second; an insert failure removes the
+file. Returns `{id, kind, filename, mime, size, token_estimate,
+context_length}`; the row stays unlinked until a send claims it.
+
+`GET /api/attachments/{attachment_id}` filters by `user_uid` — not-yours,
+missing, a path outside the root and a missing file are all 404. Images are
+`Content-Disposition: inline`; text is `attachment`; every response carries
+`NO_STORE_HEADERS` (`Cache-Control: private, no-store`).
 
 ## API surface
 
-All routes require identity; `/api/admin/*` additionally requires admin (403).
-Cross-user access to a conversation is indistinguishable from a missing one
-(404) via the `owned_conversation` helper, which every per-conversation route
-resolves through. Uid scoping has exactly TWO paths (M1.9 rescope, audit §3 —
-this line used to claim one): that helper, plus `list_conversations`' own
-`user_uid` predicate.
+Every route requires identity (`CurrentUser`); `/api/admin/*` requires
+`AdminUser` (403) instead. Isolation rule everywhere: not-found and
+not-yours are the same 404, never a 403 — `owned_conversation` resolves every
+`/conversations/{id}` route, `user_uid` filters the attachment GET and the
+send's claim, `owner_uid IS ?` scopes the prompt routes, and the admin preset
+routes read `owner_uid IS NULL` rows only. Ids are uuid4 hex; timestamps are
+UTC ISO-8601. Bodyless POSTs still carry `Content-Type: application/json`.
 
-| route | behavior |
+### Identity, models, settings, prompts
+
+| route | what it does |
 |---|---|
 | `GET /api/me` | `{uid, username, is_admin}` |
-| `GET /api/models` | Enabled models across endpoints for the picker: `[{endpoint_id, endpoint_name, model, display_name, vision, live}]`. `live` observed per request via `/v1/models`; an unreachable endpoint greys its models, never errors. |
-| `GET /api/conversations` | Own conversations, most recently updated first. |
-| `POST /api/conversations` | `{endpoint_id, model}` → 201. Pins the pair immutably; 422 unless an enabled settings row exists. Title starts as "New conversation". |
-| `GET /api/conversations/{id}` | Metadata + full message history (owner only), plus `draft` (server-synced composer draft, null = none), `composer_prefs` (saved per-conversation toggle states, null = never saved; a bad stored row degrades to null, never 500s), and `generating` (live in-flight state — true tells the client to show the indicator and reattach via `GET …/stream`). While generating — and ONLY then — `generating_since` carries the generation start (ISO-8601 UTC, from `Generation.started_at`): the server-anchored elapsed timer, so a reattaching device shows true elapsed time. The key is entirely absent otherwise (not null). Messages carry `reasoning` + the three toggle snapshots. |
-| `PUT /api/conversations/{id}` | Rename (title). |
-| `PUT /api/conversations/{id}/draft` | Server-synced composer draft: `{draft, composer_prefs?}` (null and `""` both clear the draft) → `{draft, composer_prefs}` as stored. `composer_prefs` (M1.5) is the per-conversation toggle memory riding the same debounced autosave: exactly `{reasoning, streaming, long_response}`, strict booleans, extras forbidden (422); omitted or null leaves the stored prefs untouched, so a draft-only save never wipes them. Debounce is the client's job. |
-| `DELETE /api/conversations/{id}` | 204; messages cascade. M1.9 (audit D1): any in-flight generation is wound down FIRST — hub cancel, so its rollback lands against a still-present row and subscribers get the `cancelled` terminal; an outcome already settling completes before the row goes — with a bounded wait (`WIND_DOWN_TIMEOUT_S`), so a wedged task cannot make a conversation undeletable. Pre-fix the delete severed the hub's only cancel path and the task died on an FK violation (500 on the open send). The wind-down covers generations registered when it runs; one registering after it — a concurrent send still in its pre-flight window — is classified by the generation task itself (`conversation_gone`, see the messages route). |
-| `GET /api/conversations/{id}/stream` | SSE reattach to the in-flight generation (any device): replays every buffered event from the start, then follows live until `done`/`error`/`cancelled` — for streaming AND non-streaming sends alike (the deltas are appended either way under always-stream). 404 JSON when nothing is generating — the client treats that as "already done, refetch" (deliberately not 204: indistinguishable from a dropped connection). Closing it never affects the generation; stopping one is the explicit `POST …/cancel`. |
-| `POST /api/conversations/{id}/cancel` | **M1.5.** Abort the in-flight generation (owner only, 404 otherwise). 200 `{cancelled: true}` when THIS call aborted it: task cancelled, partial discarded, user message rolled back to `conversations.draft`, every subscriber gets the distinct `cancelled` terminal event (not an `error`) carrying `{draft}`. The DB work happens in the cancelled task after this response — the `cancelled` event, appended post-rollback, is the settlement signal. 409 `{detail: {error: "nothing_to_cancel"}}` when there is nothing to abort: idle, already finished, the outcome already settling — persistence begun (cancel-after-persist is a no-op by contract) or a failure's rollback in progress (interrupting it would strand the user message with no terminal event; the `error` event still arrives) — or a previous cancel already in flight. |
-| `GET /api/conversations/{id}/availability` | `{available, reason}`; `reason ∈ endpoint_unreachable \| model_not_listed \| model_disabled` (settings row missing/disabled), or null. |
-| `POST /api/conversations/{id}/messages` | Send: `{content, reasoning?, stream?, long_response?}` (toggles default false, snapshotted onto BOTH message rows). EVERY send runs as a detached generation task on its own DB connection (persistence survives any client disconnect; the request-scoped connection is never used inside the task), and — M1.5 always-stream — the task calls `chat_completion_stream` unconditionally: `stream` is PRESENTATION-ONLY, selecting the response shape and the `streamed` snapshot, nothing upstream. One generation per conversation: 409 `{detail: {error: "already_generating"}}` while in flight, checked before the availability probe (zero upstream calls). The user message + draft-clear commit before the upstream call, so other devices see them mid-flight. `stream=true` → `text/event-stream` of the vocabulary below; `stream=false` → the response buffers on the same event stream: 201 `{user_message, assistant_message}` (assistant carries `finish_reason` — `"length"` drives the truncation footer; not persisted, there is no column), or 200 `{cancelled: true, draft}` when a cancel landed mid-flight (the buffered twin of the `cancelled` event). First successful send sets the title from the user message (60 chars) via a guarded UPDATE that only retitles the untouched `NEW_CONVERSATION_TITLE` placeholder; otherwise the task bumps `updated_at` title-free — it never writes back the title it saw at send time, so a rename landing mid-generation always wins. 409 `{detail: {error: "model_unavailable", reason}}` pre-send. *Any* failure during generation rolls the just-persisted user message back and writes the content to `conversations.draft` — both halves server-side; a draft another device saved mid-flight (the send committed draft = NULL, so non-NULL proves a newer save) is prepended to, never overwritten. Upstream failures → 502 `{error: upstream_unreachable \| upstream_rejected, status, detail, draft}` (non-streaming) or the `error` event (streaming) — `status` is the upstream HTTP status (null when unreachable), `detail` a generic reason (upstream bodies are never relayed to clients: they can echo the prompt or request headers), except that an `UpstreamTimeout` gets the timeout-naming detail `"timed out waiting for the model"` (same `upstream_unreachable` error code, so the client's availability mapping is untouched; the idle-gap source needs a positive `BUNGALOW_UPSTREAM_TIMEOUT_S`, while the always-on connect timeout can fire at any setting — 0, the default, unbounds generation only). A conversation deleted mid-send (M1.9, audit D1 residual: a DELETE completing inside this route's pre-flight window — dominated by the availability probe — registers no generation for the delete's wind-down to cancel, so the task's first INSERT hits the FK; a wind-down that timed out can strand the assistant INSERT the same way) is classified by the task — row provably gone ⇒ the distinct `conversation_gone` error event (streaming) or a plain 404 (non-streaming), no rollback (0-row no-ops against deleted rows); row still present ⇒ a genuine integrity failure, handled below. Other failures: generic `internal` error event (streaming) or re-raise → 500 (non-streaming). |
-| `GET /api/admin/endpoints` | All endpoints; `api_key` always masked (`****` + last 4). |
-| `POST /api/admin/endpoints` | Create `{name, base_url, api_key?, output_cap_param, send_include_usage, reasoning_on_json?, reasoning_off_json?}`. `base_url` must parse as a URL (422 otherwise) — defense in depth on top of upstream.py's degrade-not-500 handling. The reasoning fragments default to `'{}'` (inert) and must parse as JSON objects (422 otherwise); stored verbatim, `resolve_fragments` re-parses at send time. |
-| `GET /api/admin/endpoints/{id}` | Endpoint + discovery merge: `reachable` and `models: [{model, status, enabled, settings}]`, the union of live-listed and configured models; `status ∈ new \| ok \| not_listed`. Settings rows are never auto-deleted; unreachable is still 200. |
-| `PUT /api/admin/endpoints/{id}` | Update (replace the mutable fields — omitted fragments reset to `'{}'`); `api_key: null` keeps the stored key, `""` clears it (the only keep-on-omit exception). |
-| `DELETE /api/admin/endpoints/{id}` | 204; settings rows cascade. 409 while conversations still reference it (their pin must keep resolving). |
-| `PUT /api/admin/endpoints/{id}/models/{model}` | model_settings upsert — how a discovered model becomes enabled. `context_length` mandatory (asserted, not tested). `reasoning_on_json`/`reasoning_off_json` nullable: NULL = inherit the endpoint fragment (`''` is invalid JSON, not inherit). |
-| `DELETE /api/admin/endpoints/{id}/models/{model}` | The explicit settings-row delete. |
+| `GET /api/models` | Picker source: `[{endpoint_id, endpoint_name, model, display_name, vision, live, reasoning: {shape, levels, default}}]`, one per ENABLED `model_settings` row. `live` is one `/v1/models` probe per endpoint (`probe_listing`): true when listed, false when absent or the listing failed definitively, null for every model of an inconclusive endpoint. Never an error. |
+| `GET /api/settings` | `{color_scheme, default_streaming}`; `DEFAULT_SETTINGS` (`lavender-light`, true) when the user has no row — none is created. |
+| `PUT /api/settings` | The full body, `extra="forbid"`, strict booleans, `color_scheme` matching `SCHEME_ID_PATTERN` (`[a-z][a-z0-9-]{0,31}`) → 422 otherwise; upserts, returns the body. |
+| `GET /api/prompts` | `{presets: [PromptOut], mine: [PromptOut]}`, each sorted by name, at most `PROMPTS_PER_OWNER_MAX` (100). `PromptOut = {id, name, body, shared, updated_at}`. |
+| `POST /api/prompts` | `PromptIn {name, body}` — name 1–`NAME_MAX_CHARS` (80) after strip, body 1–`BODY_MAX_CHARS` (32000) verbatim → 201 `PromptOut`; 422 outside the bounds or at 100 own rows (count and insert in one statement). |
+| `PUT /api/prompts/{id}` | Own custom → `PromptOut`; a preset or another user's row is 404. Conversations keep their snapshot. |
+| `DELETE /api/prompts/{id}` | Own custom → 204; else 404. |
+
+### Conversations
+
+| route | what it does |
+|---|---|
+| `GET /api/conversations` | Own rows, `updated_at DESC`: `[{id, endpoint_id, model, title, system_prompt_name, created_at, updated_at}]`. |
+| `POST /api/conversations` | `{endpoint_id, model, system_prompt?: PromptIn}` → 201, the list shape. 422 unless an ENABLED `model_settings` row exists. The pin and the snapshot (`system_prompt` + `system_prompt_name`, copied, never a reference) are immutable; title starts as `NEW_CONVERSATION_TITLE`. |
+| `GET /api/conversations/{id}` | The detail (below). |
+| `PUT /api/conversations/{id}` | `{title}`, stripped, 1–`TITLE_MAX_CHARS` (60) → the list shape; 422 empty or over. |
+| `PUT /api/conversations/{id}/draft` | `{draft: str \| null, composer_prefs?: {reasoning_level?, streaming}}` → `{draft, composer_prefs}` as stored. Draft ≤ `DRAFT_MAX_CHARS` (64000); null and `""` both clear it. Prefs are `extra="forbid"` (a `long_response` key is tolerated and dropped), `reasoning_level` unchecked against the row; omitted or null leaves stored prefs untouched. |
+| `DELETE /api/conversations/{id}` | 204. `hub.wind_down` first (bounded by `WIND_DOWN_TIMEOUT_S`, 5 s), then collect linked attachments, delete the row (messages cascade) and the attachment rows, commit, THEN unlink files best-effort. |
+| `GET /api/conversations/{id}/availability` | `check_availability(...).wire()`: `{available: true \| false \| null, reason}` — false with `model_disabled`, `endpoint_unreachable` or `model_not_listed`; null (inconclusive) with `probe_timeout`, `upstream_timeout` or `upstream_error`; true with null. |
+| `GET /api/conversations/{id}/stream` | SSE reattach: replays every buffered event, then follows live to the terminal. 404 when nothing is generating. Closing it never affects the generation. |
+| `POST /api/conversations/{id}/cancel` | 200 `{cancelled: true}` when this call aborted the task; 409 `{error: "nothing_to_cancel"}` when idle, done, settling, or already being cancelled. |
+| `POST /api/conversations/{id}/messages` | The send (below): 201 buffered JSON, or a 200 `text/event-stream`. |
+| `POST /api/conversations/{id}/compact` | Compaction (below): 202 `{ok: true}` once the task is registered. |
+
+**The detail.** The list fields plus `system_prompt` (snapshot text or
+null), `draft`, `composer_prefs` (as stored; unparseable JSON degrades to
+null), `vision` (the pinned row's flag, false once the row is gone),
+`reasoning` (`{shape, levels, default}`, null without the row),
+`reasoning_level` (the EFFECTIVE level: the stored prefs id when the row
+still has it, else the row's default — `reasoning.effective_level`),
+`reasoning_level_stale` (true when a stored id was overridden), `summary`
+(`{text, upto_message_id, created_at}` while `_active_summary` applies —
+text stored AND its cutoff message still present — else null), `context`,
+`compact`, `generating`, `generating_kind` (`"send"` | `"compaction"` |
+null) and, only while generating, `generating_since`
+(`Generation.started_at`). `messages` is chronological: `{id, role, content,
+reasoning, reasoning_enabled, reasoning_level, streamed, long_response,
+prompt_tokens, created_at, attachments: [{id, kind, filename, mime,
+size}]}`, attachments in upload order from ONE query
+(`_conversation_attachments`).
+
+`context` (`_context_out`, null without a settings row) is `{context_length,
+max_output_tokens, reserved, measured, added_estimate, source}`. `reserved`
+is `max_output_tokens + CLAMP_MARGIN_TOKENS` (256) — what every gate holds
+back. `measured` (`_measured_prompt_tokens`) is the latest assistant reply's
+`prompt_tokens`, null when there is none or when an active summary's
+`summary_created_at` is at or after that reply. `added_estimate` is
+`upstream.prompt_size(payload, measured) − (measured or 0)` over an
+`estimate_only` assembly; `source` is `"usage"` or `"estimate"`.
+
+`compact` (`_compaction_plan` → `Plan.wire()`, null without a settings row)
+is `{kept_exchanges, cutoff_id, blocked}`: `blocked` null when Compact may
+run, else `too_short`, `unchanged` or `no_room`. Rungs come from
+`compaction.LADDER` via `cutoff_for`; each is sized by its estimate-only
+request and kept tail; `fits_now` is `prompt_size(whole, measured) +
+NEXT_TURN_ALLOWANCE_TOKENS <= context_length − reserved`.
+
+**Send.** Body `MessageSend {content, attachment_ids? (≤
+`MAX_ATTACHMENTS_PER_MESSAGE`, 8; duplicates collapse), reasoning_level?,
+stream?}`. Checks, in order and all before anything persists: 422 empty
+content without attachments; 409 `{error: "already_generating"}`; 404 when
+any id is missing, another user's or already linked
+(`_claimable_attachments`); the availability probe — 409 `{error:
+"model_unavailable", reason}` on a definitive False only; 422 for an image
+sent to a row without `vision`; 422 naming the row's levels for a
+`reasoning_level` outside them (null = `reasoning_default`); then the fit
+check on the assembled history — `upstream.prompt_size(history, measured)`
+must be ≤ `context_length − reserved`, else 422 `{error:
+"context_overflow", estimate, room, context_length, reserved}`. The
+generation then runs detached (`hub.start`) on its own connection: it
+inserts the user message and claims the uploads (`_link_attachments`) in one
+transaction, clears the draft, appends any `notice`, streams
+`chat_completion_stream` (always streaming upstream; `stream` only picks the
+response shape and is snapshotted as `streamed`), and after `begin_persist`
+inserts the assistant row with `prompt_tokens` from usage, titles a first
+message from the content or first filename truncated to `TITLE_MAX_CHARS`
+(only while the title is still the placeholder), and bumps `updated_at`.
+
+`stream=true` → SSE of the vocabulary below. `stream=false` → 201
+`{user_message, assistant_message (+ finish_reason), notices: [{code,
+detail}]}`; 200 `{cancelled: true, draft}` on cancel; 502 `{error, status,
+code, detail, draft}` on `upstream_unreachable` / `upstream_timeout` /
+`upstream_rejected`; 404 for `conversation_gone` (the row vanished mid-send)
+and `attachment_unavailable` (the in-task claim lost a race); 500 otherwise.
+Every failure or cancel except `conversation_gone` rolls back to draft: the
+user message is deleted (SET NULLing its attachment links, so the uploads
+stay re-sendable) and the content is written to `conversations.draft` —
+prepended when a newer draft landed mid-flight. `_upstream_failure` fields:
+`detail` is generic (no upstream body is relayed), `code` is a gateway's
+reason token or null; a read timeout is `upstream_timeout` (the model was
+reached), a connect timeout `upstream_unreachable`.
+
+**Compact.** No body. 409 `already_generating`; the plan against the pinned
+row — 422 `{error: "nothing_to_compact"}` when blocked `too_short` /
+`unchanged`, 422 `context_overflow` (with `chosen.estimate`) when
+`no_room`; the availability probe (409 as the send); the plan again with
+`build_request` against the probe's row. The task sends the REAL assembly
+(attachments read) through `upstream.chat_completion`, non-streaming, at
+`reasoning.lowest_level` with `output_cap=budget`. Empty content or
+`finish_reason == "length"` is an `error` with `upstream_rejected` and
+`status: 200`; nothing is written. Success writes `summary`,
+`summary_upto_message_id` and `summary_created_at` in one transaction, then
+emits `compacted`. No message row is touched.
+
+### Attachments
+
+| route | what it does |
+|---|---|
+| `POST /api/attachments` | `multipart/form-data` with `file`, `endpoint_id`, `model` (an ENABLED row → 404 otherwise; missing field or empty file 422). Body counted in chunks against `BUNGALOW_MAX_UPLOAD_MB` (an oversize `Content-Length` is refused unread, but acceptance counts received bytes) → 413; malformed body or client abort → 400. Bytes sniffed (`attachments.sniff`): an image needs `vision` (422), decodes on `_TRANSCODE_POOL` (`TRANSCODE_CONCURRENCY` 2) one per user at a time; `ImageTooLarge` 413; `UnsupportedType` 415. `token_estimate` must fit `context_length − (max_output_tokens + CLAMP_MARGIN_TOKENS)` → 422 naming the numbers. File written before the row; 201 `{id, kind, filename, mime, size, token_estimate, context_length}`. Unlinked (`message_id IS NULL`) until a send claims it. |
+| `GET /api/attachments/{id}` | Stored bytes, owner only (unknown, foreign, path outside the root, missing file: all 404). Image: its mime, `Content-Disposition: inline`; text: `attachment`. `Cache-Control: private, no-store`. |
+
+### Admin
+
+| route | what it does |
+|---|---|
+| `GET /api/admin/endpoints` | All endpoints, creation order, via `scrub_endpoint`: `{id, name, base_url, api_key (masked: `****` + last 4), output_cap_param, send_include_usage, created_at}`. |
+| `POST /api/admin/endpoints` | `EndpointCreate {name, base_url, api_key?, output_cap_param="max_tokens", send_include_usage=true}` → 201; `base_url` must parse (`httpx.URL`) → 422. |
+| `GET /api/admin/endpoints/{id}` | Scrubbed fields + `reachable` + `models: [{model, status, enabled, settings, runs}]` — the union of live-listed and configured models, sorted; `status` ∈ `new` \| `ok` \| `not_listed`; `settings` is the row plus the derived `verified` badge `{status: verified \| partial \| unverified, unmeasured, ran_at}`; `runs: {wizard: {running, started_at, ran_at}, probe: {…}}`. Unreachable → `reachable=false`, still 200; rows are never auto-deleted. |
+| `PUT /api/admin/endpoints/{id}` | `EndpointUpdate`: replace the fields; `api_key: null` keeps the stored key, `""` clears it. 404 unknown. |
+| `DELETE /api/admin/endpoints/{id}` | 204; `model_settings`, `wizard_runs`, `context_probes` cascade. 409 while conversations reference it. |
+| `PUT /api/admin/endpoints/{id}/models/{model:path}` | `ModelSettingsUpsert {enabled, context_length (required, >0), vision, max_output_tokens?, display_name?, reasoning_shape, reasoning_levels, reasoning_default, reasoning_fragments, resend_reasoning}` upsert → the settings dict with `verified`. Cap: omitted → `default_output_cap` (a quarter of the window within [`OUTPUT_CAP_DEFAULT_MIN` 1024, `OUTPUT_CAP_DEFAULT_MAX` 16384], then ≤ half, ≥ 1); explicit → 422 below `CLAMP_FLOOR_TOKENS` (16) or above `context_length // 2`. Struct validated by `reasoning.validate_struct` (422); defaults to the always-on shape. `{model:path}` because engines list `org/name` ids; an empty segment is 422. |
+| `DELETE /api/admin/endpoints/{id}/models/{model:path}` | 204; 404 without a row. The model's `wizard_runs` row stays. |
+| `POST …/models/{model:path}/wizard` | `run_wizard` → 200 `{ran_at, report, proposed, unmeasured}`, upserted into `wizard_runs` (a proposal-less run keeps the previous `proposed`/`unmeasured`). Never writes `model_settings`. 404 unknown endpoint, 422 empty model, 409 `{error: "already_running"}` while a wizard or probe holds the `(endpoint_id, model)` slot (`_claim_in_flight`). Slot released AFTER the store. |
+| `GET …/models/{model:path}/wizard` | `{running, started_at, steps: [{id, status, detail}], run}` — finished steps while running; `run` is the stored POST shape when idle (null while running or when only a `ran_at IS NULL` placeholder exists). |
+| `POST …/models/{model:path}/measure-context` | `measure_context` → 200 `{ran_at, proposed_context_length, source, inconclusive, largest_accepted, engine_hint, note, steps}`, upserted into `context_probes`. Same 404/422/409 as the wizard; parks under the `PROGRESS_KEY_SUFFIX` key. Never writes `model_settings`. |
+| `GET …/models/{model:path}/measure-context` | `{running, started_at, result}` — the stored result when idle, null otherwise. |
+| `GET /api/admin/reasoning-presets` | `reasoning.presets_out()`: `[{id, label, description, values}]`, `values` the five struct fields. |
+| `GET` / `POST` / `PUT {id}` / `DELETE {id}` `/api/admin/prompts` | Shared presets (`owner_uid IS NULL`): list `[PromptOut]`; `PromptIn` → 201; update → `PromptOut`; 204. An owned row is 404 on every one; 422 at `PROMPTS_PER_OWNER_MAX` presets. |
 
 ### Streaming event vocabulary
 
-Both SSE routes (`POST …/messages?stream` and `GET …/stream`) speak OUR
-events, never raw OpenAI chunks — the client stays engine-agnostic. Wire
-format: `event:` mirrors the JSON payload's `type`, one `data:` line per
-frame, `Cache-Control: no-store`, no `[DONE]` sentinel.
+Both SSE routes (`POST …/messages` with `stream: true` and `GET …/stream`)
+relay the hub's buffer verbatim (`_sse_frames`): one frame per event,
+`event: <type>` then `data: <json>`, `Cache-Control: no-store`
+(`SSE_HEADERS`), no `[DONE]` sentinel. The events, as `streamhub.py`
+defines them:
 
 - `{type: "reasoning", text}` / `{type: "content", text}` — deltas.
-- `{type: "done", content, reasoning, finish_reason}` — appended only AFTER
-  the assistant message is committed; carries the full assembled texts.
-- `{type: "error", error, status, detail, draft?}` — appended only after
-  rollback-to-draft; `error ∈ upstream_unreachable | upstream_rejected |
-  internal | conversation_gone`, `draft` is the content to put back in the
-  composer (`conversation_gone` — M1.9, the delete-race terminal — skips the
-  rollback: the rows it would touch are already deleted; the client's generic
-  error handling covers it, no dedicated frontend path).
-- `{type: "cancelled", draft}` — M1.5, the user's Cancel: appended only after
-  rollback-to-draft, deliberately distinct from `error` (a cancel is not a
-  failure; the client shows a neutral notice).
+- `{type: "notice", code, detail}` — informational, before any delta; only
+  `IMAGES_OMITTED_NOTICE` (`code: "images_omitted"`), once per send.
+- `{type: "done", content, reasoning, finish_reason, prompt_tokens}` — a
+  send's terminal, appended after the assistant row is committed.
+- `{type: "compacted", upto_message_id, created_at, kept_exchanges}` — a
+  compaction's terminal, appended after the summary commits.
+- `{type: "cancelled", draft}` — appended after rollback; `draft` absent for
+  a compaction.
+- `{type: "error", error, status, code, detail, draft}` — `error` ∈
+  `upstream_unreachable` | `upstream_timeout` | `upstream_rejected` |
+  `internal` | `conversation_gone` | `attachment_unavailable`. `draft` is
+  absent for a compaction and on the hub's own `internal` event; `code` is
+  absent on the hub's own `internal` event and on the send task's
+  `internal`, `conversation_gone` and `attachment_unavailable` events.
+  `conversation_gone` skips the rollback (the rows are already gone).
 
-Exactly one `done`/`error`/`cancelled` ends a well-formed stream; a close
-without one means the connection dropped mid-generation — reattach or
-refetch, never treat the partial as final.
+Exactly one `done` / `compacted` / `error` / `cancelled` ends a well-formed
+generation, appended only AFTER the DB holds the outcome; the hub appends a
+generic `internal` error if the task dies without one. A stream that closes
+without a terminal dropped mid-generation — reattach or refetch, never treat
+the partial as final. `Generation.append` after `finish` raises.
 
-## Database & migrations
+### What goes into context
 
-Numbered SQL files in `bungalow/migrations/` (`NNN_name.sql`), applied at
-startup in filename order, each inside one transaction that also bumps
-`PRAGMA user_version` — a failed migration leaves the version untouched. The
-runner is safe under concurrent startups sharing one DB file (`uvicorn
---workers`, replicas on a bind mount): migrators serialize on an OS **flock**
-(`bungalow.db.migrate-lock`, released even on process death) *before*
-touching SQLite, then take the write lock (`BEGIN IMMEDIATE`,
-`busy_timeout=5000`) before reading `user_version`, so a racing process
-waits and then skips what the winner applied. The flock exists because
-`busy_timeout` alone is not enough: SQLite skips the busy handler on some
-lock paths (the exclusive lock for switching INTO WAL mode among them),
-which surfaced as instant "database is locked" races once a second migration
-file existed. The DB is user data: never recreated, and no schema change
-ships without its migration.
+`_assemble_history` builds the upstream `messages` on the request
+connection, once, before anything persists; the fit check reads it and the
+generation task sends it. In order:
 
-`001_initial.sql`: `users`, `endpoints`, `model_settings`
-(`UNIQUE(endpoint_id, model)`, cascade from endpoints), `conversations`
-(uid-keyed), `messages` (cascade from conversations).
+1. At most ONE `system` message: `compaction.system_content(system_prompt,
+   summary)` — the snapshot text, then a blank line and
+   `compaction.summary_block` (`SUMMARY_BLOCK_HEADER` + newline + summary)
+   when a summary applies; either alone; none when neither. One message
+   because chat templates disagree about a second; never an assistant turn.
+2. The stored turns after the active summary's cutoff
+   (`compaction.split_at_cutoff`) — every message up to and including
+   `summary_upto_message_id` is omitted, never deleted. Without a placeable
+   summary the whole history goes out again. `until_message_id` truncates
+   the kept turns (the summarization request only).
+3. The new turn with its claimed uploads.
 
-`002_m1.sql` (ALTERs only): `conversations.draft`; `messages.reasoning` +
-the three toggle snapshots (`reasoning_enabled`, `streamed`,
-`long_response`, default 0); `endpoints.reasoning_on_json`/`_off_json`
-(NOT NULL, default `'{}'` — the toggle ships inert);
-`model_settings.reasoning_on_json`/`_off_json` (NULL = inherit endpoint).
+Each turn (`_history_message`): assistant turns and attachment-free user
+turns are plain strings. A text attachment is inlined after the content
+(`attachments.inline_text_block`, fenced past any backtick run in the text
+so far). Images turn the content into parts — a `text` part (omitted when
+empty) then one `image_url` data URL per image — unless the row lacks
+`vision` NOW: each image becomes `IMAGE_OMITTED_NOTE` in the text, nothing
+is read, and the send reports it once. A stored file that has gone missing
+becomes `[Attached file: <filename> — no longer available]` in the text with
+a metadata-only warning, so one lost upload never blocks later turns.
+Attachments are re-sent on every later turn (the API is stateless). Stored
+`reasoning` is stripped, except on a row with `resend_reasoning`, where each
+assistant turn's trace rides as `reasoning_content` verbatim — and the kept
+tail after a summary keeps its traces the same way.
 
-`003_m15.sql` (ALTER only): `conversations.composer_prefs` — JSON
-`{reasoning, streaming, long_response}` saved alongside the draft via the
-same debounced PUT; NULL = never saved (new-chat seeds from localStorage).
+The fit check reckons the payload as `upstream.prompt_size(history,
+measured)`: the latest reply's measured `prompt_tokens` (the engine's count
+of everything before it) plus `est_prompt_tokens` of the reply and what
+follows, never below the whole-payload estimate; without a usable
+measurement, the whole estimate. `est_prompt_tokens` is text and
+`reasoning_content` at `chars // 4` plus `IMAGE_TOKEN_ESTIMATE` (1024) per
+image part. It must fit `context_length − (max_output_tokens +
+CLAMP_MARGIN_TOKENS)` — the same reservation the meter's `reserved`, the
+upload gate and the compaction plan use, so an admitted send carries its
+whole cap to the clamp (`size=estimate`). The detail's `estimate_only`
+assembly builds the same shape without reading any file: an image part with
+an empty URL counts the same, and a text attachment is charged its stored
+`token_estimate` as `CHARS_PER_TOKEN` filler characters each.
 
-Deliberately absent — the schema is the exact M1.5 subset, guarded by a
-test: `prompt_tokens` (M4 usage capture), `system_prompt`/`summary` columns,
-and the prompts/user_settings/attachments tables all arrive with their
-milestones as new migrations.
+## Database and migrations
 
-## Frontend (`web/`)
+One SQLite file, `bungalow.db` under the data dir (`db_path` in
+`bungalow/db.py`). `connect` opens every connection with the invariants each
+query relies on: `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, rows as
+`aiosqlite.Row`. `get_db` is the FastAPI dependency (`DbConnection`): one
+connection per request, closed when the request ends; routes commit
+explicitly, and an unhandled exception drops uncommitted work.
 
-Vite 5 + Svelte 5 + TypeScript (Node 18). Plain SPA, no SvelteKit. Dev server
-proxies `/api` to `127.0.0.1:8080`.
+### Schema (`PRAGMA user_version` = 9)
 
-- `index.html` — shell; links `/favicon.svg` and carries the description meta.
-- `public/favicon.svg` — the logo, and the single source for both the tab icon
-  and the in-app brand mark (`Sidebar.svelte` points an `<img>` at this same
-  file, so the two cannot drift). A bungalow that is also a bot: a violet-to-pink
-  gradient roof (`#a57fff` to `#ff1eae`, `userSpaceOnUse` so the roof and the
-  antenna ball sample one gradient and meet without a seam) over an `#ff1eae`
-  body, with the antenna as part of the roof silhouette and the roof detached
-  from the walls. The palette is the project's avatar rather than the UI
-  tokens, so the mark reads a touch brighter than the `--accent` beside it;
-  that is intentional and it does not re-tint with the colour scheme. Transparent, ~1 KB, no tile and no PNG
-  fallback set. Three constraints are load-bearing and easy to undo by
-  accident: (a) the antenna must be filled geometry, not a stroked path — the
-  stem is a narrow rectangle and stroking it renders a hollow tube; (b) the
-  fills must stay mid-tone, since a near-white or near-black plane vanishes
-  against one of the backgrounds a transparent mark has to survive; (c) **no
-  `--` anywhere in the file, including comments** — SVG is XML, XML forbids a
-  double hyphen inside a comment, and the result is a file that serves as
-  `200 image/svg+xml` yet silently fails to decode as an image. Vite copies
-  `public/` to the bundle root, so the SPA static handler serves it like any
-  other asset.
+The uid-keying rule: every per-user row keys on `users.uid`
+(`conversations.user_uid`, `attachments.user_uid`, `prompts.owner_uid`,
+`user_settings.uid`) and no FK to `users` carries an `ON DELETE` clause, so
+removing a user is an explicit delete of each dependent table, never a
+cascade. Timestamps are TEXT; JSON columns are TEXT.
 
-- `src/lib/api.ts` — typed fetch client mirroring the route docstrings;
-  mutations always send `Content-Type: application/json` (CSRF contract).
-  Surface: `SendOpts`, the `StreamEvent` union
-  (`reasoning`/`content`/`done`/`error`/`cancelled`), `sendMessage`
-  (overloaded: SSE generator when `stream: true`, JSON otherwise; pre-stream
-  HTTP failures — 409, 422, 502 — throw `ApiError` at the first iteration; a
-  buffered send may settle as `SendCancelled` `{cancelled: true, draft}`,
-  discriminated via `isSendCancelled`), `reattachStream` (404 at first
-  iteration = "already done, refetch"), `saveDraft` (optional `keepalive`
-  for unload-time flushes; optional `prefs` rides `composer_prefs` onto the
-  same PUT — omitted means "leave stored prefs alone"), `cancel`
-  (`POST …/cancel`; the settlement signal is the `cancelled` event, not the
-  200); `Message` carries `reasoning` + the toggle snapshots,
-  `ConversationDetail` carries `draft` + `composer_prefs` + `generating` +
-  optional `generating_since` (absent when idle). Both stream functions take
-  an optional `AbortSignal`, threaded into fetch: aborting is the only
-  PROMPT teardown for an idle stream — a `.return()` queued while the
-  generator awaits `reader.read()` cannot run until the next chunk arrives.
-  Every JSON response's `Date` header feeds `time.noteServerDate` (M1.9,
-  audit D9 — the clock-skew measurement rides existing traffic).
-- `src/lib/sse.ts` — `parseSSE(ReadableStream)` →
-  `AsyncGenerator<StreamEvent>`: streaming TextDecoder (chunk boundaries can
-  split UTF-8 and lines alike), `data:` JSON frames, non-`data:` fields and
-  malformed/unknown frames skipped, no `[DONE]` sentinel —
-  `done`/`error`/`cancelled` is the semantic terminator; a close without one
-  means the connection dropped, the caller reattaches. Cancelling the
-  generator closes the connection; the server-side generation keeps running.
-- `src/lib/blocks.ts` — incremental block-level markdown segmentation behind
-  selection-safe rendering: the marked tokenizer decides block boundaries
-  (fences/lists/tables never split mid-construct); `advanceSegments` enforces
-  the freeze — a closed block, once emitted at an index, never changes even
-  if a relex disagrees (frozen wins; the disagreeing text stays in the tail).
-  M1.9 rework (audit D3/D4/T5): boundaries are anchored by locating each
-  token's `raw` in the SOURCE text, never by summing token lengths — the
-  lexer consumes text it emits no token for (link-reference definitions),
-  which is exactly how the old offsets drifted — and both entry points
-  normalize line endings once (`\r\n` and lone `\r` → `\n`, mirroring
-  marked's own preprocessing; append-stable even when a chunk boundary
-  splits `\r\n`). The invariant, re-scoped from the audit-falsified absolute:
-  per call, `closed.join("") + tail` equals the LF-NORMALIZED source —
-  verbatim only when the source is already LF-only; for CRLF-emitting models
-  the segments are in LF coordinates. The frozen-wins guard is defense in
-  depth on top of that, pinned by a test using the audit's breaking
-  construct.
-  M1.5: `openFenceTail(tail)` detects a tail that is an open code fence and
-  splits out `{lang, code}` for `StreamCode.svelte`, with the guarantee that
-  `code` only ever grows by appending while the fence stays open.
-- `src/lib/StreamCode.svelte` — M1.5, the mid-stream horizontal-scroll fix
-  for open code fences: ONE long-lived `<pre><code>` that deltas are
-  appended into as text nodes (never re-rendered), so a user's horizontal
-  scroll and in-fence selection survive every chunk; a non-append change
-  falls back to one full reset. Plain text via `createTextNode` — nothing is
-  parsed as HTML.
-- `src/lib/toggles.ts` — composer toggle defaults in localStorage (Allow-
-  longer off out of the box, streaming on); flipping a toggle persists it as
-  the new default. M1.9 (audit D5): every `bungalow.*` storage key is
-  uid-scoped (`${base}.${uid}`) — one shared browser behind one SSO gate
-  serves several users from one origin, and unscoped keys leaked one user's
-  unsent draft and defaults to the next. The uid comes from a memoized
-  /api/me call made here (at most one extra GET per page load while /api/me
-  succeeds — a failed call is deliberately not memoized, so each later
-  storage access retries; App.svelte's own boot fetch is out of this
-  module's reach); while it is unresolved or
-  the call failed, reads return hard defaults and writes are dropped —
-  falling back to unscoped keys would recreate the leak. A pre-M1.9 unscoped
-  key is migrate-read once (claimed by the first uid to read it in that
-  browser) then removed. `readScopedItem`/`writeScopedItem` scope NewChat's
-  keys the same way; `loadToggles` stays synchronous for Composer's
-  $bindable default (hard defaults until the uid memoizes) and
-  `loadStoredToggles` is the uid-aware tier ChatView and NewChat seed from.
-  Since M1.5 an open conversation's toggles are
-  per-conversation memory (`composer_prefs`); localStorage only seeds the
-  new-chat composer and conversations that never saved prefs. user_settings
-  (M3) will make the defaults server-synced.
-- `src/lib/Reasoning.svelte` — collapsed-by-default reasoning block above the
-  response; expandable mid-stream, with a live shimmer + elapsed timer while
-  reasoning tokens arrive. Expansion is per-mount, never persisted.
-- `src/lib/Composer.svelte` — textarea + the three toggle checkboxes
-  (Reasoning / Stream / "Allow longer responses" — the M1.5 relabel, internals
-  keep `long_response`) + send. Toggles are bindable so ChatView can restore
-  per-conversation prefs. While generating, send morphs into **Cancel**
-  (M1.5; "Cancelling…" once clicked, until the terminal event settles it) and
-  the rest of the composer waits out the generation.
-- `src/App.svelte` — shell: sidebar + top bar + either NewChat or ChatView.
-- `src/lib/Sidebar.svelte` — brand block (the favicon mark + wordmark, above
-  `+ New`, ruled off with `--border`; the title takes `--accent-text` so it
-  follows the colour scheme while the mark deliberately does not), then
-  conversations grouped Today/Yesterday/Earlier, delete, mobile drawer. Note
-  the brand block lives inside the aside, so below the drawer breakpoint it is
-  off-canvas with everything else — there is currently no brand in the top bar
-  on mobile. M1.9 (audit D7): off-canvas — drawer layout active
-  AND closed — the aside gets `inert` + `aria-hidden`, because the
-  `translateX` hiding removes nothing from the tab order and left the
-  invisible delete button keyboard/AT-reachable; the layout state tracks a
-  `matchMedia` query kept in sync with the CSS breakpoint. A CSS
-  `visibility: hidden` fallback rides the same closed state (D7 residual:
-  the Vite build target predates `inert` support, so on the oldest browsers
-  the bundle claims the attribute alone changed nothing) — delayed 0.2s so
-  the slide-out still shows. A visible descendant of a hidden ancestor
-  rejoins the tab order, so the delete buttons are pinned hidden while
-  closed: the touch-affordance rule is scoped to the open drawer, and a
-  closed-state override outranks the desktop hover/focus/active rules that
-  would otherwise re-declare the active row's delete visible.
-- `src/lib/NewChat.svelte` — picker of enabled models (down ones greyed),
-  last-used model remembered in localStorage; first send creates the
-  conversation then hands the message to ChatView. The new-chat draft is
-  localStorage-only (no conversation row yet, debounced ~300ms, cleared on
-  create). Both keys go through toggles.ts' uid-scoped
-  `readScopedItem`/`writeScopedItem` (M1.9, audit D5 — the unscoped draft
-  key was the audit's live shared-browser leak). Empty states: admin → "no
-  endpoints yet" (pointing at the README's admin-API section — audit D10),
-  user → "ask your admin".
-- `src/lib/ChatView.svelte` — history + the streaming interaction contract:
-  frozen closed blocks + one live tail via `blocks.ts` (an open-code-fence
-  tail renders through `StreamCode.svelte`; other scrollable tails — pre,
-  table — get `scrollLeft` measured and restored across re-renders; on
-  `done` the view refetches and re-renders the persisted message as one
-  document, healing any segmentation divergence); pinned autoscroll, with
-  the M1 jump pill grown into the scroll-away-only turn-navigation cluster
-  (▲ prev / ▼ next user-message boundary + ⤓ jump to latest; Alt+↑/↓ mirror
-  the arrows while the chat pane has focus); the Streaming toggle is
-  presentation-only — every send drives the same live stream, toggle-OFF
-  just withholds content until `done` while the reasoning strip still runs
-  live; server-driven generating indicator for both modes with a mm:ss
-  elapsed timer anchored to the server's `generating_since` and ticked
-  against `time.serverNow()` (M1.9, audit D9: both sides of the subtraction
-  are on the server's clock, so a skewed device still shows true elapsed;
-  invalid/absent anchor falls back to the attach-time `serverNow()`);
-  Cancel wires
-  `POST …/cancel` — the `cancelled` terminal (event, buffered response, or
-  inferred) rolls the message back into the composer with a neutral notice,
-  a 409 `nothing_to_cancel` re-arms the button; opening a conversation with
-  `generating: true` reattaches via `GET …/stream` (retrying after transient
-  drops, refetching when the reattach 404s; reattached content renders live
-  — the sender's presentation toggle is unknowable mid-flight); `error`
-  frames roll the content back into the composer (in front of anything newly
-  typed) with a notice naming the detail — and both the `cancelled` and
-  `error` terminals then RESYNC the message list from the server, exactly as
-  `done`'s refetch does (M1.9, audit D2/T2: a client that loaded
-  mid-generation holds the in-flight user message as a sent row, and the
-  rollback just deleted it server-side; hand-patching local state alone left
-  it on screen as a phantom bubble); a `finish_reason: "length"` result
-  shows the truncation footer (session-local — finish_reason has no column,
-  so it is gone after reload); toggle snapshots surface as a tooltip on
-  assistant messages; server-synced draft autosave debounced ~1s, carrying
-  `composer_prefs` on the same PUT (restored on open — saved prefs win over
-  localStorage defaults; opening alone never writes prefs, only a user
-  change does), with the pending save FLUSHED on unmount and on
-  visibilitychange→hidden (keepalive fetch) so the last second of typing
-  survives a conversation switch, tab close, or phone lock. Every stream gets
-  an AbortController aborted on unmount and after each consume — without it a
-  view switch parks the connection (and its server-side request-scoped DB
-  connection) until the generation ends, and six parked HTTP/1.1 streams hang
-  every API call at the browser's per-origin cap; the resulting AbortError is
-  swallowed as teardown, never treated as a transport drop. Availability
-  banner (distinct wording for `model_disabled`) with retry + 30s re-check
-  while visible, composer disabled when unavailable.
-- `src/lib/sendFailure.ts` — maps a failed send to an availability reason:
-  a connect error / upstream 404 / 503 marks the model unavailable directly
-  (PLAN's rule — even while `/v1/models` still lists it; the 30s re-check
-  and manual Retry own recovery), other failures just show the notice.
-  `unavailableReasonFromStreamError`/`describeStreamError` are the streaming
-  twins, fed by `error` frames instead of HTTP statuses.
-- `src/lib/Markdown.svelte` / `markdown.ts` — `marked` + DOMPurify (model
-  output is untrusted HTML-wise; everything reaching `{@html}` passes
-  through `renderMarkdown`). M1.9 (audit D6): the profile is tightened
-  beyond DOMPurify's defaults, which left enough HTML for model output to
-  render a working password form and a `position:fixed` overlay covering the
-  app's own chrome — form-control elements and `style` (element and
-  attribute alike) are forbidden; the cost is GFM task-list checkboxes,
-  whose text still renders. Remote images are cut by the CSP
-  (`img-src 'self' data:`), not here.
-- `src/lib/time.ts` — UTC timestamps rendered in the viewer's local
-  timezone. M1.9 (audit D9): one measured clock-skew offset —
-  `noteServerDate` records server `Date` header minus client clock (api.ts
-  feeds it from every JSON API response, so the estimate stays fresh at zero
-  extra requests) and `serverNow()` applies it. Coarse by nature (1s header
-  resolution plus transit latency), which is plenty for a mm:ss display;
-  before any measurement the skew is 0, i.e. the pre-M1.9 behavior.
-- `src/styles/tokens.css` — the shared token vocabulary (`--bg`, `--fg`,
-  `--accent`, …). Lavender Light on `:root`, Lavender Dark under
-  `[data-scheme="lavender-dark"]`. Components style against tokens only.
+- `users` — `uid` PK, `username`, `is_seen_admin` (default 0), `last_seen`.
+- `endpoints` — `id` PK, `name`, `base_url`, `api_key` (nullable),
+  `output_cap_param` (default `'max_tokens'`), `send_include_usage`
+  (default 1), `created_at`.
+- `model_settings` — `id` PK, `endpoint_id` → `endpoints(id)` ON DELETE
+  CASCADE, `model`, `enabled` (default 0), `context_length`, `vision`
+  (default 0), `max_output_tokens` (default 4096; the single output cap),
+  `display_name`, and the reasoning struct: `reasoning_shape` (default
+  `'none'`), `reasoning_levels` (JSON array of level ids, default `'["on"]'`),
+  `reasoning_default` (default `'on'`), `reasoning_fragments` (JSON object
+  level → request-body fragment, default `'{"on":{}}'`), `resend_reasoning`
+  (default 0). The defaults are the "Always on" preset, which is what a bare
+  insert means because `ADD COLUMN ... NOT NULL` needs one.
+  `UNIQUE(endpoint_id, model)`.
+- `conversations` — `id` PK, `user_uid` → `users(uid)`, `endpoint_id` →
+  `endpoints(id)` (no cascade: an endpoint with conversations cannot be
+  deleted), `model`, `title`, `created_at`, `updated_at`; `draft` (NULL =
+  none); `composer_prefs` (JSON `{reasoning_level?, streaming}`, NULL = never
+  saved; a stored `long_response` key is ignored); `system_prompt` +
+  `system_prompt_name` (the TEXT snapshot, not a library reference, so a
+  library edit never changes what an existing conversation sends; NULL = no
+  prompt); `summary`, `summary_upto_message_id` → `messages(id)` ON DELETE
+  SET NULL, `summary_created_at` (compaction: the payload omits everything
+  up to and including the seam message; SET NULL because a summary whose
+  seam is gone stops applying while the conversation survives). Index
+  `idx_conversations_user(user_uid, updated_at)`.
+- `messages` — `id` PK, `conversation_id` → `conversations(id)` ON DELETE
+  CASCADE, `role`, `content`, `created_at`; `reasoning` (stored separately,
+  never concatenated into `content`); the toggle snapshots
+  `reasoning_enabled`, `streamed`, `long_response` (default 0; display
+  state of what produced the row, not defaults — `long_response` is never
+  written again); `reasoning_level` (the resolved level id, NULL = row
+  predating the column); `prompt_tokens` (the engine's `usage.prompt_tokens`,
+  NULL whenever usage never arrived). Index
+  `idx_messages_conversation(conversation_id, created_at)`.
+- `attachments` — `id` PK, `message_id` → `messages(id)` ON DELETE SET NULL
+  (NULL between upload and send: uploads happen first, the send links them),
+  `user_uid` → `users(uid)`, `kind` CHECK IN (`'image'`, `'text'`),
+  `filename` (display only), `mime`, `size`, `stored_path` (relative to the
+  data dir, server-named), `token_estimate` (nullable), `created_at`. Index
+  `idx_attachments_message(message_id)`. SET NULL, not CASCADE, because a
+  rollback-to-draft deletes the user message and must leave its attachments
+  for the client to re-send; `bungalow.attachments.sweep_orphans` is the
+  backstop for rows never re-linked, and a conversation delete removes its
+  attachment rows explicitly.
+- `prompts` — `id` PK, `owner_uid` → `users(uid)` (NULL = shared preset,
+  admin-managed; a value = that user's own), `name`, `body`, `created_at`,
+  `updated_at`. Index `idx_prompts_owner(owner_uid, name)`.
+- `user_settings` — `uid` PK → `users(uid)`, `color_scheme` (default
+  `'lavender-light'`), `default_streaming` (default 1), `updated_at`. No row
+  means these defaults; only a PUT creates one.
+- `wizard_runs` — `endpoint_id` → `endpoints(id)` ON DELETE CASCADE,
+  `model`, `ran_at` (nullable), `report` (JSON, NOT NULL), `proposed` (JSON,
+  NULL = no proposal; the verified badge is derived from it at read time and
+  stored nowhere), `unmeasured` (JSON array, default `'[]'`).
+  `UNIQUE(endpoint_id, model)`. No FK to `model_settings`: a run measures the
+  model, and row-less models are included.
+- `context_probes` — `endpoint_id` → `endpoints(id)` ON DELETE CASCADE,
+  `model`, `ran_at`, `result` (JSON). `UNIQUE(endpoint_id, model)`; a re-run
+  replaces the row. Nothing here touches `model_settings`.
 
-## Tests (`tests/`)
+### Migration runner
 
-pytest + pytest-asyncio (auto mode), httpx `ASGITransport` — no network, no
-real model. `conftest.py` builds the app on a tmp data dir with migrations run
-and the fake upstream's transport injected; `as_user()`/`as_admin()` craft
-identity headers. `fake_openai.py` is an in-process OpenAI-compatible fake
-(`httpx.MockTransport`): configurable model list, scripted completions,
-failure modes (`down`, `fail_status`), request recording — and, for
-`stream: true` requests, scripted SSE streams (`script_stream`: content /
-`reasoning_content` / `reasoning` deltas, configurable `finish_reason`,
-`disconnect_after=N` mid-stream transport death, `timeout_after=N` its
-idle-gap-timeout twin raising `httpx.ReadTimeout`, and — M1.5 — an
-`asyncio.Event` delta that PARKS the stream until the test sets it, the
-hanging-upstream hook cancel tests cancel against; realistic wire shape with
-a role chunk, a finish chunk, and `data: [DONE]`; no usage chunk — M1.5 never
-asks for one).
+`run_migrations(path, migrations_dir)` runs at startup. Its contract:
 
-Suites: `test_auth` (fail-closed header auth incl. empty-admin-group,
-single-user mode, CSRF rules), `test_admin` (CRUD incl. reasoning-fragment
-validation and inherit semantics, discovery merge, key masking, non-admin
-403, delete-with-conversations 409), `test_conversations` (migration schema
-guard + defaults + race, CRUD, send — scripted via `script_stream` since
-always-stream, the unexpected-exception rollback patches
-`chat_completion_stream` — title, rollback-to-draft incl. the
-timeout-naming 502 detail, error scrubbing), `test_availability` (state
-transitions, recovery, bad-base_url degradation), `test_isolation`
-(cross-user 404s, admin-route 403s), `test_upstream` (clamp math, scrubbing,
-probe timeout, malformed responses, `UpstreamTimeout` mapping incl.
-mid-stream idle gap, the M1.5 timeout contract — default 0 = read/write/pool
-None with connect kept fast, positive = per-phase, the non-streaming
-wall-clock bound provably GONE against a byte-trickling body — the
-Event-gated fake stream hook, streaming relay parse, and the always-stream
-loud failure: a buffered-JSON answer to `stream: true` and an SSE-headed
-frameless body both `UpstreamRejected` pre-yield, with a charset-parameter
-control),
-`test_reasoning_parsing` (field names × streaming × `<think>` matrix,
-partial-tag buffering), `test_streamhub` (replay-then-follow subscription,
-one-generation-per-conversation, subscriber-disconnect survival, crash →
-internal error event, and the M1.5 cancel contract: cancel before/mid
-events → rollback + `cancelled` terminal, refusal after `begin_persist` and
-once an outcome is settling (the error-rollback race), the cancel-proof
-wind-down — a task-cancel during a contended `finish()` still deregisters
-and releases subscribers — double cancel, external task-cancel ≠ hub cancel,
-`started_at` wall clock, and the M1.9 owner-is-gone paths: `wind_down`
-cancel-then-wait with rollback, a settling outcome waited out instead of
-cancelled, the bounded timeout reporting False, `drain` cancelling every
-active generation), `test_streaming_routes` (SSE relay end to end,
-disconnect persistence, cross-device reattach replay, 409 while in flight
-with zero upstream calls, mid-stream error rollback + timeout-naming error
-event, mid-flight rename surviving the generation's completion write — both
-the stale-write-back and first-send auto-title races, toggle snapshots, no
-`stream_options`; M1.5: a `stream=false` send registers in-flight state and
-serves deltas to a reattacher, both presentation modes provably send
-`stream: true` upstream, an endpoint that ignores `stream: true` fails
-loudly for both presentation shapes — error event / 502, rollback, title
-untouched, no empty assistant row — and `generating_since` present exactly
-while in flight), `test_cancel` (the route-level M1.5 cancel contract
-against the Event-gated hanging fake: mid-stream cancel → rollback +
-`cancelled` event, the buffered `stream=false` response settling as
-`{cancelled: true, draft}`, 409 `nothing_to_cancel` when idle, 409 after
-`begin_persist` with the reply surviving, 409 when a cancel races an
-upstream-error rollback — the task parked inside `rollback_to_draft` via a
-delegating connection proxy, the `error` terminal + rollback landing intact,
-with a no-cancel control — a cancel parked in `connect()` still emitting the
-`cancelled` terminal, the rollback prepending to (never overwriting) a draft
-another device saved mid-flight, owner scoping), `test_drafts`
-(server-synced draft lifecycle: PUT, clear on send, write-back on failure;
-M1.5 composer prefs: roundtrip + null-leaves-stored semantics, strict
-validation — extras/non-bool/missing keys 422, owner scoping),
-`test_lifecycle` (M1.9 audit D1/D8: delete-mid-generation → 204 + the
-`cancelled` terminal + hub entry gone, for the SSE and the buffered send
-shapes alike — the audit's 500/FK reproduction; delete waiting out a
-settling persist before removing the row; an idle-delete control; the
-lifespan shutdown drain rolling a parked generation back to
-`conversations.draft` before the http client closes; the D1 residual — a
-DELETE parked inside the send's availability probe via a models-gated fake
-classifies as `conversation_gone`/404, with an IntegrityError-with-row-
-present control staying `internal`; and the D8 residual under a REAL
-uvicorn `Server.serve()` on a TCP port, the lifespan-context test being
-blind to server-level ordering — an attached SSE client + SIGTERM's
-`should_exit` reaches the drain within the graceful-timeout bound and the
-draft lands, with a no-timeout control proving the attached connection
-genuinely parks shutdown until the generation is released, so the fixed
-test cannot pass on an accidentally detached client),
-`test_security_headers`
-(M1.9 audit D6: the static header set on an API 200, the fail-closed 401 and
-CSRF 403 short-circuits, and SPA responses via a stand-in dist dir — literal
-expected values, not `SECURITY_HEADERS` asserted against itself),
-`test_pinning` (M1.9, audit §5: the backend gaps whose mutations left the
-suite green — the SPA handler exercised at all, against a stand-in dist dir:
-index fallback, real asset bytes, unmatched-`/api` 404; the traversal guard,
-with a bait file above the root and a percent-encoded `/%2e%2e/` vector
-because clients — httpx included — dot-segment-normalize a literal `..` away
-before it reaches the server; and the two `<think>` parser branches the
-matrix's tag-shredding always missed: a whole `<think>…</think>` block in
-ONE delta, and a stream ending while holding a partial close-tag prefix —
-each test verified to turn red under the audit's exact mutation, reapplied
-temporarily during M1.9). httpx
-0.28's `ASGITransport` buffers
-responses until the app finishes, so mid-flight tests gate the fake upstream
-(`GatedFake`) and interleave via asyncio tasks rather than reading a live
-response.
+- Files are `bungalow/migrations/NNN_name.sql`, globbed as `[0-9]*.sql`,
+  sorted by filename; the number is the integer before the first `_`.
+- Before touching SQLite the process takes an exclusive OS flock on
+  `<db>.migrate-lock` (blocking, in `asyncio.to_thread`). `busy_timeout`
+  alone cannot carry concurrent startups because SQLite skips the busy
+  handler on some lock paths (the exclusive lock for switching INTO WAL mode
+  among them). The flock releases on process death.
+- The migrator connection sets `busy_timeout=5000` and WAL, then per file:
+  `BEGIN IMMEDIATE`, read `PRAGMA user_version`, skip when
+  `number <= version`, else execute every statement, `PRAGMA user_version =
+  number`, commit. Any exception rolls back, so a failed file leaves the
+  version untouched and re-runs after the fix.
+- `_split_statements` splits on `;` using `sqlite3.complete_statement`
+  (literals and comments are understood) and executes one statement at a
+  time; `executescript()` is never used because it would COMMIT the
+  migration transaction first. The trailing-statement rule: text left after
+  the last `;` that does not complete on its own (an unterminated literal, a
+  trigger body without END) raises `RuntimeError` naming the file before the
+  version bump; trailing comments complete as a no-op and are executed as
+  such. The runner appends a `;` when the script lacks one.
+- The database is user data: it is never recreated, and no schema change
+  ships without its migration. Migrations are plain statements only; a TEMP
+  table inside one file is fine (006 uses one).
 
-Frontend: vitest, `cd web && npm test` — `markdown.test.ts` (jsdom) pins the
-sanitization boundary (script tags, event handlers, `javascript:` hrefs
-stripped; benign GFM survives) plus the M1.9 tightened profile (audit D6:
-form controls, `style` element and attribute, the audit's password-form and
-full-viewport-overlay payloads; task-list text survives its dropped
-checkbox), `sendFailure.test.ts` pins the send-failure →
-availability mapping, `sse.test.ts` pins parseSSE (split chunks/UTF-8, CRLF,
-skipped bad frames, generator cancellation, the `cancelled` terminal frame),
-`api.test.ts` pins the fetch-level teardown contracts (abort signal threaded
-into both stream directions and settling an IDLE stream promptly; saveDraft
-keepalive + prefs-ride-or-omit; the cancel POST's CSRF content type),
-`blocks.test.ts` pins segmentation (the scoped lossless invariant;
-freeze-wins, including the M1.9 straddling-relex test that reddens under the
-audit's `if (true)` mutation of the frozen-wins guard; never splitting
-fences/lists/tables) plus the M1.9 source-anchored regression corpus (audit
-D3/T5: refdefs one-shot and streamed, CRLF sources including chunk
-boundaries splitting `\r\n`, the audit's 1/3/7/15/40-char chunk fuzz) and
-`openFenceTail` (fence detection, close → null, the append-only growth
-contract behind `StreamCode`), `time.test.ts` pins UTC parsing and the D9
-skew arithmetic (ahead and behind, missing/unparseable headers), and
-`ChatView.test.ts` — the one component-mount suite (Svelte 5 `mount` into
-jsdom against a scripted `./api` module; vite.config.ts resolves the
-`browser` condition under vitest only, so builds are untouched) — pins the
-M1.9 D2 resync contract: after a `cancelled` or `error` terminal on a client
-that loaded mid-generation, the message list is refetched — the rolled-back
-user row disappears and the composer refills — with a `done`-refetch
-control; each of the two resync tests reddens when the `resyncMessages()`
-calls are removed (the pre-fix hand-patching).
+### Migrations
 
-## Build & run
+| file | what it does |
+|---|---|
+| `001_initial.sql` | `users`, `endpoints`, `model_settings`, `conversations`, `messages`, `idx_conversations_user`, `idx_messages_conversation`. |
+| `002_streaming_reasoning_drafts.sql` | Adds `conversations.draft`; `messages.reasoning`, `reasoning_enabled`, `streamed`, `long_response`; `reasoning_on_json`/`reasoning_off_json` on `endpoints` (default `'{}'`) and on `model_settings` (NULL = inherit). All four fragment columns are dropped by 006. |
+| `003_composer_prefs.sql` | Adds `conversations.composer_prefs`. |
+| `004_attachments.sql` | Creates `attachments`, `idx_attachments_message`, and the partial index `idx_attachments_orphans` (dropped by 005). |
+| `005_prompts_settings.sql` | Adds `conversations.system_prompt`, `system_prompt_name`; creates `prompts` + `idx_prompts_owner` and `user_settings`; `DROP INDEX IF EXISTS idx_attachments_orphans` (the planner never picks it for the janitor's scan without `sqlite_stat1`, so it is a write cost for nothing). |
+| `006_reasoning_config.sql` | Adds the five-column reasoning struct to `model_settings` and creates `wizard_runs`. Maps every existing row from its effective fragment pair (`COALESCE(model override, endpoint)` per column; anything not a JSON object reads as `'{}'`, `json_valid` guarding every JSON call so one bad fragment cannot block boot), first match wins: an `enable_thinking` key (top-level or under `chat_template_kwargs`) in either fragment → `reasoning_shape` `'switch'`, levels `["off","on"]`, default `off`, fragments `chat_template_kwargs.enable_thinking` false/true; else a `reasoning_effort` key → `'dial'`, levels `["low","medium","high"]`, default the ON fragment's level when it is one of those, else `medium`, fragments `reasoning_effort` per level; else `'none'` with `{"on": {}}`; `resend_reasoning` = 0. Inserts one `wizard_runs` row per mapped model with `report = {"migrated_from": {on, off, source, mapped_to}}` (`mapped_to` one of `switch_enable_thinking`, `dial_reasoning_effort`, `always_on`), `ran_at` and `proposed` NULL. Rewrites `composer_prefs`: non-object values become NULL; on switch rows `reasoning` true/false becomes `reasoning_level` `on`/`off`; every row then loses the `reasoning` key. Drops the four fragment columns and `user_settings.default_reasoning`; adds `messages.reasoning_level`. |
+| `007_usage_compaction.sql` | Adds `messages.prompt_tokens` and `conversations.summary`, `summary_upto_message_id` (SET NULL), `summary_created_at`. No data rewrite. |
+| `008_one_output_cap.sql` | Rewrites `model_settings.max_output_tokens = MAX(1, MIN(context_length / 2, MAX(max_output_tokens, MIN(extended_max_output_tokens, context_length / 4))))` — the standard cap stays as chosen, the extended cap joins bounded to a quarter of the window, the larger wins, bounded to half the window, floored at 1. Clamps rather than rejects because a migration that refuses to run is worse than a row an admin can re-edit; no 1024 floor, since that is `OUTPUT_CAP_DEFAULT_MIN` for `default_output_cap` on new rows, not a reason to raise a cap set on purpose. Drops `model_settings.extended_max_output_tokens` and `user_settings.default_long_response`; `messages.long_response` stays as history. |
+| `009_context_probes.sql` | Creates `context_probes`. |
 
-- `Dockerfile` — node:18-alpine builds `web/dist` → python:3.12-slim runs
-  `uvicorn --factory bungalow.main:create_app` on :8000 with the bundle at
-  `/app/web/dist`, plus `--timeout-graceful-shutdown 3` (M1.9, audit D8
-  residual — without it uvicorn waits unboundedly for the open send
-  connections and the shutdown drain never runs while a client is attached;
-  see `main.py` above).
-- `.github/workflows/ci.yml` — three jobs on push to `main` and on PRs:
-  backend (`ruff check` + `pytest`), frontend (`vitest` + `vite build`), and a
-  `docker build`, because the image is the deployment artifact rather than a
-  by-product. `ruff format` is deliberately NOT enforced — the tree is not
-  formatter-clean and making CI demand it would force an unrelated reformat.
-- `compose.yml` — binds `127.0.0.1:8080` only; `./data:/data`; passes
-  `BUNGALOW_*` through; `stop_grace_period: 15s` fits the shutdown budget
-  (3s connection grace + the 5s drain bound + client close — Docker's
-  default 10s left under 2s for the drain's commits). Overrides live in
-  uncommitted `compose.override.yml`.
+`tests/test_runs_persist.py` asserts `user_version` reads 9 after a full run.
+
+## Frontend: shell, routing, settings and the new-chat page
+
+Vite 5 + Svelte 5 + TypeScript; a plain SPA, no SvelteKit. `index.html`
+holds `<div id="app">`, links `/favicon.svg`, and loads a blocking
+`<script src="/prepaint.js">` in `<head>` — external, not inline, because
+the CSP is `script-src 'self'` with no inline allowance. `main.ts` mounts
+`App` and imports the three stylesheets in order: `tokens.css`, `forms.css`,
+`bw.css`. The dev server proxies `/api` to `127.0.0.1:8080`.
+
+The URL is the view. `router.ts` is a pure path ↔ `Route` mapping; `App`
+owns the History API wiring (`pushState`, `popstate`, the reload restore).
+The server answers every non-API path with `index.html`, so a deep link
+parses on a cold load. `Admin.svelte` and `AdminEndpoint.svelte` are loaded
+by dynamic `import()` (`loadAdmin`, `loadAdminEndpoint`) inside `{#await}`
+blocks, so Vite emits them (with `adminModels` and `WizardReport`) as a
+chunk non-admin users never download; the server's 403 remains the gate.
+
+| file | what it owns |
+|---|---|
+| `src/main.ts` | mounts `App`; imports the three global stylesheets |
+| `src/App.svelte` | the shell: sidebar, top bar, view switch, history wiring, focus |
+| `src/lib/router.ts` | `Route`/`AdminPanel`, `parse`/`build`, `plainLeftClick` |
+| `src/lib/api.ts` | the typed client, every wire type, `ApiError`, the CSRF headers |
+| `src/lib/theme.ts` | the `SCHEMES` registry, `applyScheme`, the pre-paint hint key |
+| `src/styles/tokens.css` | one token block per scheme; the default on `:root` |
+| `src/styles/bw.css` | the monochrome layer for `bw` and `bw-dark` |
+| `public/prepaint.js` | sets `data-scheme` / `data-sidebar` on `<html>` before paint |
+| `public/favicon.svg` | the brand mark; tab icon and inlined sidebar mark alike |
+| `src/lib/toggles.ts` | user settings sync, toggle mirror, uid-scoped storage helpers |
+| `src/lib/sidebarState.ts` | the desktop collapse: scoped key, unscoped hint, `DRAWER_QUERY` |
+| `src/lib/Sidebar.svelte` | brand, New, grouped conversation list, gear; drawer and rail |
+| `src/lib/Settings.svelte` | `/settings`: appearance, own prompts, defaults, admin link |
+| `src/lib/PromptEditor.svelte` | the one prompt form (Settings and Admin) |
+| `src/lib/NewChat.svelte` | `/`: model picker, prompt picker, draft, first send |
+| `src/lib/format.ts` | `describeApiError`, `promptExcerpt`, `sortByName`, `isPlainObject` |
+| `src/lib/time.ts` | UTC parsing, clock-skew estimate, day separators |
+| `src/lib/copy.ts` | clipboard outcome, code-block copy buttons |
+| `src/lib/Icon.svelte` | inline SVG icons: `paperclip`, `file`, `close`, `download` |
+| `src/styles/forms.css` | the `.forms`-scoped form vocabulary |
+
+### App.svelte
+
+`View` is `Route` with the chat variant widened by `pendingSend`,
+`pendingAttachments` and `pendingReasoningLevel` — the first message of a
+just-created conversation, handed to `ChatView` to send on mount.
+`init()` fetches `api.me()`, `api.models()` and `api.conversations.list()`
+together, then calls `loadSettings()` (so the scheme syncs on every route,
+`/admin` included) and `loadCollapsed()`. Headings: New chat, Conversation
+or Not found, Settings, Admin, Endpoint; an open chat shows `RenameTitle`
+plus a model chip and a `▸ system_prompt_name` chip (hidden below 760px).
+
+`apply(route, mode)` is the single place view and URL change together:
+
+- Navigating to where the app already is (`sameRoute`) keeps the current
+  view object, because a rebuilt one would flip `ChatView`'s pending props
+  to nothing mid-init without remounting it (`{#key view.id}` is unchanged).
+- A panel change on the endpoint route (`panelOf`/`samePanel`) replaces the
+  view so the page's `panel` prop updates, but is not a view change: no
+  remount, no focus move.
+- An admin route for a non-admin becomes `{kind: "new"}` with `replace`.
+- A user-driven navigation that changed the view (`push` and popstate, not
+  `replace`, not the initial resolve) focuses the top bar (`tabindex="-1"`,
+  no ring) so keyboard and screen-reader users are not left on the link.
+- `navigate(path, mode = "push")` is exported and passed to the pages;
+  an unparseable path is `/`.
+
+`notFoundId` is explicit state: a chat id absent from the loaded list gets
+one list refetch (`verifyExists`), and only then the not-found page; a later
+sidebar refresh cannot turn an open conversation into not-found.
+`guardFileDrag` cancels window-level file `dragover`/`drop` the composer did
+not accept, so a stray drop cannot navigate the tab away. `toggleSidebar`
+flips `drawerOpen` below `DRAWER_QUERY` and `sidebarCollapsed` above it
+(writing the scoped key and the hint); `sidebarTouched` lets a flip made
+before `loadCollapsed()` lands win over it. `oncreated(conversation,
+pendingSend, pendingAttachmentIds, pendingReasoningLevel)` prepends the row
+and pushes `/c/<id>`.
+
+### router.ts
+
+`Route` is `new` | `chat {id}` | `settings` | `admin` | `admin-endpoint
+{id, panel?}`; `AdminPanel` is `{kind: "wizard" | "probe"; model}`. Paths:
+`/`, `/c/<id>`, `/settings`, `/admin`, `/admin/endpoints/<id>`, and
+`/admin/endpoints/<id>/wizard/<model>` or `…/probe/<model>`. The panel
+suffix is part of the endpoint route, not a route: `sameRoute` compares
+kind and id only, so Back closes the panel instead of leaving the page.
+`parse` ignores query and hash, tolerates one trailing slash, and returns
+`null` for empty segments or malformed percent-encoding; `build`
+percent-encodes ids so any id round-trips. `plainLeftClick(event)` is the
+one rule for every in-app `<a href>`: an unmodified primary click routes
+in-app, anything else is left to the browser (a new tab via the fallback).
+
+### api.ts
+
+`request(path, init)` sets `Content-Type: application/json` on every
+non-GET (bodyless DELETEs included) — the CSRF middleware requires it —
+feeds each response's `Date` header to `time.noteServerDate`, throws
+`ApiError(status, detail, body)` on a non-2xx (`detail` is the JSON
+`detail` or the statusText; `body` the whole parsed error, `null` when
+non-JSON), and returns `undefined` on 204. `api.attachments.upload`
+bypasses `request()`: a `FormData` body with no hand-set Content-Type
+(setting it drops the boundary) and the `UPLOAD_HEADER`
+`X-Bungalow-Upload: 1` as its CSRF gate. `streamRequest` adds `Accept:
+text/event-stream` and yields `parseSSE`; pre-stream HTTP failures throw at
+the first iteration. Type guards: `isSendCancelled`, `isContextOverflow`
+(a 422 whose detail is `context_overflow` with four finite numbers).
+
+Surface: `api.me`, `api.models`, `api.conversations.{list, create, get,
+rename, remove, availability, cancel, compact}`, `api.attachments.{upload,
+text}`, `api.prompts.{list, create, update, remove}`,
+`api.settings.{get, put}` (`put` takes `{keepalive}`), `api.admin.prompts`,
+`api.admin.endpoints.{list, get, create, update, remove, upsertModel,
+removeModel}`, `api.admin.{reasoningPresets, wizard, wizardProgress,
+measureContext, probeState}`; plus `sendMessage` (overloaded: an SSE
+generator when `stream: true`, JSON otherwise), `reattachStream`,
+`saveDraft` and `attachmentUrl`. Wire types live here and mirror the route
+docstrings in `bungalow/routes/`: `Me`, `ReasoningConfig`, `ModelOption`
+(`live: boolean | null`), `Conversation`, `ConversationDetail`,
+`SystemPromptSnapshot`, `Attachment`, `UploadResult`, `Message`,
+`ComposerPrefs` (wire key `streaming`; the client's `Toggles` says
+`stream`), `ContextInfo`, `ConversationSummary`, `CompactPlan`, `Prompt`,
+`PromptList`, `UserSettings` (`{color_scheme, default_streaming}`, PUT is
+the full shape, one more key is a 422), the admin structs, `Availability`,
+`ContextOverflowDetail`, `Notice`, `SendResult`, `SendCancelled`,
+`SendOpts` and the `StreamEvent` union.
+
+### theme.ts, tokens.css, bw.css, prepaint.js, favicon.svg
+
+`SCHEMES` holds ten complete schemes; there is no light/dark switch, each
+entry carries `dark` (for `--scheme`), a `group` and a `swatch {bg, accent,
+fg}`. `SCHEME_GROUPS` orders the Settings groups: `light` (Lavender Light,
+Paper, Tide, Rose), `dark` (Lavender Dark, Slate, Ember, Forest) and
+`contrast` (Black & White, B&W Inverted). `DEFAULT_SCHEME_ID` is
+`lavender-light`, whose tokens live on `:root`; every other scheme is a
+`[data-scheme="<id>"]` block, so `applyScheme(id)` sets or removes the
+attribute on `<html>` and writes the hint. The server validates only the
+id's shape (`^[a-z][a-z0-9-]{0,31}$`); `resolveScheme` maps anything not
+registered to the default.
+
+Each block carries all 14 tokens: `--scheme`, `--bg`, `--bg-elev`,
+`--bg-hover`, `--fg`, `--fg-dim`, `--accent`, `--accent-text`,
+`--accent-tint`, `--border`, `--on-accent`, `--danger`, `--danger-tint`,
+`--logo-body`; `--logo-eye` is set once on `:root` as `var(--bg-elev)`.
+Components style against tokens only. Contrast is computed, not recorded:
+`theme.test.ts` checks nine text pairs (`--fg`/`--fg-dim`/`--accent-text`/
+`--danger` on `--bg`, `--fg` on the elevated, hover and tint surfaces,
+`--on-accent` on `--accent`) at ≥ 4.5:1 for every scheme, and that
+`--logo-body` differs from `--accent` outside the monochrome pair. Adding a
+scheme is one block here plus one `SCHEMES` entry.
+
+`bw` and `bw-dark` use only `#000000` and `#ffffff`, so everything the other
+schemes say with a grey is said by `bw.css`: lighter weight and size for the
+dim-text classes, inset `--fg` outlines for hover/selection/tints, dashed
+borders for disabled, no shadows, hatched backdrops, solid/striped/hollow
+meter bands, a focus ring held off by a `--bg` gap, a static shimmer.
+Every rule is `html:is([data-scheme="bw"], [data-scheme="bw-dark"]) …`,
+written in `var(--fg)`/`var(--bg)` so one file serves both orientations
+and no literal colour appears.
+
+`prepaint.js` reads `bungalow.scheme` and, when it passes the shape rule and
+is not the default id, sets `data-scheme`; it reads `bungalow.sidebar` and,
+when it is `collapsed`, sets `data-sidebar="collapsed"`. Both hints are
+UNSCOPED — the two exceptions to the uid rule below — because the script
+runs before any fetch can name the uid and neither value is user content;
+on a shared browser the previous user's colours and width show for one
+paint, then the user's own choice (the server row for the scheme, the
+uid-scoped key for the sidebar) replaces them and rewrites the hints. The
+key names are duplicated in the script (plain JS); `theme.test.ts` and
+`sidebarState.test.ts` pin that they agree.
+
+`favicon.svg` fills are `var(--accent, #8f60c4)` (roof and antenna),
+`var(--logo-body, #ff4fb8)` (body) and `var(--logo-eye, #ffffff)` (eyes).
+Inlined, the mark follows the scheme; loaded as the tab icon it paints the
+fallbacks, which are the default scheme's `--accent` and `--logo-body`
+(`theme.test.ts` pins them to the `:root` tokens). No `--` may appear
+inside an SVG comment: XML forbids it and the file silently stops decoding
+as an image.
+
+### toggles.ts and sidebarState.ts
+
+Every `bungalow.*` localStorage key is uid-scoped as `${base}.${uid}`,
+because a shared browser behind one SSO gate serves several users from one
+origin. The uid comes from a memoized `api.me()` (`storageUid`); a failed
+call is not cached, and until it succeeds reads return nothing and writes
+are dropped rather than falling back to an unscoped key. An older unscoped
+key is migrate-read once and removed. Scoped keys: `bungalow.toggleDefaults`
+(`KEY`), `bungalow.settingsReconciled` (`RECONCILED_KEY`),
+`bungalow.sidebarCollapsed` (`SIDEBAR_KEY`), and NewChat's
+`bungalow.lastModel` and `bungalow.newChatDraft`. `readScopedItem`,
+`writeScopedItem` (null removes) and `scopedUid` are the helpers.
+
+The colour scheme and the streaming default are server state
+(`GET`/`PUT /api/settings`); the mirror seeds first paint and is the
+fallback offline. `loadSettings()` is the boot sync: one memoized GET after
+`/api/me` that applies the row's scheme, refreshes the mirror, and resolves
+to the row as it stands (server echo plus `localEdits`); `currentSettings()`
+is the synchronous read of the same row. `saveToggles` (a composer flip)
+mirrors at once and PUTs the full row debounced by `FLUSH_MS` (500 ms), on a
+`putChain` so two PUTs cannot land out of order; a flip still pending at
+`pagehide` or `visibilitychange`→hidden is flushed with `keepalive`.
+`saveSettings` (the Settings page) applies and PUTs at once and rejects on
+failure. `reconcileMirror` promotes a pre-existing mirror that differs from
+`DEFAULT_TOGGLES` to the server once, only while the server still reports
+the defaults, then writes the reconciled marker. `Toggles` is `{stream}`;
+`togglesToPrefs`/`prefsToToggles` translate to the `composer_prefs` wire
+shape (`streaming`, optional nullable `reasoning_level`). The reasoning
+level is never a user default here: it is composer state seeded from the
+model's `ReasoningConfig.default`.
+
+`sidebarState.ts` keeps the desktop collapse per device, never as a server
+column. `initialCollapsed()` reads the attribute prepaint set, so the aside
+is created with `class:rail` already right and no transition fires;
+`applySidebarHint` writes attribute and hint together; `loadCollapsed()`
+returns `null` when identity cannot be resolved (the caller keeps what it
+has), else whether the scoped key is `"1"`; `saveCollapsed` writes `"1"` or
+removes the key. `DRAWER_QUERY` (`(max-width: 760px)`) is shared with
+`Sidebar` and `App` and must match the CSS breakpoints.
+
+### Sidebar.svelte
+
+Props: `conversations`, `activeId`, `username`, `open`, `collapsed`,
+`onselect`, `onnew`, `onsettings`, `ondelete`. Rows, brand and gear are real
+anchors (row hrefs from `build`; the brand `/`, the gear `/settings`)
+routed by `plainLeftClick`. The list is grouped Today / Yesterday / Earlier
+on `parseTimestamp(updated_at)`. Two independent layouts from one
+`matchMedia(DRAWER_QUERY)`:
+
+- Drawer (below the breakpoint): `offCanvas = drawerLayout && !open` puts
+  `inert` and `aria-hidden` on the aside, because the `translateX` hide
+  leaves Delete buttons tab-reachable. A `visibility: hidden` fallback rides
+  the closed state for build targets without `inert`, delayed 0.2 s so the
+  slide-out shows, with `.sidebar:not(.open) .delete` pinned hidden because
+  a descendant re-declaring visibility rejoins the tab order.
+- Rail (desktop and `collapsed`): `rail = !drawerLayout && collapsed` puts
+  the `hidden` attribute on the list, wordmark, New label and username —
+  `display: none`, never a transform — and narrows the aside from 17rem to
+  3.25rem; the brand link gains an `aria-label` while its text is hidden.
+
+The brand mark is `public/favicon.svg` imported `?raw` by relative path,
+with its `<title>` and comments stripped, rendered by `{@html}` so the
+`var()` fills reach it; `aria-hidden`, since the adjacent text names the
+app.
+
+### Settings.svelte and PromptEditor.svelte
+
+Settings seeds from `currentSettings()` after `loadSettings()`; when the
+server cannot be asked it shows `togglesToSettings(loadToggles(),
+currentScheme())` with a notice. Every `persist(patch)` PUTs the live row
+plus the one changed field, so a composer flip made earlier in the session
+rides along rather than being reverted. Appearance renders one `radiogroup`
+per `SCHEME_GROUPS` entry; swatches are SVG with presentation attributes
+(the CSP allows no `style` attributes). My prompts lists
+`api.prompts.list().mine` (`sortByName`, `promptExcerpt`) and keys
+`PromptEditor` on `editing.id`. Defaults is the `default_streaming`
+checkbox. The Admin link renders for `me.is_admin` only.
+
+`PromptEditor` takes `prompt: {name, body} | null` (null = create),
+`onsave(name, body)` (may be async; a rejection shows inline via
+`describeApiError`) and `oncancel`. `NAME_MAX` 80 (after trim) and
+`BODY_MAX` 32000 mirror the server's 422 rules. Fields seed once, untracked,
+so a parent must `{#key}` it on the row edited. The preview is the exact
+text in a `<pre>`: a system prompt goes upstream verbatim.
+
+### NewChat.svelte
+
+Props: `models` (the shell's boot list), `isAdmin`, `oncreated`, optional
+`navigate`. The picker shows enabled AND live models only; `listing` holds
+the latest list plus a per-model `shown` map keyed `${endpoint_id}::${model}`
+(`keyOf`), refetched on mount and on `visibilitychange`→visible. A `live:
+null` keeps the model's previous state (shown on first sight), so an
+inconclusive probe cannot make a healthy model vanish. Preselect is the
+stored `LAST_MODEL_KEY` when still live, else the first live model; a
+user's choice is never overridden while still offered. Empty states: admin
+gets a `/admin` link, others "ask your admin".
+
+The prompt `<select>` (`Choice`: `""`, `custom`, `preset:<id>`, `mine:<id>`)
+feeds an editable preview shown once a choice is made; editing a library
+row's text forks it into a one-off custom (`forkedFrom` marks it "edited")
+and never writes the library. `resolvePrompt()` yields the
+`SystemPromptSnapshot` the create pins (whitespace-only custom = none) or an
+error naming the field, using `PROMPT_NAME_MAX` 80 and `PROMPT_BODY_MAX`
+32000. The prompt choice is not remembered; `LEGACY_LAST_PROMPT_KEY` is
+cleared on restore. `reasoningLevel` is re-seeded from the picked option's
+`reasoning.default` whenever `reasoningSeedKey` changes.
+
+The draft is localStorage-only (`NEW_DRAFT_KEY`, debounced 300 ms, written
+only after `storageLoaded`); attachments are not persisted. Switching to a
+model without `vision` drops uploaded images (`partitionForModel`, with a
+notice). `send()` saves a "Save to my prompts" custom via
+`api.prompts.create` BEFORE `api.conversations.create` (a refused save
+creates nothing; once saved, the picker moves onto the saved row, so a
+refused create retries against that row rather than saving a second copy),
+then writes `LAST_MODEL_KEY`, clears the draft and calls
+`oncreated(conversation, content, attachmentIds, level)` with
+`level = resolveLevel(...)`.
+
+### format.ts, time.ts, copy.ts, Icon.svelte, forms.css
+
+`describeApiError(cause, what)`: a server string detail verbatim, a
+pydantic 422 flattened to `field: message`, else `(HTTP <status>)`, else
+"network error". `sortByName` sorts in code-unit order (SQLite's BINARY
+collation) so a client-added row sits where a reload puts it.
+
+`parseTimestamp` treats an offset-less ISO string as UTC. `noteServerDate`
+records server `Date` minus client clock; `serverNow()` applies it (compare
+`generating_since` against this, not `Date.now()`). `dayKey`,
+`isSameLocalDay` and `separatorLabel(iso, now)` group by the viewer's local
+day.
+
+`copyText` resolves to `"copied"` or `"unavailable"` (no `execCommand`
+fallback); `COPIED_MS` 1500; `COPY_LABEL`; `attachCodeCopyButtons(root)`
+appends one `.copy-code` button inside each `<pre>` (never wraps it — the
+node is Svelte-owned `{@html}` output) with no text node, its label being
+CSS and `aria-label`; `codeTextOf(pre)` drops marked's trailing newline.
+
+`Icon` renders stroked `currentColor` paths, 1em square, `aria-hidden`,
+with `data-icon` for tests. `forms.css` is scoped under `.forms` (a class
+each page root carries: Settings, PromptEditor, Admin, AdminEndpoint, the
+not-found page) so the chat's own buttons keep their looks: `.primary`,
+`.secondary`, `.danger`, `.small`, labels and `label.check`, inputs,
+`.hint`, `.error`, `.field-error`, the `.fields` card. A component's rule
+of equal specificity is emitted later and wins.
+
+## Frontend: the conversation view
+
+`ChatView.svelte` owns one open conversation: the history, the live turn,
+the composer and every notice around it. Everything below it is either a
+pure module (no DOM, no fetch, unit-testable) or a small component with one
+job. The wire types (`ConversationDetail`, `Message`, `StreamEvent`,
+`UploadResult`, `ApiError`) come from `api.ts`.
+
+| file | what it owns |
+| --- | --- |
+| `ChatView.svelte` | history, the streaming relay and reattach, terminal events and resync, Cancel, the availability banner, the compaction seam, turn navigation, the elapsed clock |
+| `Composer.svelte` | textarea, Streaming toggle, the reasoning control, attachment chips and uploads, Send/Cancel |
+| `reasoningControl.ts` | pure rules for the reasoning control and the meta-line label |
+| `Reasoning.svelte` | the collapsed reasoning strip above a reply |
+| `attachments.ts` | accept lists, caps, formatting, upload-error text, file extraction |
+| `AttachmentList.svelte` | the attachments of one user message, with metadata |
+| `sendFailure.ts` | failed send / `error` frame → notice text and availability reason |
+| `sse.ts` | `parseSSE`: bytes → `StreamEvent` |
+| `blocks.ts` | block segmentation for the streaming render; `openFenceTail` |
+| `morph.ts` | positional in-place DOM patch of sanitized HTML |
+| `markdown.ts` / `Markdown.svelte` | `renderMarkdown` (marked + DOMPurify) and its two render paths |
+| `StreamCode.svelte` | the append-only `<pre><code>` for an open fence |
+| `contextMeter.ts` / `ContextMeter.svelte` | figures, bands, Compact's disabled reason and confirmation |
+| `Dialog.svelte` | the one modal shell (native `<dialog>` + `showModal()`) |
+| `SummaryDialog.svelte`, `SystemPromptViewer.svelte`, `TextAttachmentViewer.svelte` | the three read-only viewers |
+| `RenameTitle.svelte` | inline rename of the title in the header |
+
+### ChatView
+
+Props: `id`, `pendingSend` (a new chat's first message, sent on mount),
+`pendingAttachments` (its upload ids, metadata-less), `pendingReasoningLevel`
+(the level the new-chat composer showed; the fresh row has no
+`composer_prefs`), `onupdated` (the parent refreshes the list).
+
+**History.** Every refetch of the detail goes through `applyDetail`
+(init, `done`, the cancelled/error resync, the reattach miss), so `vision`,
+`reasoning`, `context`, `summary`, `compact` and `generating_kind` cannot go
+stale on one path. `init` seeds the toggles from `composer_prefs` over the
+stored defaults and marks them saved, so opening never writes prefs; the
+reasoning level seeds from the detail's effective `reasoning_level` (or
+`pendingReasoningLevel`), and `reasoning_level_stale` shows
+`staleLevelNotice` once. The draft is restored only when nothing is pending.
+
+**The live turn.** `Live` holds `reasoning`, `reasoningLive`,
+`reasoningStarted`, `reasoningShown`, `notices`, `content`, `closed` and
+`tail`. `closed` blocks are frozen — pushed once, keyed by index, never
+mutated — so a selection in finished text survives chunks; only `tail`
+re-renders. `consume(gen, sentContent, renderContent)` drives one stream to
+an `Outcome`: `"done"`, `"error"`, `"cancelled"`, or `"closed"` (the
+transport ended without a terminal). `renderContent=false` is the
+Streaming-OFF presentation: reasoning buffers and the strip appears whole,
+collapsed, at the first `content` frame; content frames are not rendered and
+the text arrives with `done`'s refetch. `reasoningShown` is sticky within a
+generation, so a `reasoning` frame after the reveal appends instead of
+tearing the strip down.
+
+**Send.** `sendContent` snapshots `{reasoning_level, stream}` as the composer
+shows them (`SendSnapshot`), clears the draft and `lastSavedDraft`, moves the
+composer's uploads into `pendingShown` and ids-only stubs into
+`pendingStubs`, then either streams (`sendMessage` with `stream: true`) or
+calls `sendBuffered`. Streaming ON: a transport failure before any event is a
+send failure (rollback); after one (`sawStreamEvent`) the generation lives on
+server-side and `watchLive` follows it. Streaming OFF: the HTTP response is
+buffered JSON, but the generation streams server-side either way, so a
+follower loop of `reattachStream` runs beside the request (retry naps of
+500 ms for four attempts, then 2500 ms); whichever side reaches a terminal
+first settles the UI and the other's result is discarded.
+
+**Reattach.** A detail with `generating: true` (possibly started on another
+device) enters `watchLive(null)`: `reattachStream` replays buffered events
+from the start, then live ones; a close without a terminal retries after
+1000 ms, a thrown transport error after 2500 ms, and any `ApiError`
+(typically a 404: it finished between requests) goes to `refreshAfterMiss`,
+which reads the
+outcome — persisted reply or rolled-back `draft` — from the DB. Reattached
+content renders live: the sender's presentation toggle is unknowable
+mid-flight.
+
+**Terminals and resync.** `done` → `finalizeDone` refetches the detail and
+re-renders the persisted reply as one document (healing any segmentation
+divergence); if that refetch fails, local `local-user-*` / `local-assistant-*`
+rows keep the result visible until reload. `finish_reason` is not a column,
+so `finishReasons` and the "Cut off at the maximum response length" footer
+are session-local, as are `turnNotices` (the `notice` frames' `detail`, or
+`SendResult.notices`). `cancelled` → `applyCancelled` and `error` →
+`handleErrorEvent` both refill the composer (the rolled-back draft, in front
+of anything typed since) and then `resyncMessages`, because a client that
+loaded mid-generation holds the in-flight user message as a sent row that the
+rollback just deleted server-side. `compacted` → `finalizeCompacted`.
+
+**Abort.** Every stream gets an `AbortController` (`activeAbort`), aborted on
+unmount and after each `consume`, because a queued `gen.return()` cannot run
+while the generator awaits an idle `reader.read()` — only the abort closes
+the socket, and parked connections hit the browser's per-origin cap and hang
+every API call. The resulting AbortError under `disposed` is teardown, never
+a transport drop. A disconnect never stops the generation; Cancel does.
+
+**Cancel.** `cancel` POSTs `api.conversations.cancel`; success is only the
+request landing, and the button reads "Cancelling…" until the `cancelled`
+terminal (event, buffered `SendCancelled`, or inferred from a rolled-back
+draft in `refreshAfterMiss`). A 409 or network failure re-arms the button.
+
+**Attachments in flight.** A rollback (`cancelled`, `error`, pre-stream
+failure, a rolled-back draft found on refetch) returns them through
+`restoreAttachments`: uploads with metadata go back into the composer,
+ids-only stubs become `carriedStubs` — chips beside the composer, sent with
+the next message, passed as `reservedSlots` so the cap stays honest. The one
+exception: a pre-stream 404 on a send that carried attachment ids, or the
+`attachment_unavailable` error frame, drops them (`dropPendingAttachments`)
+because restoring a dead id would loop the user into the same refusal.
+
+**Send failures.** A 409 that is not `model_unavailable` means a generation
+is already in flight from another device: attach to it. `isContextOverflow`
+→ `overflowNotice` with a Compact action, never a raw error.
+`isReasoningLevelRejection` (an admin reclassified the model under the open
+conversation) → `resyncMessages` plus `reclassifiedNotice`, because only a
+refetch re-renders the control on the new shape. Otherwise
+`describeSendError` names it and `unavailableReasonFromSendError` may set the
+banner directly (an immediate re-probe could clear it).
+
+**Availability.** `check` is one probe at a time; only a definitive answer
+(`available !== null`) changes the banner or the composer. A null answer or a
+failed probe request sets `probeInconclusive`: nothing was observed about the
+endpoint, so nothing moves, but the poll continues. The `$effect` re-checks
+every `30_000` ms while unavailable or inconclusive and the tab is visible,
+and on returning to the tab. The banner distinguishes `model_disabled`,
+`model_not_listed` (may need to be started) and endpoint unreachable; Retry
+reads "Checking…" while `checking` and is hidden for `model_disabled`. A
+completed send or compaction is proof of availability.
+
+**Compaction.** `compact` (offered only when `compactBlocked` is null) calls
+`api.conversations.compact`, sets `generatingKind = "compaction"` — the same
+indicator and timer read "Compacting…" — and follows the stream with
+`watchLive`. 409 `already_generating` → `anchorToInFlight` then follow; a
+`context_overflow` 422 is a plain alert (Compact is the action, so offering it
+again would loop); any other 422 → `NOTHING_TO_COMPACT_NOTICE` and a resync.
+`compactFromNotice` asks `compactConfirmText`'s question as a native
+`confirm()` first, since the overflow notice is where a lower rung is
+likeliest. The seam (`✂ compacted here`, `role="separator"`) renders after
+the message whose id is `summary.upto_message_id`; "view summary" mounts
+`SummaryDialog`.
+
+**Drafts.** One debounced (1000 ms) `saveDraft` PUT carries the text and
+`togglesToPrefs(toggles, reasoningLevel)`; paused while generating because
+the send owns the draft column then. `flushDraft` runs on unmount and on
+`visibilitychange` → hidden (keepalive), never in the effect teardown.
+
+**Navigation and clocks.** `atBottom` (within 48 px) pins autoscroll; scrolled
+away, the cluster offers ▲/▼ between `.user-msg` boundaries (`jumpTurn`,
+the pending bubble counts) and ⤓ `jumpToLatest`; Alt+↑/↓ mirror them outside
+editable elements. The elapsed `mm:ss` uses the server's clock on both sides:
+`generatingSince` is the detail's `generating_since` on open/reattach or
+`serverNow()` for a fresh send, and the tick is `serverNow()` too, so the
+device's skew cancels. Tap-to-reveal (`onTranscriptClick`, touch/pen only)
+shows `messageMeta`; the per-message copy button copies the raw markdown.
+
+### Composer and its helpers
+
+`Composer.svelte` binds `value`, `toggles` (`{stream}` only), `attachments`
+and `reasoningLevel`; takes `reasoning`, `uploadTarget`, `vision`,
+`reservedSlots`, `disabled`, `busy`, `cancelling`, `onsend`, `oncancel`.
+While `busy` the textarea and toggles wait, and Send morphs into Cancel when
+`oncancel` is given. A user flip of Streaming calls `saveToggles` (the
+account default); a programmatic restore of another conversation's prefs
+must not, hence no `$effect`. The reasoning level is per-model state: never
+mirrored to localStorage nor PUT to `/api/settings`. `sendable` requires no
+upload in flight and text or a ready attachment — carried stubs are not
+chips here, so an attachment-only re-send of a stub needs a word typed.
+
+Uploads: picker, paste and drop all feed `addFiles`; each pick uploads at
+once (`api.attachments.upload`, one `AbortController` per pick) against
+`uploadTarget`; a change of target (keyed on `endpoint_id::model`) aborts
+in-flight uploads. `slotsLeft(ready, inFlight, reserved)` refuses a pick past
+`MAX_ATTACHMENTS` (8, the server's cap) with an inline failed chip rather
+than a request. Removing a ready chip only forgets the id; the server's
+janitor deletes the unlinked file. `acceptList(vision)` is a picker hint:
+`image/*` generically (so iOS converts HEIC to JPEG on the way out), never a
+filter — the server sniffs bytes and its 422 lands on the chip via
+`describeUploadError` (server detail verbatim when `ApiError.body` is
+non-null, a per-status generic line otherwise). `isLargeForContext`: a text
+upload over half `context_length`. `partitionForModel` keeps text everywhere,
+images only with vision. `isFileDrag` tells file drags from text/link drags.
+
+`reasoningControl.ts`: `controlFor(config)` — `switch` → checkbox over
+`SWITCH_OFF`/`SWITCH_ON`, `dial` → select over `levels` in order, `none` or
+null → no control. `resolveLevel(config, level)` returns the level when the
+row still has it, else `config.default` — the server's own stale-level rule.
+`reasoningMetaLabel`: `reasoning: <level>` for switch/dial rows, nothing on
+a `none` row, `reasoning on` for a null-level row with `reasoning_enabled`.
+
+`Reasoning.svelte`: collapsed by default, expansion per-mount; `live` adds
+the shimmer and a per-second elapsed timer from `startedAt`.
+
+`AttachmentList.svelte`: images as bounded thumbnails linking to
+`attachmentUrl(id)` in a new tab; text chips open `TextAttachmentViewer`.
+`filename` is the sanitized display name; nothing here exposes a path.
+
+`sendFailure.ts`: the 502 body and the stream's `error` frame share
+`{error, status, code}`. `reasonFromUpstreamFailure` flips the banner only on
+definitive failures — `upstream_unreachable`, or `upstream_rejected` with 404
+(→ `endpoint_unreachable`) or 503 (→ `model_not_listed` when `code` is
+`model_not_running`, else `endpoint_unreachable`). `upstream_timeout`, 504
+and 502 are `reachedButSlow`: worded `REACHED_BUT_SLOW`, no flip. A 409
+`model_unavailable` reason outside `DEFINITIVE_REASONS` reads as the
+endpoint. `describeSendError` relays server-authored string details for 502,
+404 and 422 only; `formatTokenCount` is `contextMeter.formatK`.
+
+### The stream and the incremental markdown pipeline
+
+`sse.ts` — `parseSSE(ReadableStream)` yields `StreamEvent`s: standard
+framing, `data:` lines JSON-parsed, other fields ignored, CRLF and LF both
+accepted, a streaming `TextDecoder` because chunks split UTF-8 and lines
+alike. `EVENT_TYPES` is the closed vocabulary — `reasoning`, `content`,
+`notice`, `done`, `compacted`, `error`, `cancelled`; malformed JSON and
+unknown types are skipped, not fatal, so a new server event needs an entry.
+No `[DONE]` sentinel: a terminal event ends the turn; a close without one
+means the connection dropped and the caller reattaches. Breaking the
+for-await closes the connection; the server-side generation keeps running.
+
+`blocks.ts` — `segmentBlocks` lets `marked.lexer` decide boundaries (fences,
+lists and tables never split mid-construct); the tail starts at the last
+non-`space` token, and a trailing blank-line `space` stays in the tail so a
+list continues through it. Boundaries are anchored by locating each token's
+`raw` in the source, never by summing lengths: the lexer consumes text it
+emits no token for (link-reference definitions). Lossless invariant, per
+call: `closed.join("") + tail` equals the source with line endings normalized
+to LF (`normalizeNewlines` at both entry points, append-stable across a
+split `\r\n`). `advanceSegments(prev, source)` accepts new closed blocks only
+when the fresh lex agrees exactly with the frozen prefix; otherwise
+everything past it stays in the tail — frozen wins over pretty, and `done`'s
+re-render heals it. `openFenceTail(tail)` returns `{lang, code}` for an open
+fence once its opener line is complete and until a closer arrives; `code`
+grows only by appending while the fence is open.
+
+`morph.ts` — `morph(container, html)` parses `html` via a `<template>` and
+walks old and new children by position: text nodes update `data`, same-tag
+same-namespace elements sync attributes and recurse (a `<template>` through
+its `.content`), anything else is replaced. Null-namespace attributes go
+through `setAttribute`/`removeAttribute` (`setAttributeNS(null, "xml:space")`
+throws `NamespaceError`); the NS calls stay for namespaced ones. `html` is
+always `renderMarkdown()` output — this module adds no sanitization and must
+never be handed raw model text.
+
+`markdown.ts` — `renderMarkdown` is the single sanitization boundary:
+`marked.parse` (`gfm: true`) then `DOMPurify.sanitize` with `FORBID_TAGS`
+(form controls and `style`) and `FORBID_ATTR` (`style`, `hidden`). Forms and
+CSS are forbidden because DOMPurify's defaults keep enough for model output
+to render a password form or a fixed overlay; `hidden` because it keeps text
+out of view yet in `textContent`, which the code-copy button reads.
+
+`Markdown.svelte` — `live=false` is the `{@html}` render plus
+`attachCodeCopyButtons` on each `<pre>`; `live=true` morphs each new render
+into the same bound div, so a `<pre>` or `<table>` nested in a list item or
+blockquote keeps its node — and the user's in-progress scroll gesture —
+across chunks. The `<code>` child is the horizontal scroller, not the `<pre>`,
+so the absolutely positioned copy button stays put. ChatView routes an
+open-fence tail to `StreamCode.svelte` (text appended into one long-lived
+`<code>` via `createTextNode`; a non-append change resets `textContent`),
+and any other tail to `Markdown` in live mode.
+
+### Context meter
+
+`contextMeter.ts` types the detail's `context` structurally as
+`MeterContext` (`context_length`, `max_output_tokens`, `reserved`,
+`measured`, `added_estimate`, `source`) and its `compact` as
+`MeterCompactPlan` (`kept_exchanges`, `blocked`). `meterFigures`: `used =
+(measured ?? 0) + added_estimate + ceil(draftChars/4) + attachment tokens`,
+`room = context_length − reserved` clamped at 0 — the server's own
+reservation, the same line the send gate refuses on, so the meter and the
+gate cannot disagree. `meterBand`: red when `room <= 0` or `used > room`
+(the next turn would not fit), amber from `AMBER_FRACTION` (0.8) of room.
+`meterLabel` marks the estimated part `~` (`12.4k +~0.4k / 127k`, or
+`~12.8k / 127k` without a measured count); `meterTitle` gives the exact
+figures and their source. `compactDisabledReason({generating, compacting,
+unavailable, plan})` returns a `COMPACT_BLOCKED` text — local states first,
+then the plan's `too_short` / `unchanged` / `no_room`; a null plan reads as
+unavailable — or null when Compact may run. The server re-plans on the
+request, so a stale plan can still meet its 422. `compactConfirmText(plan)`
+is the extra question for `kept_exchanges` of 1 or 0; `RED_ADVICE` is
+appended to the red title.
+
+`ContextMeter.svelte` renders the bar (`role="progressbar"`), the label, and
+a light-dismissed `…` menu whose first line is the title and whose one item
+is "Compact older messages" — disabled with the reason shown, never hidden.
+With a `confirmText` the first click arms the item ("Compact anyway"); the
+`armed` state resets whenever `plan` changes under an open menu.
+
+### Dialogs, viewers, rename
+
+`Dialog.svelte` is a native `<dialog>` opened with `showModal()` (top layer,
+Escape, focus trap and inertness from the platform; jsdom gets the `open`
+attribute). Props `name` (a class and the title id's prefix, e.g.
+`#summary-title`), `title`, `onclose`, `children`, optional `actions` in the
+header. Closed by Escape, a click on the dialog element itself (the
+backdrop) or Close; the parent mounts to open and unmounts on `onclose`. No
+URL: Back closes the page. Full-screen at or below 760 px.
+
+`SummaryDialog` shows `summary.text` verbatim with its `created_at` and the
+caveat that images above the seam are no longer sent. `SystemPromptViewer`
+shows `body` in a `<pre>`, not markdown: byte-for-byte what goes upstream;
+its module export `systemPromptLabel(name)` is the header button's label too.
+`TextAttachmentViewer` fetches `api.attachments.text(id)` on mount and
+renders it as text in a `<pre>`, never HTML; `filename`/`size` are null for
+an id-only stub, whose fetch refuses an image as the error state; the
+Download link (`attachmentUrl(id)`) lives in the header.
+
+`RenameTitle.svelte`: click the title or pencil → an input; Enter and blur
+commit, Escape cancels, empty or unchanged cancels. `editing` clears before
+`onsave` so the blur after Enter's unmount is a no-op; a keyboard-ended edit
+refocuses the title button after `tick`.
+
+## Frontend: the admin pages
+
+Both pages check `me.is_admin` only to avoid rendering a page whose every
+call would 403; the server enforces. They and their helpers are imported by
+nothing else, so they ship in the lazily loaded admin chunk.
+
+| file | what it owns |
+|---|---|
+| `web/src/lib/Admin.svelte` | `/admin`: the endpoint list, the create form, the shared prompt presets. |
+| `web/src/lib/AdminEndpoint.svelte` | `/admin/endpoints/<id>`: the endpoint form, the models table, the model form with its reasoning editor, the wizard and probe run slots, the one non-modal panel. |
+| `web/src/lib/adminModels.ts` | The pure helpers behind both (no DOM, no fetch): merge, forms, validation mirror, badges, proposal fill, report and probe wording. |
+| `web/src/lib/WizardReport.svelte` | The wizard's running state, report and proposal, inside the panel. |
+| `web/src/lib/Panel.svelte` | The non-modal `<dialog>` shell. |
+| `web/src/lib/CapParamChips.svelte` | The cap-parameter name chips under both pages' free-text field. |
+| `web/src/lib/runViews.ts` | Which landed runs this browser has shown (localStorage). |
+
+### Admin.svelte
+
+`api.admin.endpoints.list()` fills the list first; each row's status then
+comes from its own `api.admin.endpoints.get(id)` (`loadDetail`) because that
+GET probes the endpoint, and the list must not wait on it. The row reads
+"Checking…" / "Could not load" / `endpointSummary(detail)`. Create posts
+`endpointPayload(form, "create")` after `validateEndpointForm` and navigates
+to the new endpoint's page; usage, models and reasoning live there.
+
+Presets are `api.admin.prompts` rows edited through `PromptEditor`, which
+seeds its fields once at mount — so the editor is wrapped in
+`{#key editing.id}`: Edit on a second preset while one is open must remount
+it, or Save writes the first preset's text over the second.
+
+### AdminEndpoint.svelte
+
+Props: `me`, `navigate(path, mode?: "push" | "replace")`, `endpointId`,
+`panel: AdminPanel | null` (App parses it from the URL). `load(id)` runs
+from an effect keyed on `loadedId`, i.e. only when the id changes — the
+parent replaces the view object on a panel change too, and reloading then
+would wipe the run slots the panel was just opened for.
+
+Endpoint form: `endpointFormFrom(detail)` starts with an empty `api_key`
+(the stored mask is the placeholder) and `clear_api_key`;
+`endpointPayload(form, "update")` sends `null` to keep, `""` to clear.
+Delete goes through `api.admin.endpoints.remove`; a 409 means conversations
+still pin one of its models.
+
+Models table: `detail.models` is the server's merge; after
+`api.admin.endpoints.upsertModel` / `removeModel` the table is recomputed
+with `withSettings` / `withoutSettings` rather than re-fetched (a GET
+re-probes the endpoint). "Re-check" (`refresh`) does re-fetch and calls
+`restoreRuns`. Each row shows `badgeFor(row.status)`,
+`reasoningSummary(row.settings)`, `verifiedBadge(row.settings?.verified)`,
+and its `id` is `modelRowId(row.model)`.
+
+Model form (`settingsForm` snippet): one open at a time (`editingModel`),
+rendered in a `tr.expand` under the row, or in `div.panel` below the table
+for a model no row names (`editingUnlisted`; the add-by-name form calls
+`configure` with `status: "not_listed"`, `runs: noRuns()`). The enabled
+checkbox is gated by `canEnable` (a parsable `context_length`). The
+reasoning editor: a preset `<select>` whose value is
+`matchingPreset(presets ?? [], formStruct(modelForm)) ?? "custom"` (so it
+reads Custom the moment any struct field is edited); `pickPreset` copies
+the preset's `values` in with `fillReasoning`; the shape select goes
+through `reshapeForm`; the levels input through `editLevels`
+(`withFragmentTexts` gives every listed level a textarea,
+`fragment_<level>`); the default select lists `formLevels` (de-duplicated
+for keying; validation reports the duplicate). Presets come from
+`api.admin.reasoningPresets()` once; without them the editor still works by
+hand.
+
+Edit toggle and pristine rule: the row's Edit / Configure button is
+`toggleEdit` — on the open row it closes the form only when
+`formPristine()` (JSON-equal to `seededForm`, captured by `configure`), and
+does nothing to a dirty one (Cancel does that). `configure` itself never
+toggles, because add-by-name and "Use proposal" want the form open.
+
+#### Run slots
+
+`wizards: Record<string, WizardState>` and `probes: Record<string,
+ProbeState>` are keyed by model and outlive the form. `WizardState` is
+`{running, run, error, progress, startedAt, heldRun, seen, previousRanAt}`;
+`ProbeState` is a union of `phase: "running"` (`startedAt`,
+`previousRanAt`, `heldResult`), `"done"` (`result`, `seen`) and `"error"`
+(`message`, `seen`, `result`). Starting a run (`runWizard` after
+`confirm(wizardConfirmText(model))`; `measureContext` after the two-step
+question) writes a running slot, opens the panel, starts a poll, then awaits
+the long POST (`api.admin.wizard` / `api.admin.measureContext`).
+`previousRanAt` is the `ran_at` stored before the run began — from the
+slot, else `storedRanAt(kind, model)` out of the detail's `runs`;
+`heldRun` / `heldResult` carry the previous result so a run that ends in an
+error hands it back (`erroredWizard` / `erroredProbe`: the message shows
+over the earlier report, never a dead end). A 409 on either POST reads
+`PROBE_ALREADY_RUNNING` (the server has one in-flight registry per
+endpoint+model).
+
+Polling: `pollProgress` reads `api.admin.wizardProgress`, `pollProbe` reads
+`api.admin.probeState`, every `WIZARD_POLL_MS` while the slot is running,
+`alive` (cleared in `onDestroy`) and the id still matches. A poll ends the
+run only once `sawRunning` is true (`true` from the start for a run the
+detail reported running, otherwise OR-ed with each response's `running`)
+because the page's first poll can reach the server before its own POST has
+claimed the slot and would otherwise read the previous result as this run's
+outcome. At the end, the stored result lands when its `ran_at !==
+previousRanAt`; the same `ran_at` means the run stored nothing —
+`RUN_ENDED_WITHOUT_RESULT`. A failed poll keeps the last snapshot, except a
+404 (endpoint gone), which ends the run. The POST's own landing defers to a
+poll that landed first.
+
+Restore on load: `restoreRuns(id, detail)` reads each row's
+`runs.{wizard,probe}` (`{running, started_at, ran_at}`). A run in flight
+becomes a running slot clocked from `startedAtMs(started_at)` with its poll
+resumed; a stored result with no slot yet is fetched best-effort
+(`restoreWizardReport` / `restoreProbeResult`) into a landed slot whose
+`seen` is `runViewed(...)`. Idempotent, so `refresh` can call it. Nothing
+pops open on restore: the URL owns the panel.
+
+Landed slots are `landedWizard` / `landedProbe`. An effect marks a landed
+slot `seen` when `shownPanel` shows it and writes `markRunViewed(me.uid,
+endpointId, kind, model, ran_at)`.
+
+Button ladders (`wizardButton`, `probeButton`): with no slot, "Run wizard" /
+"Measure context length" and the click starts (or arms) a run; with a slot,
+"Running…" / "Measuring…", then "Report ready" / "Result ready" until seen,
+then "Report" / "Result" — and the click opens the panel. A new run then
+starts only from the panel's "Run again" / "Measure again". The idle button
+(no slot) and the panel's re-run control are disabled while the other kind
+runs on that model; a button with a slot always opens its panel. The
+form's `probeArmed` question shows only while no probe slot exists; the
+panel's `rerunArmed` is separate so the two never show at once.
+
+#### The panel
+
+The URL names it: `/admin/endpoints/<id>/wizard/<model>` or
+`/probe/<model>` (`AdminPanel {kind, model}` on the `admin-endpoint` route;
+`sameRoute` ignores it, so a panel change never rebuilds the page). The page
+keeps `localPanel`; the `panel` prop is synced into it only when its value
+changes (`samePanel`) — Back/Forward or a deep link. `shownPanel` is the
+derived truth: the wizard's while its slot exists, the probe's while its
+slot exists and that model's form is open. `openPanel` navigates with
+`"push"`, or `"replace"` when a panel this page pushed is already open (two
+pushes would make Hide go Back into the first panel). `closePanel` calls
+`history.back()` when `pushedPanel` and `location.pathname` still equals
+`panelPath(kind, model)`, else `navigate(base, "replace")`. An effect
+corrects a URL naming a panel nothing stands behind the same way, waiting
+while `restoring["<kind> <model>"]` says its result is still being fetched.
+Hiding keeps the run going. `focusOpener` returns focus to
+`#<modelRowId> .wizard-button` or `form.model-form .probe-button` after any
+close, Back included; `focusInPanel(selector)` moves focus after an
+in-panel swap. `dropIfError` runs on every close: a slot holding only an
+error is deleted (the button returns to idle); one holding a result keeps
+it and clears the error.
+
+"Use proposal" (`useProposal`): opens the form if needed, `applyProposal`,
+sets `proposalApplied`, closes the wizard panel and scrolls
+`form.model-form` into view. The save that follows for that model closes a
+still-open panel and scrolls the row into view; the report stays (it exists
+server-side). "Use N" (`useMeasured`) fills `context_length` and closes the
+probe panel; nothing is written until the form is saved.
+
+### adminModels.ts
+
+- Merge: `mergeModels(listed, rows, previous)` → `AdminModelEntry[]` sorted
+  by id with status `new` / `ok` / `not_listed`, carrying `runs` over from
+  `previous` (`noRuns()` for a new model); `withSettings`,
+  `withoutSettings`, `listedModels`, `settingsRows`, `modelCounts`,
+  `endpointSummary`, `badgeFor`.
+- Endpoint form: `EndpointForm`, `emptyEndpointForm` (`output_cap_param:
+  "max_tokens"`, `send_include_usage: true`), `endpointFormFrom`,
+  `validateEndpointForm` (http(s) only, and rejects a trailing `/v1` —
+  the server appends it), `apiKeyForUpdate`, `endpointPayload`,
+  `CAP_PARAM_NAMES`.
+- Model form: `ModelForm` keeps numbers as text and fragments as JSON text
+  per level (`reasoning_fragments`, keys for unlisted levels kept);
+  `modelFormFrom` (null → `ALWAYS_ON`), `fillReasoning`, `applyProposal`
+  (struct plus `vision`; `context_length` and the cap stay),
+  `reshapeForm`, `withFragmentTexts`, `parseLevels`, `levelsText`,
+  `fragmentText`, `formStruct` (null while invalid), `modelPayload`
+  (throws if called before validation passes; sends the struct explicitly,
+  omits a blank `max_output_tokens`).
+- Validation mirror of the server's rules so errors land inline instead of
+  as a form-level 422: `validateModelForm` (`context_length` positive
+  integer; `max_output_tokens` blank or at most half the context) plus
+  `validateReasoning` (default ∈ levels; ids distinct and ≤ `LEVEL_ID_MAX`
+  = 64; `switch` exactly `off, on`; `none` exactly one of on/off; `dial`
+  ≥ 2; every fragment a JSON object with no `RESERVED_FRAGMENT_KEYS` key).
+- Badge: `verifiedBadge(VerifiedBadge | null)` → `{status, label, title}`;
+  `partial` lists `unmeasured` through `unmeasuredLabel`
+  (`resend_reasoning` → "replay"). `matchingPreset`, `structEquals`,
+  `reasoningStructOf`, `reasoningSummary`, `REASONING_SHAPES`.
+- Wizard wording: `WIZARD_STEP_IDS` (seven, in run order),
+  `wizardStepLabel`, `wizardConfirmText`, `WIZARD_POLL_MS` = 2000,
+  `runningSteps(progress)` (reported steps done, the first unreported one
+  running, the rest queued — position suffices because the run walks the
+  ids in order), `wizardSummary`, and the tolerant readers over a step's
+  `data`: `stepMatrix`, `stepSeries`, `stepExtras`, `sampleText`,
+  `cellText`, `flagText`.
+- Probe wording: `PROBE_COST_NOTE`, `PROBE_RUNNING_NOTE`,
+  `PROBE_ALREADY_RUNNING`, `RUN_ENDED_WITHOUT_RESULT`, `elapsedLabel`,
+  `probeStepText`, `probeOutcomeClass`, `probeVerdict(result)` →
+  `{proposed, text, engineHint, note}` — a number is offered only when
+  `proposed_context_length` is set and `inconclusive` is false.
+- `modelRowId(model)`: `model-row-` plus the id with runs of characters
+  outside `[A-Za-z0-9_-]` collapsed to one hyphen.
+
+### WizardReport.svelte
+
+Props: `model`, `running`, `run`, `error`, `progress`, `startedAt`,
+`onuse(proposal)`, `onendpoint`, `onrerun`, `rerunDisabled`. Running: the
+seven steps via `runningSteps(progress)` with `MARKS` / `▸` / `…`, and an
+elapsed clock ticked here from the parent-owned `startedAt` (the parent
+replaces the slot object on every poll, so a start captured here would
+restart with it; the effect only advances `now`). Landed: `ran_at`,
+`wizardSummary`, `endpoint_flags` (with "Open the endpoint form" →
+`onendpoint`), each step with its matrix, series and extras, and the
+proposal (`fragmentLines`, `unmeasured`) with "Use proposal" → `onuse`. An
+error with a `run` shows the message above the report that still stands.
+"Run again" → `onrerun`. The `role="status"` live region is one visually
+hidden line; the error and the `endpoint_flags` block are separate
+`role="alert"` elements, never nested in it; the tables and the clock are in
+neither.
+
+### Panel.svelte
+
+Props `name`, `title`, `onclose`, `children`. A native `<dialog>` opened
+with `show()`, never `showModal()` — no backdrop, focus trap or background
+inertness, so the page stays usable behind a multi-minute run; positioned
+by its own CSS (fixed, centred, `z-index: 40`, full-screen at 760 px).
+Escape reaches a non-modal dialog as a keydown, so both `keydown` and
+`cancel` call `onclose`, which hides. Focus lands on the Hide button on open
+and whenever `title` changes (content swapped under the same element).
+Element `dialog.panel.<name>`, title `#<name>-title`.
+
+### CapParamChips.svelte
+
+`value` is `$bindable`; one `aria-pressed` button per `CAP_PARAM_NAMES`
+entry sets it. Chips rather than a `<datalist>` because browsers filter a
+datalist against the current value; the field stays free text.
+
+### runViews.ts
+
+`localStorage["bungalow.viewedRuns.<uid>"]` (`RUN_VIEWS_KEY`): a map of
+`"<endpointId> <kind> <model>"` → the shown result's `ran_at`.
+`runViewed(uid, endpointId, kind, model, ranAt)` and `markRunViewed(...)`.
+Keyed on `ran_at`, so a new run of the same model is unseen without
+clearing; unreadable storage reads as nothing viewed.
+
+## Tests
+
+Backend: `pytest` from the repo root (`pyproject.toml` sets
+`asyncio_mode = "auto"`, `testpaths = ["tests"]`). App suites run the app
+in-process over `httpx.ASGITransport`; the unit suites (`test_upstream.py`,
+`test_reasoning_parsing.py`, `test_reasoning.py`, `test_streamhub.py` and the
+unit halves of `test_contextprobe.py` / `test_wizard.py`) call functions
+directly with a `make_client(..., transport=...)` client and no app;
+`test_lifecycle.py` additionally serves the app under a real `uvicorn.Server`
+on an ephemeral `127.0.0.1` port. The upstream is always
+`tests/fake_openai.py`; no real model. Frontend: `cd web && npm test` runs
+`vitest run` in jsdom over `src/**/*.test.ts`; pure modules opt into
+`@vitest-environment node` in their first line. `web/vite.config.ts` resolves
+the `browser` condition only when `VITEST` is set, because the node condition
+picks Svelte's server entry, which cannot `mount()`; builds are untouched.
+
+### Backend fixtures (`tests/conftest.py`)
+
+- `make_settings(data_dir, **overrides)` builds a `Settings` with the default
+  header names, `groups_separator="|"`, `admin_group="admins"`,
+  `upstream_timeout_s=5.0`, `max_upload_mb=20`, `max_image_dim=2048`,
+  `max_body_kb=256`. `app` runs migrations inside the lifespan on a tmp data
+  dir with the fake's transport injected; `client` wraps it; `app_with(tmp_path,
+  fake, **overrides)` is the same pair on non-default settings (settings are
+  per-app and frozen).
+- `as_user(uid, username, groups)` / `as_admin(uid)` craft the identity
+  headers (`X-Forwarded-User`, `X-Forwarded-Preferred-Username`,
+  `X-Forwarded-Groups`). Suites define `JSON = {"Content-Type":
+  "application/json"}` and send it on bodyless DELETE/POST because the CSRF
+  middleware requires it on every mutation. `UPLOAD_HEADERS`
+  (`X-Bungalow-Upload: 1`) rides every multipart POST.
+- `seed_model(app, endpoint_id="ep-1", model="test-model", enabled, base_url,
+  api_key, vision, context_length=8192, max_output_tokens=4096, preset=
+  "always_on", reasoning_values)` inserts an endpoint + `model_settings` row
+  directly, so only `test_admin.py` depends on the admin API; the reasoning
+  struct comes from a `bungalow.reasoning` preset id or a verbatim struct.
+  `seed_prompt(app, name, body, owner_uid)` inserts a library row (None =
+  shared preset). `upload_attachment()` returns a 201 body for suites that
+  need an upload to link.
+- `png_bytes`, `jpeg_bytes`, `image_bytes(fmt)`, `exif_rotated_jpeg` are real
+  Pillow encodings so sniffing runs the production decoders.
+
+### The fake upstream (`tests/fake_openai.py`)
+
+`FakeOpenAI(models)` answers `GET …/v1/models` and `POST
+…/v1/chat/completions` through `httpx.MockTransport`, routed by path suffix
+so any `base_url` matches; `requests`, `last_body()` and
+`completion_bodies()` record what went out. Reply precedence per request:
+`script()` / `script_stream()` queues, then `reasoning_policy`, then the
+default `ok` (or the needle echo: a prompt containing "The secret word is
+X." is answered with `X` unless `truncate_head`). Streams have the real wire
+shape — role chunk, deltas, finish chunk, `data: [DONE]` — with a usage frame
+(`prompt_tokens = est_prompt_tokens(messages)` floored at 1) only when
+`stream_options.include_usage` was sent and `stream_usage` is on, or
+unasked when `stream_usage_unsolicited`. A `StreamDelta` is a str (content),
+a dict of raw delta fields (`reasoning_content`, `reasoning`), or an
+`asyncio.Event` that parks the stream until set — the hook the cancel tests
+race against. Knobs: `down`/`down_exc`, `fail_status`/`fail_body`,
+`models_status`/`models_body`/`models_delay_s` (a delay past the request's
+read timeout raises `httpx.ReadTimeout` after sleeping the timeout out,
+because `MockTransport` enforces no timeouts itself), `disconnect_after` /
+`timeout_after` on a scripted stream, `accept_images` /
+`reject_images_status`, `reject_when(body) -> status | None`, `usage_extra`,
+`finish_reason_override`, `server_ceiling_chars`, `delay_s`,
+`max_context_tokens` (400 in vLLM's "maximum context length is N tokens"
+wording, or a bare "prompt too long" when `context_error_names_limit` is
+False), `truncate_head`, `recall_limit_tokens`, `first_chunk_delay_s`.
+
+`ReasoningPolicy(forms, channel, series, series_prompts, content_by_prompt,
+sees_images)` drives the wizard: `forms` maps `plain` / `off` / `on` / `low` /
+`medium` / `high` (read from `chat_template_kwargs.enable_thinking` and
+`reasoning_effort`) to a reasoning length in chars, a `(cold, warm)` pair
+(first request under a condition cold, repeats warm) or `Reject(status)`;
+`channel` is `reasoning`, `reasoning_content` or `inline` (`<think>` in the
+content, split across two deltas); `series["content_only"]` /
+`series["resend"]` script the replay step by prior-assistant count, chosen
+by whether any prior assistant turn carries `reasoning_content`; caps under
+`honoured_cap_params` are enforced at 4 chars per token with
+`finish_reason: length`. `test_wizard.py` keeps five policies recorded from
+real models (`GEMMA`, `QWEN36`, `QWEN38`, `REPLAY_DIAL`, `GPT_OSS`).
+
+Interaction model for in-flight tests: `ASGITransport` buffers a response
+until the app finishes, so a generation is held open by gating the fake —
+`GatedFake` (`test_streaming_routes.py`: `gate_after=N` parks a stream before
+its Nth chunk, `0` gates a buffered reply), `CompactFake` (also gates a
+`fail_status` reply), `PreflightGatedFake` (gates `/v1/models`),
+`ChatFlakyFake` (chat-only failures the listing cannot see) — while the send
+runs as an asyncio task and the test pokes it through other requests
+(`wait_for`, `wait_subscribers`, `wait_upstream_completion_called`).
+
+### Backend suites
+
+| file | what it pins |
+|---|---|
+| `test_admin.py` | endpoint CRUD, `api_key` masked to `****` + last 4 with keep/clear/replace on PUT, the non-admin 403 sweep, discovery merge statuses `new`/`ok`/`not_listed` surviving an unreachable listing, `model_settings` PUT (`context_length` mandatory, `max_output_tokens` ≤ half the window and defaulting to a quarter clamped to 1024..16384 with the half binding first below 2048, `verified` badge derived from `wizard_runs`), the reasoning-struct 422 matrix, `GET /api/admin/reasoning-presets`, no bulk-apply route, `…/models/{model}` taking ids with `/`, shared prompt presets with `PROMPTS_PER_OWNER_MAX` |
+| `test_attachment_send.py` | upstream history shapes (fenced text via `inline_text_block`, image `image_url` parts from the STORED bytes, no empty text part), a lost file degrading to a note with a metadata-only warning, `IMAGES_OMITTED_NOTICE` once per turn when the row loses vision, the send-time fit re-check as the `context_overflow` object before any insert, the claim re-check inside the transaction (`attachment_unavailable` on SSE), the 404/422 matrix, rollback leaving uploads unlinked and re-sendable, delete removing rows and files |
+| `test_attachments.py` | pure helpers (`uid_segment`, `estimate_tokens`, `inline_text_block` fence escalation, `sanitize_filename`, `content_disposition`, `stored_file` root guard), migration 004's `attachments` schema, the sniff/transcode matrix and `IMAGE_FORMATS` allowlist (EPS never reaches Pillow's plugin), typed 415 messages, 413 at `max_upload_mb` and `MAX_IMAGE_PIXELS`, `TRANSCODE_CONCURRENCY == 2` with one decode per user, the compose `mem_limit` covering the decode envelope, client abort as a quiet 400, GET isolation, the janitor (`sweep_orphans`, `run_janitor`, `SWEEP_WIND_DOWN_S`), the two CSRF gates, logs without filename or content |
+| `test_auth.py` | header identity (blank uid 401, substring groups never match), `admin_group=""` failing closed, `admin_users` fallback, single-user mode ignoring headers, lazy `users` upsert only on accepted requests, the proxy secret checked before identity (`missing proxy secret` / `proxy secret mismatch`, whole-value compare, configurable header), the CSRF middleware (cross-site mutation 403, non-JSON mutation 415, cross-site GET passes) |
+| `test_availability.py` | `classify_listing_failure` and `INCONCLUSIVE_REASONS`, the tri-state `MATRIX` through `…/availability` and `/api/models` (one probe per endpoint, `PROBE_TIMEOUT_S` patched to `FAST_PROBE_S`), `model_disabled` skipping the probe, an inconclusive listing nulling only its own endpoint, the pre-send 409 refusing on `False` alone |
+| `test_body_cap.py` | `BodyCapMiddleware`: declared oversize 413 before a byte is read, a lying `Content-Length` meeting the counter, the exact boundary, the upload route keeping its own cap, `BODY_TOO_LARGE_DETAIL` with `API_CACHE_CONTROL` and the security headers |
+| `test_cancel.py` | `POST …/cancel`: mid-stream 200 `{cancelled}` with the `cancelled` terminal and the draft written back, the buffered send settling as `{cancelled, draft}`, 409 `nothing_to_cancel` when idle or past `begin_persist`, a cancel racing an error rollback refused with the error terminal landing, a cancel parked in `connect()` still emitting the terminal, the rollback prepended to a draft another device saved, owner-scoped 404 |
+| `test_compaction.py` | `new_cutoff` / `cutoff_for` / `split_at_cutoff` / `system_content` / `plan` as pure rules, `POST …/compact` (202 then the `compacted` event, 422 `nothing_to_compact` and `context_overflow` with nothing transmitted, 409 `model_unavailable` / `already_generating`), the summarization request at the row's lowest level with the plan's budget and the real attachments, ONE system message carrying `SUMMARY_BLOCK_HEADER`, traces replayed on a `resend_reasoning` row, all-or-nothing writes (empty, `length`, error, cancel), the detail's `context` (usage vs estimate, `reserved = cap + CLAMP_MARGIN_TOKENS`) and `compact` objects, the gate reckoning from the measured count |
+| `test_config.py` | `EMPTY_MEANS_DEFAULT`: an env variable present but empty reads as its default, with a real-value control, and identity still resolves under each empty header setting |
+| `test_contextprobe.py` | the contract constants, `make_needle`, `build_prompt`, `Search` (halve from 2^20, bisect within `max(1024, accepted // 64)`, `BISECTION_MAX_STEPS`), `engine_hint` incl. `ENGINE_HINT_MAX`, `measure_context` against the fake's window knobs (source `engine` / `usage` / `estimate`, `truncated`, `timed out`, `error`, the run bound), reasoning off and the cap name on each probe, no prompt text in result or logs, the route writing nothing and 409 both ways against the wizard through `app.state.wizard_progress` |
+| `test_conversations.py` | the migrated schema column by column at `user_version == 9`, struct defaults on bare rows, migration idempotence and the two-process race, CRUD, `TITLE_MAX_CHARS`, the 60-char auto-title, send happy path, the failure wire (`upstream_rejected` + `code`, `upstream_timeout` vs `upstream_unreachable`, no upstream body relayed), rollback on any exception, the system-prompt snapshot (leading `system` message, immutable, counted by the fit check), `reasoning_level` per shape with 422 naming the levels, the detail's effective level and stale flag, replay under `resend_reasoning` and its fit cost |
+| `test_drafts.py` | `PUT …/draft` round trip, `""`/null clearing, `DRAFT_MAX_CHARS`, `composer_prefs` `{reasoning_level?, streaming}` riding the same PUT and surviving draft-only saves, strict validation, owner scoping, a failed send writing the draft and a successful one clearing it |
+| `test_isolation.py` | FKs on per connection, uid-keyed rows, every conversation route 404 for another user with zero upstream calls, lists never leak, admin group grants no read path |
+| `test_lifecycle.py` | DELETE mid-generation winds the task down (204, `cancelled` terminal, no orphan rows), waits out a settling persist, `conversation_gone` when the delete lands inside the pre-flight probe, lifespan shutdown draining to `conversations.draft`, and under a real `uvicorn.Server` SIGTERM (`should_exit`) reaching the drain only with `timeout_graceful_shutdown` |
+| `test_runs_persist.py` | migration 009's `context_probes` (unique per endpoint+model, cascade), the probe result persisted and re-served by `GET …/measure-context`, the in-flight slot released only after the store, the detail's per-row `runs`, the wizard progress GET carrying the stored `run` |
+| `test_migration_reasoning_config.py` / `_007.py` / `_008.py` | each migration against a fixture DB at the prior version: 006's on/off-pair classification into presets with a proposal-less `wizard_runs` row and `composer_prefs` rewritten per shape; 007 additive and NULL with the seam FK `SET NULL`; 008 collapsing the two caps into one bounded to half the window, `messages.long_response` kept |
+| `test_migrations.py` | `run_migrations` fails a file with an incomplete trailing statement by name, `user_version` untouched, and applies it once fixed; trailing comments and a missing final `;` are fine |
+| `test_pinning.py` | the SPA fallback (index for non-API paths, real asset bytes, unmatched `/api` 404), the traversal guard against a `%2e%2e` vector, and two `<think>` parser branches: a whole block in one delta and a stream ending on a held partial close tag |
+| `test_prompts.py` | the user library `{presets, mine}`: CRUD on own customs, `NAME_MAX_CHARS` / `BODY_MAX_CHARS`, name order under the default collation (`Cherry` before `apple`), another user's or a preset's id 404 on PUT/DELETE, the per-owner cap and bounded lists, both list SELECTs naming their columns |
+| `test_reasoning_parsing.py` | `split_reasoning`, the {`reasoning_content`, `reasoning`, inline, unclosed, none} × {stream, buffered} matrix incl. partial-tag holding, the level's fragment merged per shape, reserved fragment keys refused, a broken row degrading to Always on with `stream: true` intact, the one cap and its clamp (`size` overriding the estimate), mid-stream `UpstreamTimeout` / `UpstreamUnreachable` |
+| `test_reasoning.py` | `PRESETS` ids and values, `validate_struct` rules by message, `ReasoningConfig.wire()/values()/columns()`, `config_from_row` degrading to `ALWAYS_ON` with one scrubbed warning, `effective_level`, `MEASURED_FIELDS`/`BADGE_FIELDS`, `derive_verified`, `fragment_for_level` |
+| `test_security_headers.py` | the literal CSP and companion headers on API, error, CSRF and SPA responses, `Cache-Control` `no-cache` for stable names vs `immutable` for hashed assets, `private, no-store` on every API body |
+| `test_settings.py` | `/api/settings`: `DEFAULT_SETTINGS` without a row, upsert, strict two-key validation and the `color_scheme` id pattern, per-user rows |
+| `test_streamhub.py` | `Generation` replay-then-follow, `StreamHub` one-per-conversation, detached generations surviving subscriber disconnect, crashes as `internal`, the cancel contract (`begin_persist` / `settle` refusals, external cancel ≠ hub cancel, a cancel during a contended `finish()`), `wind_down` and `drain` |
+| `test_streaming_routes.py` | the SSE relay end to end (`sse_events` asserts `event:` matches `type`), disconnect persistence, reattach replay, 409 `already_generating` with zero upstream calls, mid-stream error events incl. `code`, a rename surviving completion, message-row snapshots, reasoning stripped without `resend_reasoning`, `stream=false` sharing the in-flight machinery, always-stream upstream, a non-streaming endpoint failing loudly, `generating_since` |
+| `test_upstream.py` | `list_models` / `chat_completion` / `chat_completion_stream` / `probe_stream` with a `MockTransport` client: bearer header, cap param naming, clamp math incl. content parts, `PROBE_TIMEOUT_S` per request, the `upstream_timeout_s` contract (0 = no read timeout, `CONNECT_TIMEOUT_S` kept), error mapping with the `connect` flag, `UpstreamRejected.code` as a token, usage capture and its degradations, `DETAIL_MAX_CHARS` scrubbing (echoed prompt or api_key drops the detail), `est_prompt_tokens`, `prompt_size`, `extra_body` |
+| `test_wizard.py` | `run_wizard`'s seven `STEP_IDS` against the scripted policies: the ordered classification rules 1–5 and `classify_matrix`, the double-cap retry, `replay_verdict` on the recorded series, cap-name and usage `endpoint_flags`, reachability fail vs inconclusive, per-request timeout, no model output or key in the report, and the route (persisted run, report-only runs keeping `proposed`, the badge, progress polling, 404/403, never 500) |
+
+### Frontend suites (`web/src`)
+
+| file | what it pins |
+|---|---|
+| `App.test.ts` | the shell mounted whole against a scripted `./lib/api` with `Settings`/`Admin`/`AdminEndpoint` stubbed: the window file-drop guard, `open()` on the active id keeping `pendingSend`/`pendingAttachments`/`pendingReasoningLevel`, every route on a cold load, admin routes refused for non-admins, the panel riding the URL, popstate, focus after navigation, the desktop sidebar rail with its uid-scoped persistence, the header rename |
+| `lib/ChatView.test.ts` | terminal resync (`cancelled`/`error` refetch like `done`), the two-chunk streaming-OFF reveal and its stickiness, the truncation footer, attachments in transcript and send path with rollback stubs, per-turn notices, the system-prompt viewer leaving `scrollTop` alone, copy buttons, day separators, tap-to-reveal, the reasoning level (seed, stale notice, 422 refetch), the availability banner with Retry and the 30 s poll, the context meter, the compaction ladder confirms, the `context_overflow` notice |
+| `lib/AdminEndpoint.test.ts` | against a scripted global `fetch`: the struct editor and preset picker, validation mirroring the server, the `verified` badge, the wizard (confirm, one POST, progress poll, report, "Use proposal" → PUT), cap-parameter chips, the two-step context probe, runs restored across navigation via `runViews`, poll/POST races, the button ladders |
+| `lib/theme.test.ts` | `SCHEMES` against `tokens.css` and `public/prepaint.js`: ten schemes, complete token blocks, the monochrome pair exact mirrors of each other with a `styles/bw.css` layer scoped to both and written only in `var(--fg)`/`var(--bg)`, WCAG contrast computed from the tokens, `applyScheme`/`resolveScheme`, prepaint executed in jsdom, `favicon.svg` fills as `var()` |
+| `lib/markdown.test.ts` | `renderMarkdown` as the sanitization boundary: scripts, handlers, `javascript:`, iframes, form controls, `style`, `hidden` stripped; benign GFM kept |
+| `lib/blocks.test.ts` | `segmentBlocks`/`advanceSegments`: lossless reassembly and frozen closed blocks at every chunk (refdefs, CRLF, the straddling-relex guard), `openFenceTail` |
+| `lib/Admin.test.ts`, `lib/Admin.editor.test.ts` | the admin list/create/preset editor and the endpoint page's merge, `api_key` semantics and delete; the editor keyed on the row being edited |
+| `lib/adminModels.test.ts`, `lib/format.test.ts`, `lib/CapParamChips.test.ts` | the pure admin helpers (merge, badges, form validation and payloads, preset matching, report readers), error wording and `sortByName`, the chip widget |
+| `lib/attachments.test.ts`, `lib/Composer.test.ts`, `lib/NewChat.test.ts`, `lib/reasoningControl.test.ts` | the composer's upload chips and cap, its per-shape reasoning control, NewChat's prompt picker and live-only model picker with its refetch, the pure level rules |
+| `lib/api.test.ts`, `lib/sse.test.ts`, `lib/sendFailure.test.ts`, `lib/router.test.ts`, `lib/time.test.ts` | fetch-level contracts (abort, keepalive, wire bodies), `parseSSE`, the send-failure → availability mapping, path ↔ route round trips, UTC parsing and server-clock skew |
+| `lib/toggles.test.ts`, `lib/sidebarState.test.ts`, `lib/runViews.test.ts`, `lib/contextMeter.test.ts`, `lib/copy.test.ts` | server-synced defaults with the uid-scoped mirror, the sidebar key/hint pair, the viewed-runs record, meter arithmetic and compact reasons, clipboard outcomes |
+| `lib/morph.test.ts`, `lib/Markdown.live.test.ts`, `lib/Markdown.static.test.ts` | in-place patching keeping node identity across chunks, the live vs `{@html}` paths, one copy button per `<pre>` |
+| `lib/Dialog.test.ts`, `lib/Panel.test.ts`, `lib/SummaryDialog.test.ts`, `lib/SystemPromptViewer.test.ts`, `lib/TextAttachmentViewer.test.ts`, `lib/Icon.test.ts`, `lib/Sidebar.test.ts`, `lib/Settings.test.ts` | the modal and non-modal shells (`showModal` vs `show()`, close paths, focus), the three viewers rendering exact text, the SVG icons, the sidebar rail and gear geometry, the settings page |
+
+jsdom lays out nothing and cascades no styles (the suites shim `matchMedia`,
+`showModal` and `scrollIntoView`), so the frontend suites assert tokens,
+attributes and DOM structure, never rendered colour, scroll containment or
+element geometry.
+
+## Build, run and conventions
+
+### The image (`Dockerfile`)
+
+Two stages. `node:18-alpine` runs `npm ci` and `npm run build` in `web/`;
+`python:3.12-slim` copies `pyproject.toml`, `README.md`, `LICENSE` and
+`bungalow/`, runs `pip install --no-cache-dir .` (no apt step), then copies
+the built bundle to `/app/web/dist`. `main._static_dir` looks for `web/dist`
+relative to the cwd first (`WORKDIR /app`), then relative to the package, so
+the same code serves the container and a repo-root dev run. `pyproject.toml`
+ships `bungalow/migrations/*.sql` as package data; an install without them
+has no schema.
+
+`CMD` is `uvicorn --factory bungalow.main:create_app --host 0.0.0.0 --port
+8000 --timeout-graceful-shutdown 3`. The flag is load-bearing: without it
+uvicorn waits unboundedly for open connections before firing lifespan
+shutdown, and a send holds its POST open for the whole generation, so a
+SIGTERM mid-generation with a client attached never reaches the drain and
+Docker's stop grace SIGKILLs the process. At 3 s uvicorn cancels the
+request-handler tasks (subscribers only — the generation task is hub-owned and
+is what the drain winds down). Accepted trade-off: a client attached at
+shutdown misses the `cancelled` terminal event and refetches on reconnect; the
+drain guarantees DB integrity, not delivery. Budget: 3 s + the 5 s drain bound
+(`streamhub.WIND_DOWN_TIMEOUT_S`) + client close must fit inside the
+container's stop grace.
+
+`.dockerignore` keeps `data`, `web/dist`, `node_modules`, `docs`, `.github`,
+`CHANGELOG.md` and `SECURITY.md` out of the build context.
+
+### Compose (`compose.yml`)
+
+| key | value | why |
+|---|---|---|
+| `ports` | `127.0.0.1:8080:8000` | a bare `docker compose up` must never publish an auth-less port on every interface |
+| `volumes` | `./data:/data` | the DB and the `attachments/` tree — one volume, the only copy of user data |
+| `stop_grace_period` | `15s` | fits the shutdown budget above; Docker's default 10 s leaves under 2 s for the drain's rollback commits |
+| `mem_limit` | `2g` | ceiling on the image-decode envelope: ~4x raw RGBA per decode at `attachments.MAX_IMAGE_PIXELS` (25 MP), `routes.attachments.TRANSCODE_CONCURRENCY = 2` decodes at once, plus in-flight bodies at `BUNGALOW_MAX_UPLOAD_MB` — ~1 GB worst case, 2x margin. Re-derive when any of those three changes |
+| `restart` | `unless-stopped` | an OOM kill under `mem_limit` must not leave users without the app; an explicit `docker compose stop` still sticks |
+| `environment` | bare `BUNGALOW_*` names | host pass-through; a host variable that is set but empty arrives as an empty string, which `config.py` reads as the default — except `BUNGALOW_ADMIN_GROUP` (empty = no group confers admin) and `BUNGALOW_ADMIN_USERS` (empty = no fallback admins), which keep a literal read |
+
+Deployment specifics — real port, network, header names, a different memory
+limit, `BUNGALOW_PROXY_SECRET` — go in `compose.override.yml`, which is
+gitignored and never committed.
+
+### CI (`.github/workflows/ci.yml`)
+
+Three jobs on push to `main` and on every pull request, in this order within
+each job:
+
+- `backend` — Python 3.12, `pip install ".[dev]"`, `ruff check .`, `pytest -q`.
+- `frontend` — Node 18 (matches the Dockerfile's build stage; bump both
+  together), `npm ci`, `npx vitest run`, `npm run build`.
+- `image` — `docker build -t bot-bungalow:ci .`, because the image is the
+  deployment artifact, not a by-product.
+
+No type-check step runs anywhere: `web/tsconfig.json` (`strict`, `noEmit`,
+`moduleResolution: bundler`) serves editors, and `web/package.json` has no
+`tsc` or `svelte-check` script.
+
+### Tooling rules
+
+- `[tool.ruff]`: `line-length = 100`, `target-version = "py312"`;
+  `[tool.ruff.lint]`: `extend-select = ["E501"]` — `ruff check` does not
+  enable E501 by default, so without it the width would be advisory only.
+- `ruff format` is deliberately not run and not enforced; the tree is not
+  formatter-clean, and demanding it would force an unrelated reformat.
+- pytest: `asyncio_mode = "auto"`, function-scoped loops, `testpaths = ["tests"]`.
+- vitest: `environment: "jsdom"` (DOMPurify needs a real DOM), tests are
+  `src/**/*.test.ts`; under `VITEST` the config resolves the `browser`
+  condition so component tests can `mount()` — builds are untouched.
+- `vite` dev server proxies `/api` to `http://127.0.0.1:8080`, the port the
+  README's backend command listens on.
+
+### Where the docs live
+
+| file | audience |
+|---|---|
+| `README.md` | users and deployers: quickstart, proxy auth and its two hard requirements, every feature as a user sees it, the env-var table, the headless admin API |
+| `SECURITY.md` | the threat model and trust boundaries; how to report privately |
+| `CHANGELOG.md` | Keep-a-Changelog, semver; the release notes |
+| `OVERVIEW.md` | this file: the code map for cold readers and reviewers |
+
+### Conventions
+
+- This file is updated in the same commit as any change that alters
+  behaviour or structure.
+- Every server change that touches the schema ships a numbered migration in
+  `bungalow/migrations/NNN_name.sql`, applied by `db.run_migrations` against
+  `PRAGMA user_version`; the database is user data and is never recreated.
+- No secrets in the repo: endpoint API keys live in the database and are
+  masked in API responses; the proxy secret lives in the override or an env
+  file (`.env*` is gitignored).
+- The deployment override (`compose.override.yml`) is uncommitted; the shipped
+  `compose.yml` must stay safe to run bare.
+

@@ -3,28 +3,57 @@
   import {
     api,
     ApiError,
+    isContextOverflow,
     isSendCancelled,
     reattachStream,
     saveDraft,
     sendMessage,
     type Availability,
+    type ContextInfo,
+    type ConversationDetail,
+    type CompactPlan,
+    type ConversationSummary,
     type Message,
+    type ReasoningConfig,
     type SendCancelled,
     type SendResult,
     type StreamEvent,
+    type UploadResult,
   } from "./api";
+  import AttachmentList from "./AttachmentList.svelte";
   import { advanceSegments, openFenceTail } from "./blocks";
   import Composer from "./Composer.svelte";
+  import ContextMeter from "./ContextMeter.svelte";
+  import { compactConfirmText, compactDisabledReason } from "./contextMeter";
   import Markdown from "./Markdown.svelte";
   import Reasoning from "./Reasoning.svelte";
   import {
+    reasoningMetaLabel,
+    reclassifiedNotice,
+    resolveLevel,
+    staleLevelNotice,
+  } from "./reasoningControl";
+  import {
     describeSendError,
     describeStreamError,
+    formatTokenCount,
+    isReasoningLevelRejection,
     unavailableReasonFromSendError,
     unavailableReasonFromStreamError,
   } from "./sendFailure";
   import StreamCode from "./StreamCode.svelte";
-  import { localTimeLabel, parseTimestamp, serverNow } from "./time";
+  import { COPIED_MS, COPY_LABEL, copyText, type CopyOutcome } from "./copy";
+  import Icon from "./Icon.svelte";
+  import SummaryDialog from "./SummaryDialog.svelte";
+  import SystemPromptViewer, { systemPromptLabel } from "./SystemPromptViewer.svelte";
+  import TextAttachmentViewer from "./TextAttachmentViewer.svelte";
+  import {
+    isSameLocalDay,
+    localTimeLabel,
+    parseTimestamp,
+    separatorLabel,
+    serverNow,
+  } from "./time";
   import {
     loadStoredToggles,
     loadToggles,
@@ -36,11 +65,22 @@
   let {
     id,
     pendingSend,
+    pendingAttachments = [],
+    pendingReasoningLevel = null,
     onupdated,
   }: {
     id: string;
     /* First message of a just-created conversation; sent on mount. */
     pendingSend?: string;
+    /* Its attachments, as ids only: the new-chat composer uploaded them
+     * (unlinked rows server-side) and hands over nothing else, so until the
+     * post-send refetch the pending bubble shows them as generic chips — and
+     * a rollback keeps them as `carriedStubs` for the next send. */
+    pendingAttachments?: string[];
+    /* The reasoning level the new-chat composer showed, handed over
+     * explicitly because the fresh row has no composer_prefs for the seed
+     * below to find. null = the row's default. */
+    pendingReasoningLevel?: string | null;
     onupdated: () => void;
   } = $props();
 
@@ -51,6 +91,15 @@
     reasoning: string;
     reasoningLive: boolean;
     reasoningStarted: number | null;
+    /* Streaming OFF (M2 two-chunk) buffers reasoning and withholds the strip
+     * until the first content event; ON shows it from the first delta.
+     * Sticky within a generation: once true it is not set back to false — a
+     * reasoning event arriving after the reveal (interleaved reasoning, a
+     * late summary) appends to the visible strip instead of tearing it down. */
+    reasoningShown: boolean;
+    /* Per-turn advisories from the relay's `notice` events (details only),
+     * shown above the reply; moved to `turnNotices` when the turn persists. */
+    notices: string[];
     content: string;
     closed: string[];
     tail: string;
@@ -59,46 +108,115 @@
   type Outcome = "done" | "error" | "cancelled" | "closed";
 
   const CANCELLED_NOTICE = "Cancelled — your message is back in the composer.";
+  /* A cancelled compaction writes nothing, so there is no draft to mention. */
+  const COMPACTION_CANCELLED_NOTICE = "Compaction cancelled — nothing was changed.";
+  const NOTHING_TO_COMPACT_NOTICE = "Nothing to compact right now.";
 
   let messages = $state<Message[]>([]);
   let model = $state("");
+  let endpointId = $state("");
+  /* The conversation model's vision flag (false once its row is gone): gates
+   * the composer's image button; the server re-checks at upload and send. */
+  let vision = $state(false);
+  /* The system prompt pinned at creation (text + name), from the detail
+   * — the header's button opens it in a dialog, showing exactly what is
+   * sent upstream; the dialog sits outside the transcript's scroll
+   * container, so viewing it cannot move the reader. */
+  let systemPrompt = $state<string | null>(null);
+  let systemPromptName = $state<string | null>(null);
+  let promptOpen = $state(false);
+  /* The id-only stub whose viewer is open (kind unknown until the
+   * refetch — the viewer refuses an image itself). */
+  let stubViewing = $state<string | null>(null);
+  /* M3 tap-to-reveal: the one message whose meta line is shown beneath it. */
+  let revealedId = $state<string | null>(null);
+  let lastPointerTouch = false;
+  /* M3 whole-message copy: the one button showing an outcome, for COPIED_MS. */
+  let copyStatus = $state<{ id: string; outcome: CopyOutcome } | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let loaded = $state(false);
   let loadError = $state<string | null>(null);
   let draft = $state("");
   /* Composer toggle state: provisionally the synchronous uid-scoped defaults
-   * (hard defaults until the uid is known — M1.9 audit D5), re-seeded
+   * (hard defaults until the uid is known), re-seeded
    * authoritatively in init() where composer_prefs (M1.5 per-conversation
    * memory) win over the awaited stored defaults. Bound into the Composer,
    * which stays hidden until init() finishes. */
   let toggles = $state<Toggles>(loadToggles());
+  /* The pinned row's reasoning config (null once the row is gone) and
+   * the level the next send carries — seeded in init() from the detail's
+   * EFFECTIVE `reasoning_level` (the server has already replaced a stored
+   * level the row no longer has by the default), or from the new chat's
+   * explicit pick; a user change rides composer_prefs like the toggles. */
+  let reasoning = $state<ReasoningConfig | null>(null);
+  let reasoningLevel = $state<string | null>(null);
+  /* The one-time notice when the stored level was stale on open. */
+  let staleNotice = $state<string | null>(null);
   let pendingUser = $state<string | null>(null);
+  /* Attachments travel like the draft text: out of the composer into the
+   * pending bubble at send, back into the composer on a rollback. The
+   * composer's uploads carry full metadata (real thumbnails/chips in the
+   * bubble); a new chat's first send arrives as ids only (`pendingStubs`). */
+  let attachments = $state<UploadResult[]>([]);
+  let pendingShown = $state<UploadResult[]>([]);
+  let pendingStubs = $state<string[]>([]);
+  /* Ids-only stubs a rollback handed back: still unlinked and re-sendable
+   * server-side, but the Composer cannot render them (no metadata), so they
+   * sit beside it as generic chips and ride the next send from here. */
+  let carriedStubs = $state<string[]>([]);
   let generating = $state(false);
   let cancelling = $state(false);
   let sendError = $state<string | null>(null);
   /* The user's Cancel landed: neutral notice, NOT an error. */
   let cancelNotice = $state<string | null>(null);
   let availability = $state<Availability | null>(null);
+  /* The availability probe in flight — Retry reads "Checking…" meanwhile. */
+  let checking = $state(false);
+  /* The last probe REQUEST failed (our API, not the LLM endpoint): nothing
+   * was observed, so the banner does not move — but the poll must still
+   * retry, including when no answer has ever landed. */
+  let probeInconclusive = $state(false);
+  /* The context meter's inputs and the compaction summary, both from
+   * the detail (null: row gone / not compacted yet), and what the in-flight
+   * generation IS, so the indicator can read "Compacting…". */
+  let context = $state<ContextInfo | null>(null);
+  let summary = $state<ConversationSummary | null>(null);
+  /* The server's compaction plan (which rung, or why blocked). */
+  let compactPlan = $state<CompactPlan | null>(null);
+  let generatingKind = $state<"send" | "compaction">("send");
+  let summaryOpen = $state(false);
+  /* The fit-check 422 in words, shown with a Compact action instead of a
+   * raw error; the draft is already back in the composer by then. */
+  let overflowNotice = $state<string | null>(null);
+  /* The quiet outcome of a Compact the server found nothing for (422). */
+  let compactNotice = $state<string | null>(null);
   let scroller = $state<HTMLElement | undefined>(undefined);
   let atBottom = $state(true);
   let live = $state<Live | null>(null);
-  /* Elapsed-timer anchor (epoch ms, on the SERVER's clock — M1.9 audit D9):
+  /* Elapsed-timer anchor (epoch ms, on the SERVER's clock):
    * the server's generating_since on open/reattach, serverNow() for a fresh
    * send; the ticking side uses serverNow() too, so the client's clock skew
    * cancels out of the arithmetic and a late-attaching device still shows
    * true elapsed time. */
   let generatingSince = $state<number | null>(null);
   let nowTick = $state(serverNow());
-  /* The Markdown-rendered live tail (non-fence): measured before and restored
-   * after each re-render so a horizontally scrolled table keeps its place. */
-  let tailEl = $state<HTMLElement | undefined>(undefined);
   /* finish_reason is not part of the stored Message shape — it arrives with
    * the send result / done event, so the truncation footer is session-local. */
   let finishReasons = $state<Record<string, string>>({});
+  /* Notice details per assistant message id (the `notice` events of the turn
+   * that produced it, or the buffered SendResult's `notices`) — session-local
+   * like finishReasons, dismissible per line. */
+  let turnNotices = $state<Record<string, string[]>>({});
+
+  /* What a send carries besides the text: the reasoning level and the
+   * streaming toggle as the composer showed them at that moment. */
+  interface SendSnapshot extends Toggles {
+    reasoning_level: string | null;
+  }
 
   let lastSavedDraft = "";
   let lastSavedPrefs = "";
-  let tailScrollLefts: number[] = [];
-  let lastSendToggles: Toggles | null = null;
+  let lastSendSnapshot: SendSnapshot | null = null;
   let disposed = false;
   let activeGen: AsyncGenerator<StreamEvent, void, void> | null = null;
   /* Aborts the active stream's fetch. Load-bearing next to gen.return(): a
@@ -123,6 +241,7 @@
     document.removeEventListener("visibilitychange", onHidden);
     document.removeEventListener("keydown", onNavKey);
     disposed = true;
+    if (copyTimer !== null) clearTimeout(copyTimer);
     /* A pending debounced draft save dies with the component; the keystrokes
      * from the last second must not. */
     flushDraft();
@@ -138,6 +257,8 @@
       reasoning: "",
       reasoningLive: false,
       reasoningStarted: null,
+      reasoningShown: false,
+      notices: [],
       content: "",
       closed: [],
       tail: "",
@@ -148,8 +269,31 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  /* Every refetch of the detail lands through here — init, done, the
+   * cancelled/error resync, the reattach miss — so a flag like `vision`
+   * cannot go stale on one path (an admin flipping it mid-conversation used
+   * to show only after reopen). */
+  function applyDetail(detail: ConversationDetail): void {
+    messages = detail.messages;
+    model = detail.model;
+    endpointId = detail.endpoint_id;
+    vision = detail.vision;
+    systemPrompt = detail.system_prompt ?? null;
+    systemPromptName = detail.system_prompt_name ?? null;
+    reasoning = detail.reasoning ?? null;
+    context = detail.context ?? null;
+    summary = detail.summary ?? null;
+    compactPlan = detail.compact ?? null;
+    generatingKind = detail.generating_kind === "compaction" ? "compaction" : "send";
+    /* A refetch after init: the composer's level stays unless the row was
+     * reclassified underneath it (an admin edit, a wizard run) and no longer
+     * has it — then the default, as the server would resolve it. Init seeds
+     * from the detail itself (below), so this cannot revert a fresh pick. */
+    if (loaded) reasoningLevel = resolveLevel(reasoning, reasoningLevel);
+  }
+
   async function init() {
-    /* The uid-scoped defaults (M1.9, audit D5) arrive async; fetch them in
+    /* The uid-scoped defaults arrive async; fetch them in
      * parallel with the conversation. */
     const seedPromise = loadStoredToggles();
     let detail;
@@ -162,15 +306,22 @@
           : "Could not load this conversation: network error.";
       return;
     }
-    messages = detail.messages;
-    model = detail.model;
+    applyDetail(detail);
     /* Per-conversation toggle memory: composer_prefs (when ever saved) wins
      * over the uid-scoped localStorage seed. Marked saved either way so
      * merely opening a conversation never writes prefs — only a user change
-     * does. */
+     * does. The reasoning level seeds from the detail's effective level
+     * (never from composer_prefs directly), or from the new chat's explicit
+     * pick, which counts as a user change: the "saved" mark is the detail's
+     * level, so the pick reaches composer_prefs with the next debounced PUT. */
+    const storedLevel = detail.reasoning_level ?? null;
+    reasoningLevel = resolveLevel(reasoning, pendingReasoningLevel ?? storedLevel);
     toggles = prefsToToggles(detail.composer_prefs ?? null, await seedPromise);
-    lastSavedPrefs = JSON.stringify(togglesToPrefs(toggles));
-    if (detail.draft !== null && pendingSend === undefined) {
+    lastSavedPrefs = JSON.stringify(togglesToPrefs(toggles, storedLevel));
+    if (detail.reasoning_level_stale === true && storedLevel !== null) {
+      staleNotice = staleLevelNotice(storedLevel);
+    }
+    if (detail.draft !== null && pendingSend === undefined && pendingAttachments.length === 0) {
       draft = detail.draft;
       lastSavedDraft = detail.draft;
     }
@@ -192,23 +343,40 @@
         generating = false;
         cancelling = false;
       }
-    } else if (pendingSend !== undefined) {
-      await sendContent(pendingSend);
+    } else if (pendingSend !== undefined || pendingAttachments.length > 0) {
+      await sendContent(pendingSend ?? "", [], pendingAttachments);
     }
   }
 
+  /* M4 tri-state: a DEFINITIVE answer alone changes what is on screen. An
+   * inconclusive probe (available null — our probe timed out, or a router
+   * answered 504/502) keeps the banner and the composer as they are; the
+   * next tick, Retry or the send itself settles it. One probe at a time, so
+   * Retry can read "Checking…" without stacking requests. */
   async function check() {
+    if (checking) return;
+    checking = true;
     try {
-      availability = await api.conversations.availability(id);
+      const result = await api.conversations.availability(id);
+      if (result.available !== null) availability = result;
+      probeInconclusive = result.available === null;
     } catch {
-      availability = { available: false, reason: "endpoint_unreachable" };
+      /* A failure of OUR API — an offline phone, a proxy 502, a 500 from
+       * our own route — observed nothing about the LLM endpoint, so it is
+       * inconclusive like `available: null`: the banner and the composer
+       * stay as they are, and the poll retries. */
+      probeInconclusive = true;
+    } finally {
+      checking = false;
     }
   }
 
   /* Re-check every 30s while unavailable, but only when the tab is visible;
-   * returning to the tab checks immediately. Recovery clears the banner. */
+   * returning to the tab checks immediately. Recovery clears the banner. An
+   * INCONCLUSIVE probe polls too — a failed request or a null answer — since
+   * nothing is on screen to retry and the model may since have settled. */
   $effect(() => {
-    if (availability === null || availability.available) return;
+    if (!probeInconclusive && (availability === null || availability.available !== false)) return;
     const tick = () => {
       if (document.visibilityState === "visible") void check();
     };
@@ -220,7 +388,26 @@
     };
   });
 
-  const composerDisabled = $derived(availability !== null && !availability.available);
+  const composerDisabled = $derived(availability !== null && availability.available === false);
+  /* The meter shows from the first reply on; before that nothing is counted. */
+  const hasReply = $derived(messages.some((message) => message.role === "assistant"));
+  /* Why Compact is disabled right now (null = offered): the local states
+   * plus the server's plan from the detail (M5.3 — the cutoff ladder is
+   * sized server-side), so the menu says why before any request. */
+  const compactBlocked = $derived(
+    compactDisabledReason({
+      generating,
+      compacting: generatingKind === "compaction",
+      unavailable: composerDisabled,
+      plan: compactPlan,
+    }),
+  );
+  /* Uploads waiting in the composer count toward the meter like the draft. */
+  const attachmentTokens = $derived(
+    attachments.reduce((sum, item) => sum + (item.token_estimate ?? 0), 0),
+  );
+  /* Where the composer uploads to: the conversation's pinned model row. */
+  const uploadTarget = $derived(loaded ? { endpoint_id: endpointId, model } : null);
 
   /* Server-synced draft + composer prefs, one debounced ~1s PUT (M1.5: the
    * toggles ride the same request) so keystrokes never map 1:1 to requests.
@@ -230,7 +417,7 @@
    * saves any pending diff (e.g. a toggle flipped just before send). */
   $effect(() => {
     const value = draft;
-    const prefsObj = togglesToPrefs(toggles);
+    const prefsObj = togglesToPrefs(toggles, reasoningLevel);
     const prefs = JSON.stringify(prefsObj);
     if (!loaded || generating) return;
     if (value === lastSavedDraft && prefs === lastSavedPrefs) return;
@@ -254,7 +441,7 @@
   function flushDraft(keepalive = false): void {
     if (!loaded || generating) return;
     const value = draft;
-    const prefsObj = togglesToPrefs(toggles);
+    const prefsObj = togglesToPrefs(toggles, reasoningLevel);
     const prefs = JSON.stringify(prefsObj);
     if (value === lastSavedDraft && prefs === lastSavedPrefs) return;
     lastSavedDraft = value;
@@ -269,30 +456,48 @@
   }
 
   function send() {
-    void sendContent(draft);
+    void sendContent(draft, attachments, carriedStubs);
   }
 
-  async function sendContent(content: string) {
+  /* `attached`: the composer's uploads riding this send; `stubIds`: ids
+   * without metadata — the new-chat composer's uploads on the first send,
+   * `carriedStubs` after a rollback. Empty content is allowed only with
+   * something attached — the server enforces the same rule. */
+  async function sendContent(
+    content: string,
+    attached: UploadResult[] = [],
+    stubIds: string[] = [],
+  ) {
     content = content.trim();
-    if (content === "" || generating) return;
-    /* Snapshot the bound toggle state: what THIS send used, whatever the
+    const attachmentIds = [...attached.map((item) => item.id), ...stubIds];
+    if ((content === "" && attachmentIds.length === 0) || generating) return;
+    /* Snapshot the bound composer state: what THIS send used, whatever the
      * composer does afterwards. `stream` is presentation-only since M1.5 but
-     * still travels in the body — it is the snapshot on the message rows. */
-    const snapshot: Toggles = {
-      reasoning: toggles.reasoning,
+     * still travels in the body — it is the snapshot on the message rows.
+     * The level goes as shown (null = the row's default); a level the row
+     * lacks is the server's 422, never a silent substitution here. */
+    const snapshot: SendSnapshot = {
+      reasoning_level: reasoningLevel,
       stream: toggles.stream,
-      long_response: toggles.long_response,
     };
-    lastSendToggles = snapshot;
+    lastSendSnapshot = snapshot;
     draft = "";
     /* The send clears the server-side draft itself; without this the unmount
      * flush would PUT a stale "" that can race — and wipe — the rollback's
      * draft write-back. */
     lastSavedDraft = "";
+    const sent = [...attached];
+    attachments = attachments.filter((item) => !sent.some((s) => s.id === item.id));
+    pendingShown = sent;
+    pendingStubs = [...stubIds];
+    carriedStubs = carriedStubs.filter((stubId) => !stubIds.includes(stubId));
     sendError = null;
     cancelNotice = null;
+    overflowNotice = null;
+    compactNotice = null;
     pendingUser = content;
     generatingSince = serverNow();
+    generatingKind = "send";
     generating = true;
     try {
       if (snapshot.stream) {
@@ -306,9 +511,9 @@
               id,
               content,
               {
-                reasoning: snapshot.reasoning,
+                reasoning_level: snapshot.reasoning_level,
                 stream: true,
-                long_response: snapshot.long_response,
+                attachment_ids: attachmentIds,
               },
               controller.signal,
             ),
@@ -326,7 +531,7 @@
          * partial. */
         if (outcome === "closed") await watchLive(content);
       } else {
-        await sendBuffered(content, snapshot);
+        await sendBuffered(content, attachmentIds, snapshot);
       }
     } catch (cause) {
       /* Pre-stream and buffered-send failures: nothing (or nothing lasting)
@@ -335,6 +540,15 @@
       pendingUser = null;
       live = null;
       draft = draft.trim() === "" ? content : `${content}\n${draft}`;
+      if (cause instanceof ApiError && cause.status === 404 && attachmentIds.length > 0) {
+        /* The server no longer has an upload this send named (janitor-
+         * expired, or a concurrent send claimed it): restoring the chip
+         * would loop the user into resending a dead id. The text still
+         * returns above; the notice carries the server's detail. */
+        dropPendingAttachments();
+      } else {
+        restoreAttachments();
+      }
       if (
         cause instanceof ApiError &&
         cause.status === 409 &&
@@ -352,10 +566,28 @@
       if (cancelling) {
         /* A cancel raced the settlement into an unshaped failure; the server
          * rolled back to draft either way — report a cancel, not an error. */
-        cancelNotice = CANCELLED_NOTICE;
+        cancelNotice = cancelledNotice();
+        return;
+      }
+      if (isContextOverflow(cause)) {
+        /* The fit check refused before anything persisted: the numbers as a
+         * notice with the Compact action instead of a raw error. It says
+         * nothing about availability, so no probe. */
+        overflowNotice = describeSendError(cause);
         return;
       }
       sendError = describeSendError(cause);
+      if (isReasoningLevelRejection(cause)) {
+        /* An admin reclassified the model while this conversation was open,
+         * so the level the composer was showing no longer exists on the row
+         * and the server refused it (never a silent substitution). Only a
+         * refetch of the detail re-renders the control on the NEW shape —
+         * without it every retry repeats this 422 until a reload. Nothing was
+         * persisted by the refused send, so replacing the messages is safe. */
+        await resyncMessages();
+        staleNotice = reclassifiedNotice(reasoningLevel);
+        return;
+      }
       const reason = unavailableReasonFromSendError(cause);
       if (reason !== null) {
         /* A connect-error / 404 / 503 send failure IS unavailability, even
@@ -374,13 +606,17 @@
 
   /* The Streaming-toggle-OFF send (M1.5, presentation-only toggle): the HTTP
    * response is buffered JSON, but the generation streams server-side either
-   * way — so ONE reattach connection follows it for liveness. It feeds the
-   * reasoning strip the moment reasoning starts (content frames are
-   * deliberately NOT rendered — that is what the toggle means; the final text
-   * arrives whole) and delivers a cancelled/error terminal that can beat the
-   * JSON response. Whichever side reaches a terminal first settles the UI;
-   * the other side's result is discarded. */
-  async function sendBuffered(content: string, snapshot: Toggles): Promise<void> {
+   * way — so ONE reattach connection follows it. Since M2 it delivers the
+   * reply in two chunks: the whole reasoning the moment reasoning ENDS (the
+   * first content frame), the text at done — content frames are deliberately
+   * NOT rendered, that is what the toggle means — plus a cancelled/error
+   * terminal that can beat the JSON response. Whichever side reaches a
+   * terminal first settles the UI; the other side's result is discarded. */
+  async function sendBuffered(
+    content: string,
+    attachmentIds: string[],
+    snapshot: SendSnapshot,
+  ): Promise<void> {
     let streamOutcome: Outcome | null = null;
     let followerSawEvent = false;
     let stopFollower = false;
@@ -420,9 +656,9 @@
     let failure: unknown = null;
     try {
       result = await sendMessage(id, content, {
-        reasoning: snapshot.reasoning,
+        reasoning_level: snapshot.reasoning_level,
         stream: false,
-        long_response: snapshot.long_response,
+        attachment_ids: attachmentIds,
       });
     } catch (cause) {
       failure = cause;
@@ -456,7 +692,11 @@
     if (settled.assistant_message.finish_reason !== null) {
       finishReasons[settled.assistant_message.id] = settled.assistant_message.finish_reason;
     }
+    if (settled.notices.length > 0) {
+      turnNotices[settled.assistant_message.id] = settled.notices.map((notice) => notice.detail);
+    }
     pendingUser = null;
+    dropPendingAttachments();
     /* A completed send is proof of availability. */
     if (composerDisabled) availability = { available: true, reason: null };
     onupdated();
@@ -479,11 +719,107 @@
     }
   }
 
+  /* POST …/compact: the request returns as soon as the server has
+   * registered the generation; the stream is then followed like a send's —
+   * the `compacted` terminal refetches the detail, `error`/`cancelled` land
+   * in the same notices (nothing was written). 409 already_generating means
+   * another device beat us to the slot: attach to whatever is running. */
+  /* The overflow notice's Compact: the same second step the meter's menu
+   * gives a lower rung, as a native confirm — this notice is exactly
+   * where a lower rung is likeliest, so it must not skip the question. */
+  async function compactFromNotice() {
+    const question = compactConfirmText(compactPlan);
+    if (question !== null && !confirm(`${question} Compact anyway?`)) return;
+    await compact();
+  }
+
+  async function compact() {
+    if (generating || compactBlocked !== null) return;
+    sendError = null;
+    cancelNotice = null;
+    overflowNotice = null;
+    compactNotice = null;
+    generatingSince = serverNow();
+    generatingKind = "compaction";
+    generating = true;
+    try {
+      try {
+        await api.conversations.compact(id);
+      } catch (cause) {
+        if (cause instanceof ApiError && cause.status === 409) {
+          const detail = cause.detail as { error?: string } | null;
+          if (typeof detail === "object" && detail !== null && detail.error === "already_generating") {
+            await anchorToInFlight();
+            await watchLive(null);
+            return;
+          }
+          const reason = unavailableReasonFromSendError(cause);
+          if (reason !== null) availability = { available: false, reason };
+          sendError = "Compaction failed — the model is unavailable.";
+          return;
+        }
+        if (isContextOverflow(cause)) {
+          /* No rung of the ladder leaves room for a summary — under
+           * a window an admin lowered, or a single exchange larger than the
+           * room. A plain notice: Compact IS the action here, so offering it
+           * again would be a loop. */
+          sendError =
+            `Compaction failed — even summarizing everything would need about ` +
+            `${formatTokenCount(cause.detail.estimate)} tokens of prompt, but the model has room for ` +
+            `${formatTokenCount(cause.detail.room)}.`;
+          return;
+        }
+        if (cause instanceof ApiError && cause.status === 422) {
+          /* The cutoff rule found nothing (a race with another device's
+           * compaction, or a mirror that disagreed): quiet, and resync. */
+          compactNotice = NOTHING_TO_COMPACT_NOTICE;
+          await resyncMessages();
+          return;
+        }
+        sendError =
+          cause instanceof ApiError
+            ? `Compaction failed (HTTP ${cause.status}).`
+            : "Compaction failed: network error.";
+        return;
+      }
+      await watchLive(null);
+    } finally {
+      generating = false;
+      cancelling = false;
+    }
+  }
+
+  /* Another device's generation holds the slot: take its kind and its start
+   * from the detail so the indicator and timer describe IT. */
+  async function anchorToInFlight(): Promise<void> {
+    try {
+      const detail = await api.conversations.get(id);
+      applyDetail(detail);
+      if (detail.generating_since !== undefined) {
+        const anchor = parseTimestamp(detail.generating_since).getTime();
+        if (!Number.isNaN(anchor)) generatingSince = anchor;
+      }
+    } catch {
+      /* follow it anyway; the refetch on its terminal settles the state */
+    }
+  }
+
+  /* The compaction's terminal: summary, cutoff and the meter's fresh figures
+   * are all in the detail — refetch it. A completed compaction is proof of
+   * availability like a completed send. */
+  async function finalizeCompacted(): Promise<void> {
+    live = null;
+    await resyncMessages();
+    if (composerDisabled) availability = { available: true, reason: null };
+    onupdated();
+  }
+
   /* Drive one stream (fresh send or reattach) into the live view until it
    * terminates. done/error/cancelled settle all state; "closed" means the
    * transport dropped before any — the caller decides how to resume.
-   * renderContent=false is the Streaming-toggle-OFF presentation: reasoning
-   * still streams into the strip, content frames are withheld until done. */
+   * renderContent=false is the Streaming-toggle-OFF two-chunk presentation
+   *: reasoning is buffered and shown whole at the first content frame,
+   * content frames are withheld until done. */
   async function consume(
     gen: AsyncGenerator<StreamEvent, void, void>,
     sentContent: string | null,
@@ -498,12 +834,23 @@
         if (event.type === "reasoning") {
           if (live !== null) {
             if (live.reasoningStarted === null) live.reasoningStarted = Date.now();
-            live.reasoningLive = true;
             live.reasoning += event.text;
+            /* OFF buffers: the M1.5 strip streamed token by token here, which
+             * made OFF feel half-streamed. The generating indicator is the
+             * liveness signal until the first content frame. Only ever SET
+             * here: assigning `renderContent` would reset an OFF reveal to
+             * false when reasoning arrives after content. */
+            live.reasoningLive = renderContent;
+            if (renderContent) live.reasoningShown = true;
           }
+        } else if (event.type === "notice") {
+          if (live !== null) live.notices = [...live.notices, event.detail];
         } else if (event.type === "content") {
           if (live !== null) {
+            /* Reasoning ended: OFF now shows all of it at once, collapsed,
+             * with no timer or shimmer (live=false). */
             live.reasoningLive = false;
+            live.reasoningShown = true;
             if (renderContent) {
               live.content += event.text;
               const next = advanceSegments({ closed: live.closed, tail: live.tail }, live.content);
@@ -515,6 +862,9 @@
           }
         } else if (event.type === "done") {
           await finalizeDone(event);
+          return "done";
+        } else if (event.type === "compacted") {
+          await finalizeCompacted();
           return "done";
         } else if (event.type === "cancelled") {
           await applyCancelled(event.draft ?? null, sentContent);
@@ -570,7 +920,7 @@
   async function refreshAfterMiss(): Promise<void> {
     try {
       const detail = await api.conversations.get(id);
-      messages = detail.messages;
+      applyDetail(detail);
       const rolledBack = detail.draft !== null;
       if (detail.draft !== null && draft.trim() === "") {
         draft = detail.draft;
@@ -578,7 +928,9 @@
       }
       /* We asked for the cancel but missed its event: the write-back draft is
        * the evidence it landed. */
-      if (cancelling && rolledBack) cancelNotice = CANCELLED_NOTICE;
+      if (cancelling && rolledBack) cancelNotice = cancelledNotice();
+      if (rolledBack) restoreAttachments();
+      else dropPendingAttachments();
       pendingUser = null;
       live = null;
       onupdated();
@@ -587,7 +939,7 @@
     }
   }
 
-  /* M1.9 (audit D2/T2): after a cancelled or error terminal the message list
+  /* After a cancelled or error terminal the message list
    * must equal the server's, exactly as finalizeDone's refetch guarantees for
    * done — a client that loaded mid-generation holds the in-flight user
    * message as a sent row, and the rollback just deleted it server-side.
@@ -595,7 +947,7 @@
   async function resyncMessages(): Promise<void> {
     try {
       const detail = await api.conversations.get(id);
-      messages = detail.messages;
+      applyDetail(detail);
     } catch {
       /* Refetch failed (network blip): stale rows can linger until a reload
        * or the next completed send. */
@@ -608,22 +960,29 @@
   async function applyCancelled(refill: string | null, sentContent: string | null): Promise<void> {
     pendingUser = null;
     live = null;
+    restoreAttachments();
     const value = refill ?? sentContent ?? "";
     if (value !== "") {
       draft = draft.trim() === "" ? value : `${value}\n${draft}`;
     }
-    cancelNotice = CANCELLED_NOTICE;
+    cancelNotice = cancelledNotice();
     await resyncMessages();
     onupdated();
   }
 
+  function cancelledNotice(): string {
+    return generatingKind === "compaction" ? COMPACTION_CANCELLED_NOTICE : CANCELLED_NOTICE;
+  }
+
   async function finalizeDone(event: Extract<StreamEvent, { type: "done" }>): Promise<void> {
+    const notices = live === null ? [] : [...live.notices];
     try {
       const detail = await api.conversations.get(id);
-      messages = detail.messages;
+      applyDetail(detail);
       for (let i = detail.messages.length - 1; i >= 0; i--) {
         if (detail.messages[i].role === "assistant") {
           finishReasons[detail.messages[i].id] = event.finish_reason;
+          if (notices.length > 0) turnNotices[detail.messages[i].id] = notices;
           break;
         }
       }
@@ -631,6 +990,9 @@
       /* Refetch failed right after a finished stream: keep the result visible
        * with local rows; real ids arrive on the next reload. */
       const now = new Date().toISOString();
+      /* The level as the row would store it: the sent one resolved against
+       * the row (a null send means the default). */
+      const level = resolveLevel(reasoning, lastSendSnapshot?.reasoning_level);
       if (pendingUser !== null) {
         messages.push({
           id: `local-user-${Date.now()}`,
@@ -638,8 +1000,10 @@
           content: pendingUser,
           reasoning: null,
           reasoning_enabled: false,
-          streamed: lastSendToggles?.stream ?? true,
+          reasoning_level: level,
+          streamed: lastSendSnapshot?.stream ?? true,
           long_response: false,
+          attachments: pendingShown,
           created_at: now,
         });
       }
@@ -649,14 +1013,19 @@
         role: "assistant",
         content: event.content,
         reasoning: event.reasoning,
-        reasoning_enabled: lastSendToggles?.reasoning ?? event.reasoning !== null,
-        streamed: lastSendToggles?.stream ?? true,
-        long_response: lastSendToggles?.long_response ?? false,
+        /* Written server-side as "a trace was received" since M3.5. */
+        reasoning_enabled: event.reasoning !== null && event.reasoning !== "",
+        reasoning_level: level,
+        streamed: lastSendSnapshot?.stream ?? true,
+        long_response: false,
+        attachments: [],
         created_at: now,
       });
       finishReasons[localId] = event.finish_reason;
+      if (notices.length > 0) turnNotices[localId] = notices;
     }
     pendingUser = null;
+    dropPendingAttachments();
     live = null;
     if (composerDisabled) availability = { available: true, reason: null };
     onupdated();
@@ -664,7 +1033,7 @@
 
   /* Error frame: the server already rolled back and persisted the draft —
    * the partial vanishes, the composer refills, the notice names the error,
-   * and the message list resyncs (audit D2 — the rolled-back user message
+   * and the message list resyncs (the rolled-back user message
    * may be sitting in it as a sent row). */
   async function handleErrorEvent(
     event: Extract<StreamEvent, { type: "error" }>,
@@ -672,11 +1041,22 @@
   ): Promise<void> {
     pendingUser = null;
     live = null;
+    if (event.error === "attachment_unavailable") {
+      /* The in-task claim lost a race to a concurrent send: dead ids, same
+       * treatment as the pre-stream 404 in sendContent. */
+      dropPendingAttachments();
+    } else {
+      restoreAttachments();
+    }
     const refill = event.draft ?? sentContent ?? "";
     if (refill !== "") {
       draft = draft.trim() === "" ? refill : `${refill}\n${draft}`;
     }
-    sendError = describeStreamError(event);
+    /* Same vocabulary as a send failure, named for what actually failed. */
+    sendError =
+      generatingKind === "compaction"
+        ? describeStreamError(event).replace(/^Send failed/, "Compaction failed")
+        : describeStreamError(event);
     const reason = unavailableReasonFromStreamError(event);
     if (reason !== null) {
       availability = { available: false, reason };
@@ -686,14 +1066,99 @@
     await resyncMessages();
   }
 
+  /* A rolled-back send (cancelled, error, pre-stream failure) returns its
+   * attachments along with the text: the server unlinked them (message_id
+   * back to NULL) but kept the files, so the same ids are valid to re-send
+   * until the 24h janitor runs. Uploads with metadata go back into the
+   * composer; ids-only stubs (a new chat's first send) become
+   * `carriedStubs`, shown beside the composer and sent with the next
+   * message. The one exception — a refusal naming a dead id — drops instead
+   * (see sendContent / handleErrorEvent). */
+  function restoreAttachments(): void {
+    const back = pendingShown.filter((item) => !attachments.some((kept) => kept.id === item.id));
+    if (back.length > 0) attachments = [...back, ...attachments];
+    const stubs = pendingStubs.filter((stubId) => !carriedStubs.includes(stubId));
+    if (stubs.length > 0) carriedStubs = [...stubs, ...carriedStubs];
+    pendingShown = [];
+    pendingStubs = [];
+  }
+
+  /* The send landed: the attachments now belong to a persisted message. */
+  function dropPendingAttachments(): void {
+    pendingShown = [];
+    pendingStubs = [];
+  }
+
+  function dismissLiveNotice(index: number): void {
+    if (live !== null) live.notices = live.notices.filter((_, i) => i !== index);
+  }
+
+  function dismissTurnNotice(messageId: string, index: number): void {
+    turnNotices[messageId] = (turnNotices[messageId] ?? []).filter((_, i) => i !== index);
+  }
+
   function messageMeta(message: Message): string {
     const parts = [localTimeLabel(message.created_at)];
+    const count = message.attachments.length;
+    if (count > 0) parts.push(count === 1 ? "1 attachment" : `${count} attachments`);
     if (message.role === "assistant") {
       parts.push(message.streamed ? "streamed" : "non-streaming");
-      if (message.reasoning_enabled) parts.push("reasoning on");
+      /* The level for switch/dial rows, nothing for a `none` row, the
+       * M1 boolean for a pre-M3.5 row (reasoningControl.ts). */
+      const level = reasoningMetaLabel(message, reasoning);
+      if (level !== null) parts.push(level);
       if (message.long_response) parts.push("longer responses allowed");
     }
     return parts.join(" · ");
+  }
+
+  /* Date separators: above the first message, and above each message
+   * that begins a new LOCAL day relative to the one before it. */
+  function startsNewDay(index: number): boolean {
+    if (index === 0) return true;
+    return !isSameLocalDay(messages[index - 1].created_at, messages[index].created_at);
+  }
+
+  /* Tap-to-reveal: hover shows a message's meta via `title`, which
+   * touch cannot reach, so a TAP on a bubble toggles the same line beneath
+   * it. Gated on the pointer type of the last pointerdown: a mouse click
+   * keeps its meaning (selecting, following a link) and never toggles. A
+   * tap that lands on a control, or that ends with text selected, is left
+   * alone as well. Delegated from the column — one handler, the bubbles
+   * carry data-message-id. */
+  function onPointerDown(event: PointerEvent): void {
+    lastPointerTouch = event.pointerType === "touch" || event.pointerType === "pen";
+  }
+
+  function onTranscriptClick(event: MouseEvent): void {
+    if (!lastPointerTouch) return;
+    const target = event.target as Element | null;
+    if (target === null) return;
+    if (target.closest("a, button, input, select, textarea, summary") !== null) return;
+    const bubble = target.closest<HTMLElement>("[data-message-id]");
+    if (bubble === null) return;
+    if ((window.getSelection?.()?.toString() ?? "") !== "") return;
+    const id = bubble.dataset.messageId ?? null;
+    revealedId = revealedId === id ? null : id;
+  }
+
+  /* Whole-message copy: the RAW markdown as stored, not the rendered
+   * text — pasting it elsewhere keeps the formatting. */
+  async function copyMessage(message: Message): Promise<void> {
+    const outcome = await copyText(message.content);
+    if (disposed) return;
+    copyStatus = { id: message.id, outcome };
+    if (copyTimer !== null) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copyStatus = null;
+      copyTimer = null;
+    }, COPIED_MS);
+  }
+
+  function copyLabel(id: string): string {
+    return copyStatus !== null && copyStatus.id === id
+      ? COPY_LABEL[copyStatus.outcome]
+      : COPY_LABEL.idle;
   }
 
   function onScroll() {
@@ -709,7 +1174,7 @@
     atBottom = true;
   }
 
-  /* Turn navigation (M1.5): smooth-scroll between USER-message boundaries —
+  /* Turn navigation: smooth-scroll between USER-message boundaries —
    * each user message starts a turn. The optimistic pending bubble counts
    * (same class), so mid-generation navigation works too. */
   function jumpTurn(direction: -1 | 1): void {
@@ -746,7 +1211,7 @@
   }
 
   /* mm:ss elapsed on the generating indicator, ticking once a second.
-   * serverNow() so the tick side shares the anchor's clock (audit D9). */
+   * serverNow() so the tick side shares the anchor's clock. */
   $effect(() => {
     if (!generating) return;
     nowTick = serverNow();
@@ -761,30 +1226,14 @@
   });
 
   /* The open-code-fence tail streams through StreamCode (append-only DOM —
-   * horizontal scroll survives); anything else re-renders as markdown with
-   * scrollLeft measured/restored around it. */
+   * horizontal scroll survives); any other tail renders through Markdown's
+   * live mode, which patches the sanitized HTML into the existing DOM
+   * (morph.ts) instead of swapping it, so a <pre> or table nested in a list
+   * item or blockquote keeps its node — and with it the user's horizontal
+   * scroll and an in-progress drag/wheel/touch gesture — across chunks.
+   * The M1.5 scrollLeft save/restore that stood here only put the position
+   * back on a replacement node, which killed the gesture. */
   const tailFence = $derived(live === null ? null : openFenceTail(live.tail));
-
-  $effect.pre(() => {
-    void live?.tail;
-    const el = tailEl;
-    tailScrollLefts = el
-      ? Array.from(el.querySelectorAll<HTMLElement>("pre, table")).map((node) => node.scrollLeft)
-      : [];
-  });
-
-  $effect(() => {
-    void live?.tail;
-    const el = tailEl;
-    if (!el) return;
-    const nodes = Array.from(el.querySelectorAll<HTMLElement>("pre, table"));
-    for (let i = 0; i < nodes.length; i++) {
-      const saved = tailScrollLefts[i];
-      if (saved !== undefined && saved > 0 && nodes[i].scrollLeft !== saved) {
-        nodes[i].scrollLeft = saved;
-      }
-    }
-  });
 
   /* Pinned-bottom autoscroll: follow growth only while at the bottom; a user
    * scroll-up detaches it (atBottom flips false) until they return or jump. */
@@ -799,41 +1248,136 @@
   });
 </script>
 
+{#snippet turnNotice(text: string, dismiss: () => void)}
+  <!-- A per-turn advisory (the model could not be sent this turn's images,
+       for instance): quiet, above the reply it applies to. -->
+  <div class="turn-notice" role="status">
+    <span>{text}</span>
+    <button class="dismiss" aria-label="Dismiss notice" onclick={dismiss}>×</button>
+  </div>
+{/snippet}
+
 <div class="chat">
   {#if loadError}
     <p class="hint error">{loadError}</p>
   {:else if !loaded}
     <p class="hint">Loading…</p>
   {:else}
+    {#if systemPrompt !== null}
+      <!-- M4: the pinned prompt opens in a dialog from here, above the
+           transcript's scroll container — the M3 strip expanded in place
+           and scrolled the reader to the top. -->
+      <div class="column chat-head">
+        <button
+          type="button"
+          class="sys-prompt"
+          title="View the system prompt"
+          onclick={() => (promptOpen = true)}
+        >
+          {systemPromptLabel(systemPromptName)}
+        </button>
+      </div>
+    {/if}
     <div class="scroll-wrap">
       <div class="scroll" bind:this={scroller} onscroll={onScroll}>
-        <div class="column messages">
-          {#each messages as message (message.id)}
+        <!-- The click/pointerdown pair is the touch-only tap-to-reveal
+             (onTranscriptClick); it adds nothing a keyboard user lacks — the
+             same meta is the bubbles' title, and every control inside keeps
+             its own semantics. -->
+        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+        <div class="column messages" onpointerdown={onPointerDown} onclick={onTranscriptClick}>
+          {#each messages as message, index (message.id)}
+            {#if startsNewDay(index)}
+              <div class="day-sep" role="separator">
+                <span>{separatorLabel(message.created_at)}</span>
+              </div>
+            {/if}
             {#if message.role === "user"}
-              <div class="user-msg" title={messageMeta(message)}>
-                {message.content}
+              <div class="user-msg" data-message-id={message.id} title={messageMeta(message)}>
+                {#if message.attachments.length > 0}
+                  <AttachmentList attachments={message.attachments} />
+                {/if}
+                {#if message.content !== ""}
+                  <div class="user-text">{message.content}</div>
+                {/if}
+                {#if revealedId === message.id}
+                  <div class="stamp">{messageMeta(message)}</div>
+                {/if}
               </div>
             {:else}
-              <div class="assistant-msg" title={messageMeta(message)}>
+              <div class="assistant-msg" data-message-id={message.id} title={messageMeta(message)}>
+                {#each turnNotices[message.id] ?? [] as text, index (index)}
+                  {@render turnNotice(text, () => dismissTurnNotice(message.id, index))}
+                {/each}
                 {#if message.reasoning != null && message.reasoning !== ""}
                   <Reasoning text={message.reasoning} />
                 {/if}
                 <Markdown source={message.content} />
                 {#if finishReasons[message.id] === "length"}
-                  <div class="truncated">
-                    Cut off at the length limit — try <em>Allow longer responses</em> and ask to
-                    continue.
+                  <!-- One cap since M5.2, reserved whole by the gate, so the cut really
+                       was at the model's configured maximum — nothing to suggest. -->
+                  <div class="truncated">Cut off at the maximum response length — ask to continue.</div>
+                {/if}
+                {#if message.content !== "" || revealedId === message.id}
+                  <div class="msg-tools">
+                    {#if message.content !== ""}
+                      <button
+                        type="button"
+                        class="tool"
+                        class:done={copyStatus !== null && copyStatus.id === message.id}
+                        aria-label="Copy message"
+                        onclick={() => void copyMessage(message)}
+                      >
+                        {copyLabel(message.id)}
+                      </button>
+                    {/if}
+                    {#if revealedId === message.id}
+                      <span class="stamp">{messageMeta(message)}</span>
+                    {/if}
                   </div>
                 {/if}
               </div>
             {/if}
+            {#if summary !== null && message.id === summary.upto_message_id}
+              <!-- M4: the compaction seam — everything above goes upstream as
+                   the summary block, everything below verbatim. -->
+              <div class="seam" role="separator" aria-label="Compacted here">
+                <span class="seam-label">✂ compacted here</span>
+                <button type="button" class="view-summary" onclick={() => (summaryOpen = true)}>
+                  ▸ view summary
+                </button>
+              </div>
+            {/if}
           {/each}
           {#if pendingUser !== null}
-            <div class="user-msg">{pendingUser}</div>
+            <div class="user-msg">
+              {#if pendingShown.length > 0}
+                <AttachmentList attachments={pendingShown} />
+              {/if}
+              {#if pendingStubs.length > 0}
+                <!-- Ids only (a new chat's first send): kind and name arrive
+                     with the refetch on done. -->
+                <div class="stubs">
+                  {#each pendingStubs as stubId (stubId)}
+                    <span class="stub">
+                      <button type="button" class="open" onclick={() => (stubViewing = stubId)}>
+                        <Icon name="paperclip" /> Attachment
+                      </button>
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+              {#if pendingUser !== ""}
+                <div class="user-text">{pendingUser}</div>
+              {/if}
+            </div>
           {/if}
-          {#if live !== null && (live.reasoning !== "" || live.content !== "")}
+          {#if live !== null && (live.notices.length > 0 || (live.reasoningShown && live.reasoning !== "") || live.content !== "")}
             <div class="assistant-msg">
-              {#if live.reasoning !== ""}
+              {#each live.notices as text, index (index)}
+                {@render turnNotice(text, () => dismissLiveNotice(index))}
+              {/each}
+              {#if live.reasoningShown && live.reasoning !== ""}
                 <Reasoning
                   text={live.reasoning}
                   live={live.reasoningLive}
@@ -855,8 +1399,10 @@
                         <StreamCode code={tailFence.code} lang={tailFence.lang} />
                       </div>
                     {:else}
-                      <div class="stream-block" bind:this={tailEl}>
-                        <Markdown source={live.tail} />
+                      <!-- Non-fence tail (paragraph, list, table…): patched
+                           in place, so nested scrollables keep their node. -->
+                      <div class="stream-block">
+                        <Markdown source={live.tail} live />
                       </div>
                     {/if}
                   {/if}
@@ -865,8 +1411,19 @@
             </div>
           {/if}
           {#if generating}
-            <div class="generating" role="status" aria-label="Generating response">
+            <!-- M4: a compaction takes the same slot and shows on the same
+                 indicator and timer, named so nobody waits for a reply. -->
+            <div
+              class="generating"
+              role="status"
+              aria-label={generatingKind === "compaction"
+                ? "Compacting older messages"
+                : "Generating response"}
+            >
               <span class="spinner"></span>
+              {#if generatingKind === "compaction"}
+                <span class="compacting">Compacting…</span>
+              {/if}
               {#if elapsedLabel !== null}
                 <span class="elapsed">{elapsedLabel}</span>
               {/if}
@@ -875,7 +1432,7 @@
         </div>
       </div>
       {#if !atBottom}
-        <!-- Scroll-away-only turn-navigation cluster (M1.5): the M1 jump pill
+        <!-- Scroll-away-only turn-navigation cluster: the M1 jump pill
              grown into prev/next user-message boundaries + jump to latest.
              Alt+↑/↓ mirror the arrows. -->
         <div class="turn-nav">
@@ -919,29 +1476,133 @@
           </button>
         </div>
       {/if}
+      {#if staleNotice}
+        <!-- M3.5: the stored level no longer exists on the row; the composer
+             shows the default. Once per open, until dismissed. -->
+        <div class="notice quiet stale" role="status">
+          <span>{staleNotice}</span>
+          <button class="dismiss" aria-label="Dismiss" onclick={() => (staleNotice = null)}>
+            ×
+          </button>
+        </div>
+      {/if}
+      {#if overflowNotice}
+        <!-- M4: the fit check refused the send; Compact is the remedy, so it
+             sits on the notice (disabled with the meter's reason). -->
+        <div class="notice overflow" role="alert">
+          <span>{overflowNotice}</span>
+          <button
+            class="act"
+            disabled={compactBlocked !== null}
+            title={compactBlocked ?? "Compact older messages"}
+            onclick={() => void compactFromNotice()}
+          >
+            Compact
+          </button>
+          <button class="dismiss" aria-label="Dismiss" onclick={() => (overflowNotice = null)}>
+            ×
+          </button>
+        </div>
+      {/if}
+      {#if compactNotice}
+        <div class="notice quiet compact" role="status">
+          <span>{compactNotice}</span>
+          <button class="dismiss" aria-label="Dismiss" onclick={() => (compactNotice = null)}>
+            ×
+          </button>
+        </div>
+      {/if}
       {#if composerDisabled}
+        <!-- M4: the two actionable reasons read differently (a model that
+             is not listed is the one case the user may have to start),
+             Retry gives feedback while the probe runs, and is HIDDEN for a
+             disabled model — a re-probe provably cannot help there. -->
         <div class="banner" role="status">
           <span>
             {#if availability?.reason === "model_disabled"}
               <strong>{model}</strong> was disabled by an admin.
+            {:else if availability?.reason === "model_not_listed"}
+              <strong>{model}</strong> is currently unavailable: it is not listed on its endpoint —
+              it may need to be started.
             {:else}
-              <strong>{model}</strong> is currently unavailable.
+              <strong>{model}</strong> is currently unavailable: its endpoint is unreachable.
             {/if}
           </span>
-          <button class="retry" onclick={() => void check()}>Retry</button>
+          {#if availability?.reason !== "model_disabled"}
+            <button class="retry" disabled={checking} onclick={() => void check()}>
+              {checking ? "Checking…" : "Retry"}
+            </button>
+          {/if}
         </div>
+      {/if}
+      {#if carriedStubs.length > 0}
+        <!-- Handed back by a rollback with no metadata (a new chat's first
+             send): still unlinked server-side, sent with the next message. -->
+        <div class="stubs carried" role="group" aria-label="Attachments from your last send">
+          {#each carriedStubs as stubId (stubId)}
+            <span class="stub">
+              <button type="button" class="open" onclick={() => (stubViewing = stubId)}>
+                <Icon name="paperclip" /> Attachment
+              </button>
+              <button
+                type="button"
+                class="x"
+                aria-label="Remove attachment"
+                disabled={generating}
+                onclick={() => (carriedStubs = carriedStubs.filter((kept) => kept !== stubId))}
+                >×</button
+              >
+            </span>
+          {/each}
+          <span class="stub-note">go with your next message</span>
+        </div>
+      {/if}
+      {#if context !== null && hasReply}
+        <!-- M4: from the first reply on (before it nothing is counted and
+             nothing can be compacted); gone again with the model row. -->
+        <ContextMeter
+          {context}
+          draftChars={draft.length}
+          {attachmentTokens}
+          disabledReason={compactBlocked}
+          plan={compactPlan}
+          onCompact={() => void compact()}
+        />
       {/if}
       <Composer
         bind:value={draft}
         bind:toggles
+        bind:attachments
+        {reasoning}
+        bind:reasoningLevel
+        {uploadTarget}
+        {vision}
+        reservedSlots={carriedStubs.length}
         disabled={composerDisabled}
         busy={generating}
         {cancelling}
-        placeholder={generating ? "Generating…" : "Message"}
+        placeholder={generating
+          ? generatingKind === "compaction"
+            ? "Compacting…"
+            : "Generating…"
+          : "Message"}
         onsend={send}
         oncancel={cancel}
       />
     </div>
+    {#if summaryOpen && summary !== null}
+      <SummaryDialog {summary} onclose={() => (summaryOpen = false)} />
+    {/if}
+    {#if promptOpen && systemPrompt !== null}
+      <SystemPromptViewer
+        name={systemPromptName}
+        body={systemPrompt}
+        onclose={() => (promptOpen = false)}
+      />
+    {/if}
+    {#if stubViewing !== null}
+      <TextAttachmentViewer id={stubViewing} onclose={() => (stubViewing = null)} />
+    {/if}
   {/if}
 </div>
 
@@ -982,19 +1643,181 @@
     padding-bottom: 1rem;
   }
 
+  /* The header row above the transcript, holding the system-prompt
+   * button; it does not scroll with the messages. */
+  .chat-head {
+    display: flex;
+    padding-top: 0.6rem;
+  }
+
+  .sys-prompt {
+    display: inline-block;
+    max-width: 100%;
+    min-width: 0;
+    background: var(--accent-tint);
+    color: var(--accent-text);
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 0.15rem 0.65rem;
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sys-prompt:hover {
+    border-color: var(--accent);
+  }
+
+  /* A column so attachments stack above the text; pre-wrap lives on the
+   * text child only, so template whitespace between the two cannot render. */
   .user-msg {
     align-self: flex-end;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
     max-width: 85%;
     background: var(--accent-tint);
     border-radius: 14px 14px 4px 14px;
     padding: 0.55rem 0.85rem;
-    white-space: pre-wrap;
     overflow-wrap: break-word;
+  }
+
+  .user-text {
+    white-space: pre-wrap;
+  }
+
+  .stubs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .stub {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.25rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-elev);
+    color: var(--fg-dim);
+    font-size: 0.8rem;
+  }
+
+  .stubs.carried {
+    align-items: center;
+    margin-bottom: 0.6rem;
+  }
+
+  /* The stub's label is the viewer's opener. */
+  .stub .open {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    background: none;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .stub .open:hover {
+    color: var(--fg);
+  }
+
+  .stub .x {
+    background: none;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    font-size: 0.95rem;
+    line-height: 1;
+    padding: 0 0 0 0.15rem;
+    cursor: pointer;
+  }
+
+  .stub-note {
+    font-size: 0.8rem;
+    color: var(--fg-dim);
   }
 
   .assistant-msg {
     align-self: stretch;
     min-width: 0;
+  }
+
+  .day-sep {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    color: var(--fg-dim);
+    font-size: 0.75rem;
+    user-select: none;
+  }
+
+  .day-sep::before,
+  .day-sep::after {
+    content: "";
+    flex: 1;
+    border-top: 1px solid var(--border);
+  }
+
+  .stamp {
+    font-size: 0.75rem;
+    color: var(--fg-dim);
+  }
+
+  .user-msg .stamp {
+    align-self: flex-end;
+  }
+
+  .msg-tools {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.4rem;
+  }
+
+  .tool {
+    background: none;
+    color: var(--fg-dim);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.15rem 0.5rem;
+    font: inherit;
+    font-size: 0.75rem;
+    line-height: 1.3;
+    cursor: pointer;
+  }
+
+  .tool:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .tool.done {
+    color: var(--accent-text);
+    border-color: var(--accent);
+  }
+
+  /* Hover devices: the copy button appears with the message; touch has no
+   * hover, so it stays visible there. */
+  @media (hover: hover) {
+    .tool {
+      opacity: 0;
+      transition: opacity 0.15s ease;
+    }
+
+    .assistant-msg:hover .tool,
+    .tool:focus-visible,
+    .tool.done {
+      opacity: 1;
+    }
   }
 
   /* Approximates paragraph rhythm between independently rendered blocks;
@@ -1100,6 +1923,23 @@
     border-color: var(--border);
   }
 
+  .turn-notice {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    background: var(--bg-elev);
+    color: var(--fg-dim);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.35rem 0.6rem;
+    margin-bottom: 0.6rem;
+    font-size: 0.85rem;
+  }
+
+  .turn-notice span {
+    flex: 1;
+  }
+
   .dismiss {
     background: none;
     border: 0;
@@ -1139,6 +1979,66 @@
     cursor: pointer;
   }
 
+  .retry:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+
+  /* The overflow notice's action, in the notice's own colours. */
+  .notice .act {
+    background: none;
+    color: inherit;
+    border: 1px solid currentcolor;
+    border-radius: 6px;
+    padding: 0.15rem 0.6rem;
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .notice .act:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+
+  .compacting {
+    font-size: 0.85rem;
+    color: var(--fg-dim);
+  }
+
+  /* The compaction seam: ruled like the day separators, dashed to read
+   * as a cut, with the summary viewer's opener inline. */
+  .seam {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    color: var(--fg-dim);
+    font-size: 0.75rem;
+    user-select: none;
+  }
+
+  .seam::before,
+  .seam::after {
+    content: "";
+    flex: 1;
+    border-top: 1px dashed var(--border);
+  }
+
+  .view-summary {
+    background: none;
+    border: 0;
+    color: var(--accent-text);
+    font: inherit;
+    font-size: 0.75rem;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .view-summary:hover {
+    text-decoration: underline;
+  }
+
   .hint {
     margin: 2rem auto;
     color: var(--fg-dim);
@@ -1147,5 +2047,25 @@
 
   .error {
     color: var(--danger);
+  }
+
+  /* Phones: tighter gutters, wider bubbles, the nav cluster off the thumb. */
+  @media (max-width: 760px) {
+    .column {
+      padding: 0 0.75rem;
+    }
+
+    .messages {
+      gap: 0.85rem;
+    }
+
+    .user-msg {
+      max-width: 92%;
+    }
+
+    .turn-nav {
+      bottom: 0.5rem;
+      right: 0.5rem;
+    }
   }
 </style>
