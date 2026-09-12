@@ -16,6 +16,7 @@ one-click job). Every model payload carries the DERIVED ``verified`` badge
 nothing is stored for it.
 """
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
@@ -28,8 +29,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from bungalow import reasoning, upstream
 from bungalow.contextprobe import PROGRESS_KEY_SUFFIX, measure_context
-from bungalow.db import DbConnection
+from bungalow.db import DbConnection, connect, db_path
 from bungalow.identity import AdminUser
+from bungalow.log import logger
 
 # One definition of the prompt write shape and its bounds — the user routes,
 # the conversation snapshot and the preset routes here must agree on them.
@@ -367,11 +369,13 @@ async def update_endpoint(
 @router.delete("/endpoints/{endpoint_id}", status_code=204)
 async def delete_endpoint(
     endpoint_id: str,
+    request: Request,
     identity: AdminUser,
     db: DbConnection,
 ) -> None:
     """Delete an endpoint; its model_settings rows, wizard runs and context
-    probes cascade.
+    probes cascade, and a context probe running against it is stopped (its
+    request closed, nothing stored — the row it would land in is gone).
     409 while conversations still reference it (their pin must keep
     resolving)."""
     await _endpoint_row(db, endpoint_id)
@@ -382,6 +386,9 @@ async def delete_endpoint(
         raise HTTPException(
             status_code=409, detail="conversations still reference this endpoint"
         ) from None
+    for key, run in list(request.app.state.probe_runs.items()):
+        if key[0] == endpoint_id:
+            run["cancel"].set()
 
 
 # ``{model:path}`` on the per-model routes: engines list HF-style ids
@@ -669,7 +676,7 @@ async def model_wizard_progress(
     return {**state, "steps": list(steps or []), "run": run}
 
 
-@router.post("/endpoints/{endpoint_id}/models/{model:path}/measure-context")
+@router.post("/endpoints/{endpoint_id}/models/{model:path}/measure-context", status_code=202)
 async def measure_model_context(
     endpoint_id: str,
     model: str,
@@ -677,21 +684,21 @@ async def measure_model_context(
     identity: AdminUser,
     db: DbConnection,
 ) -> dict[str, Any]:
-    """The M4 opt-in context-length probe: run ``bungalow.contextprobe``
-    against the model and return its result (``{proposed_context_length,
-    source, inconclusive, largest_accepted, engine_hint, note, steps}``) for the
-    admin to confirm into the form. Its own button, never a wizard step: it
-    puts a full-window prompt through the engine. M5.7: the result is
-    persisted in ``context_probes`` with its ``ran_at`` (which the response
-    carries too), a re-run replacing the previous one, so it outlives the
-    page; ``model_settings`` is still never written. 404 for an unknown endpoint,
-    422 for an empty model id, 409 ``{"error": "already_running"}`` while a
+    """Start the opt-in context-length probe (``bungalow.contextprobe``) as
+    a run the SERVER owns, and answer 202 ``{running: true, started_at}`` at
+    once: the page polls the GET twin for the steps as they land and for the
+    result, which is persisted in ``context_probes`` with its ``ran_at`` (a
+    re-run replacing the previous one); ``model_settings`` is never written.
+    The run has no time bound of its own — a full-window prefill is minutes
+    on a slow model — and is stopped by ``POST …/measure-context/cancel``,
+    which keeps what was measured so far. Its own button, never a wizard step: it puts a
+    full-window prompt through the engine. 404 for an unknown endpoint, 422
+    for an empty model id, 409 ``{"error": "already_running"}`` while a
     wizard run or another probe is in flight for the same model (both park
     in ``app.state.wizard_progress``; the probe under a suffixed key the
-    progress GET does not read). Otherwise 200: upstream misbehaviour lands
-    in ``steps``. Bodyless; the client still sends ``Content-Type:
-    application/json`` (the CSRF rule). Runs up to 20 minutes on a slow
-    model — the probe's own bounds are the only ones."""
+    progress GET does not read, its value the live ``{steps, current}``).
+    Bodyless; the client still sends ``Content-Type: application/json`` (the
+    CSRF rule)."""
     if not model:
         raise HTTPException(status_code=422, detail="model id required")
     endpoint = await _endpoint_row(db, endpoint_id)
@@ -700,25 +707,100 @@ async def measure_model_context(
         (endpoint_id, model),
     )
     row = await cursor.fetchone()
-    progress: dict[tuple[str, ...], Any] = request.app.state.wizard_progress
-    started_at: dict[tuple[str, ...], str] = request.app.state.run_started_at
+    app = request.app
+    progress: dict[tuple[str, ...], Any] = app.state.wizard_progress
+    started_at: dict[tuple[str, ...], str] = app.state.run_started_at
     key = _claim_in_flight(progress, started_at, endpoint_id, model, PROGRESS_KEY_SUFFIX)
+    progress[key] = {"steps": [], "current": None}
+    cancel = asyncio.Event()
+    task = asyncio.create_task(
+        _run_context_probe(app, key, dict(endpoint), model, dict(row) if row else None, cancel)
+    )
+    app.state.probe_runs[key] = {"task": task, "cancel": cancel}
+    return {"running": True, "started_at": started_at[key]}
+
+
+async def _run_context_probe(
+    app: Any,
+    key: tuple[str, ...],
+    endpoint: dict[str, Any],
+    model: str,
+    row: dict[str, Any] | None,
+    cancel: asyncio.Event,
+) -> None:
+    """The probe's task: run, store on its OWN connection (the request that
+    started it is long gone), then release the claim — after the store, so a
+    poll never reads the previous result as this run's. A failure inside
+    stores nothing and still releases; the page reads the run as ended
+    without a result."""
+    progress: dict[tuple[str, ...], Any] = app.state.wizard_progress
+    started_at: dict[tuple[str, ...], str] = app.state.run_started_at
+    endpoint_id, _model, _suffix = key
+
+    def publish(steps: list[dict[str, Any]], current: int | None) -> None:
+        progress[key] = {
+            "steps": steps,
+            "current": None if current is None else {"tokens": current, "since": _now()},
+        }
+
     try:
         result = await measure_context(
-            dict(endpoint),
-            model,
-            dict(row) if row else None,
-            client=request.app.state.http,
+            endpoint, model, row, client=app.state.http, cancel=cancel, on_step=publish
         )
         result = {"ran_at": _now(), **result}
-        cursor = await db.execute("SELECT 1 FROM endpoints WHERE id = ?", (endpoint_id,))
-        if await cursor.fetchone() is not None:
-            await store_context_probe(db, endpoint_id, model, result["ran_at"], result)
-            await db.commit()
-        return result
+        conn = await connect(db_path(app.state.settings.data_dir))
+        try:
+            cursor = await conn.execute("SELECT 1 FROM endpoints WHERE id = ?", (endpoint_id,))
+            if await cursor.fetchone() is not None:
+                try:
+                    await store_context_probe(conn, endpoint_id, model, result["ran_at"], result)
+                    await conn.commit()
+                except aiosqlite.IntegrityError:
+                    # The endpoint went between the check and the insert: the
+                    # row would have cascaded away anyway.
+                    logger.info("context probe result dropped: endpoint deleted mid-run")
+        finally:
+            await conn.close()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — a background task has nobody to raise to
+        logger.error("context probe run failed: %s", type(exc).__name__)
     finally:
         # Released after the store, like the wizard's (see there).
         _release_in_flight(progress, started_at, key)
+        app.state.probe_runs.pop(key, None)
+
+
+@router.post("/endpoints/{endpoint_id}/models/{model:path}/measure-context/cancel", status_code=202)
+async def cancel_model_context_probe(
+    endpoint_id: str,
+    model: str,
+    request: Request,
+    identity: AdminUser,
+    db: DbConnection,
+) -> dict[str, Any]:
+    """Stop the probe in flight for this model: the request being prefilled
+    is closed (the engine releases its slot), the run records a ``cancelled``
+    step and lands with the largest size accepted so far, marked stopped
+    early — the page's poll reads that landing like any other. 202
+    ``{cancelling: true}``; 404 for an unknown endpoint, 404 ``{"error":
+    "not_running"}`` when nothing is in flight, 422 for an empty model id.
+    Bodyless with the JSON content type, like the start. A POST on a
+    sub-path rather than a DELETE on the probe's own: the settings row's
+    ``DELETE …/models/{model:path}`` is greedy and registered first, so a
+    DELETE ending in ``/measure-context`` would delete a row named that.
+    Also the way out of a wedged engine, which used to hold the claim (409
+    on every re-run) until a restart."""
+    if not model:
+        raise HTTPException(status_code=422, detail="model id required")
+    # The run first, the endpoint second: a run whose endpoint was deleted
+    # under it must still be stoppable (deletion stops it too, belt and braces).
+    run = request.app.state.probe_runs.get((endpoint_id, model, PROGRESS_KEY_SUFFIX))
+    if run is None:
+        await _endpoint_row(db, endpoint_id)
+        raise HTTPException(status_code=404, detail={"error": "not_running"})
+    run["cancel"].set()
+    return {"cancelling": True}
 
 
 @router.get("/endpoints/{endpoint_id}/models/{model:path}/measure-context")
@@ -729,21 +811,27 @@ async def model_context_probe(
     identity: AdminUser,
     db: DbConnection,
 ) -> dict[str, Any]:
-    """M5.7: the probe's state for a page that left and came back —
-    ``{running, started_at, result}``: ``result`` is the STORED result (the
-    POST's shape, ``ran_at`` included) when nothing is in flight, None while
-    running or when the model was never probed. 404 on an unknown endpoint."""
+    """The probe's state for the page that started it and for one that left
+    and came back — ``{running, started_at, progress, result}``: while
+    running, ``progress`` is the live ``{steps, current: {tokens, since} |
+    null}`` and ``result`` None; otherwise ``result`` is the STORED result
+    (``ran_at`` included) or None when the model was never probed, and
+    ``progress`` None. 404 on an unknown endpoint."""
     if not model:
         raise HTTPException(status_code=422, detail="model id required")
     await _endpoint_row(db, endpoint_id)
     key = (endpoint_id, model, PROGRESS_KEY_SUFFIX)
     state = _in_flight(request.app.state.wizard_progress, request.app.state.run_started_at, key)
     result: dict[str, Any] | None = None
-    if not state["running"]:
+    progress: dict[str, Any] | None = None
+    if state["running"]:
+        live = request.app.state.wizard_progress.get(key)
+        progress = live if isinstance(live, dict) else {"steps": [], "current": None}
+    else:
         stored = await _stored_probe(db, endpoint_id, model)
         if stored is not None:
             result = json.loads(stored["result"])
-    return {**state, "result": result}
+    return {**state, "progress": progress, "result": result}
 
 
 @router.get("/reasoning-presets")

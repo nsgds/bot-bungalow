@@ -1,27 +1,50 @@
 """The opt-in context-length probe: measures how large a prompt a model
-accepts and PROPOSES ``context_length``.
+accepts AND recalls, and PROPOSES ``context_length``.
 
 Never part of a wizard run — it is the one measurement that puts a
-full-window prompt through a shared GPU, so it runs on its own button. A
-DESCENDING search: nominal sizes from ``PROBE_START_TOKENS`` halving down to
-``PROBE_FLOOR_TOKENS`` until a request is accepted, then one bisection pass
-between the last rejection and the first acceptance. Rejections are nearly
-free (an engine counts tokens and refuses before any GPU work); the cost is
-the single first accepted prefill.
+full-window prompt through a shared GPU, so it runs on its own button. Two
+phases. A DESCENT: nominal sizes from ``PROBE_START_TOKENS`` halving down to
+``PROBE_FLOOR_TOKENS`` until one is accepted. Then a CLIMB back toward the
+last size known too large: bisection, where every rejection (free — an
+engine counts tokens and refuses before any GPU work) narrows the bracket
+from above, and the next reply the engine actually PROCESSED ends the run —
+accepted, it is the proposal; without the needle, recall ends between the
+two sizes and the earlier acceptance stands. So a run costs the first
+accepted prefill plus at most one more in the climb — a reply without the
+needle during the descent is a prefill too (an engine that drops the
+prompt's head, a recall that ends before the window) — and lands within
+about a sixty-fourth of the smaller of the engine's limit and the model's
+recall.
 
-Two rules from the wizard's "accepted is not honoured" idiom:
+Only a v1 endpoint is assumed: ``/v1/chat/completions`` streams, a 4xx is a
+refusal, and ``usage.prompt_tokens`` is the engine's count when it arrives.
+Nothing is read from an error's wording — an engine that names its window
+in a rejection is not relied on (it once was; the number it names is the
+engine's limit, which a model can stop recalling well before, and the
+recall-safe size is what ``context_length`` should hold).
+
+Rules from the wizard's "accepted is not honoured" idiom:
 
 - every prompt opens with a NEEDLE the reply must echo (case-folded — a
   sentence-cased echo still honours the prompt) — an engine that silently
   drops the prompt's head answers 200 to the very first probe and would
   otherwise be measured at a million tokens; a reply that FINISHED without
-  the needle is ``truncated``, counted as too large for the search and
-  flagged, while one that ran out of the probe's own output cap
-  (``finish_reason: length`` — a model still thinking) is evidence about
-  nothing and stops the run instead;
-- a timeout says nothing about size: the probe's own bound
-  (``PROBE_REQUEST_TIMEOUT_S``), an httpx timeout or a router's 504 stops the
-  run as ``inconclusive`` rather than reading as "too large".
+  the needle is ``truncated``, counted as too large, while one that ran out
+  of the probe's own output cap (``finish_reason: length`` — a model still
+  thinking) is evidence about nothing and stops the run instead;
+- a timeout says nothing about size: an httpx timeout or a router's 504
+  stops the run — but the largest size accepted so far is still proposed,
+  marked stopped early.
+
+There is NO time bound of the probe's own after the response headers: like
+a generation, the elapsed clock and Cancel are the timeout (a full-window
+prefill on a slow dense model is minutes, and a bound that fires at 90 %
+of one — measured — throws that prefill away). The shared client's connect
+timeout still applies, so a dead host fails fast. ``cancel`` (an
+``asyncio.Event``) closes the in-flight request — the engine releases its
+slot on the disconnect — records a ``cancelled`` step and ends the run
+with what was measured so far. ``on_step`` publishes the steps as they
+land and the size in flight, so a page can list them live.
 
 Every probe goes out with reasoning OFF where the row has an off level and
 plain otherwise: the window is a property of the engine, not of the level,
@@ -36,11 +59,11 @@ route hands the result to the admin to confirm into the form.
 Result shape::
 
     {"proposed_context_length": int | None,
-     "source": "usage" | "estimate" | "engine" | None,
+     "source": "usage" | "estimate" | None,
+     "inconclusive": bool,             # nothing was accepted
+     "stopped_early": bool,            # cancelled / timed out / errored before the search ended
+     "largest_accepted": int | None,   # nominal size of the largest accepted probe
      "note": str | None,               # a caveat beside the proposal, when one applies
-     "inconclusive": bool,
-     "largest_accepted": int | None,     # nominal size of the largest accepted probe
-     "engine_hint": int | None,          # a window an error body named, when one did
      "steps": [{"tokens": int, "outcome": Outcome, "detail": str,
                 "seconds": float, "prompt_tokens": int | None}, ...]}
 
@@ -50,7 +73,6 @@ the endpoint id, the model, durations and outcome counts.
 """
 
 import asyncio
-import re
 import secrets
 import string
 import time
@@ -70,7 +92,9 @@ from bungalow.upstream import (
 )
 from bungalow.wizard import excerpt, usage_counts
 
-Outcome = Literal["accepted", "rejected", "truncated", "timed out", "error"]
+Outcome = Literal["accepted", "rejected", "truncated", "timed out", "error", "cancelled"]
+# The three outcomes the search learns from; the rest stop it.
+Verdict = Literal["accepted", "rejected", "truncated"]
 
 PROBE_START_TOKENS = 2**20
 PROBE_FLOOR_TOKENS = 1024
@@ -80,15 +104,13 @@ PROBE_FLOOR_TOKENS = 1024
 PROBE_OUTPUT_CAP = 1024
 # The level to probe at when the row has one (``reasoning.SWITCH_LEVELS``).
 OFF_LEVEL = "off"
-# Per probe: a full-window prefill on a slow local model runs minutes, so the
-# wizard's 120 s would report a healthy engine as timed out.
-PROBE_REQUEST_TIMEOUT_S = 600.0
-PROBE_RUN_TIMEOUT_S = 1200.0
-BISECTION_MAX_STEPS = 6
-# Bisection stops once the bracket is this narrow (or 1/64 of the accepted
+# The climb's safety net: rejections are near-free, so the bracket normally
+# closes on resolution (below) long before this.
+CLIMB_MAX_STEPS = 8
+# The climb stops once the bracket is this narrow (or 1/64 of the accepted
 # size, whichever is larger): the proposal comes from usage, not the bracket.
-BISECTION_MIN_RESOLUTION = 1024
-BISECTION_RESOLUTION_DIVISOR = 64
+CLIMB_MIN_RESOLUTION = 1024
+CLIMB_RESOLUTION_DIVISOR = 64
 # The prompt is sized in chars at this ratio; the engine's usage count is the
 # proposal, so the ratio only has to land the search in the right region.
 CHARS_PER_TOKEN = 4
@@ -109,16 +131,10 @@ FILLER_WORDS: tuple[str, ...] = (
 # the wizard's progress GET, which reads the plain key, honest about there
 # being no wizard run.
 PROGRESS_KEY_SUFFIX = "measure-context"
-# vLLM: "This model's maximum context length is N tokens"; llama.cpp names
-# its "context size". Whatever the engine's wording, the number is a hint
-# for the admin, never the proposal. The digit run is BOUNDED: the detail is
-# an upstream's text, and an unbounded run would hit Python's 4300-digit
-# int() limit (a ValueError inside the route that promises a 200) or reach
-# the browser as a number JSON parses to Infinity.
-ENGINE_HINT_MAX = 2**32
-_ENGINE_HINT_RE = re.compile(
-    r"(?:maximum context length|context size)\D{0,48}?(\d{1,15})", re.IGNORECASE
-)
+
+# ``on_step(steps, current)``: the steps so far (``Probe.out()`` dicts) and
+# the nominal size in flight, None between probes and at the end.
+ProgressCallback = Callable[[list[dict[str, Any]], int | None], None]
 
 
 def make_needle() -> str:
@@ -142,55 +158,55 @@ def build_prompt(tokens: int, needle: str) -> str:
     return head + filler + INSTRUCTION
 
 
-def engine_hint(detail: str) -> int | None:
-    """The window an engine's rejection named, when its wording carries one
-    and the number is a plausible window (1..``ENGINE_HINT_MAX``); None
-    otherwise — the text is an upstream's, so nothing about it is trusted."""
-    match = _ENGINE_HINT_RE.search(detail)
-    if match is None:
-        return None
-    try:
-        value = int(match.group(1))
-    except ValueError:  # pragma: no cover — the pattern is bounded
-        return None
-    return value if 0 < value <= ENGINE_HINT_MAX else None
-
-
 @dataclass
 class Search:
     """The pure search over nominal sizes. ``accepted`` is the largest size
-    that fit, ``rejected`` the smallest that did not (a truncation counts as
-    not fitting). ``next_size()`` is None when the search is over: the floor
-    was rejected, the start was accepted, or the bisection bracket is within
-    resolution or out of steps."""
+    that fit (needle echoed), ``too_large`` the smallest that did not (a
+    rejection or a truncation). ``next_size()`` is None when the search is
+    over: the floor was rejected, the start was accepted, the climb reached a
+    processed reply, or its bracket is within resolution or out of steps.
+
+    Descent: halve from ``start`` until accepted. Climb: bisect between
+    ``accepted`` and ``too_large``; a rejection narrows from above and the
+    climb goes on (it cost nothing), while the next PROCESSED reply ends it —
+    accepted (the new proposal) or truncated (recall ends between the two).
+    """
 
     start: int = PROBE_START_TOKENS
     floor: int = PROBE_FLOOR_TOKENS
-    max_bisection_steps: int = BISECTION_MAX_STEPS
+    max_climb_steps: int = CLIMB_MAX_STEPS
     accepted: int | None = None
-    rejected: int | None = None
-    bisection_steps: int = 0
+    too_large: int | None = None
+    climb_steps: int = 0
+    done: bool = False
 
     def next_size(self) -> int | None:
+        if self.done:
+            return None
         if self.accepted is None:
-            if self.rejected is None:
+            if self.too_large is None:
                 return self.start
-            half = self.rejected // 2
+            half = self.too_large // 2
             return half if half >= self.floor else None
-        if self.rejected is None or self.bisection_steps >= self.max_bisection_steps:
+        if self.too_large is None or self.climb_steps >= self.max_climb_steps:
             return None
-        resolution = max(BISECTION_MIN_RESOLUTION, self.accepted // BISECTION_RESOLUTION_DIVISOR)
-        if self.rejected - self.accepted <= resolution:
+        resolution = max(CLIMB_MIN_RESOLUTION, self.accepted // CLIMB_RESOLUTION_DIVISOR)
+        if self.too_large - self.accepted <= resolution:
             return None
-        return (self.accepted + self.rejected) // 2
+        return (self.accepted + self.too_large) // 2
 
-    def record(self, size: int, fits: bool) -> None:
-        if self.accepted is not None:
-            self.bisection_steps += 1
-        if fits:
+    def record(self, size: int, verdict: Verdict) -> None:
+        climbing = self.accepted is not None
+        if climbing:
+            self.climb_steps += 1
+        if verdict == "accepted":
             self.accepted = size
+            if climbing:
+                self.done = True
         else:
-            self.rejected = size
+            self.too_large = size
+            if climbing and verdict == "truncated":
+                self.done = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,9 +237,9 @@ class _Run:
         model: str,
         existing: Mapping[str, Any] | None,
         client: httpx.AsyncClient,
-        request_timeout_s: float,
-        run_timeout_s: float,
         clock: Callable[[], float],
+        cancel: asyncio.Event | None,
+        on_step: ProgressCallback | None,
     ) -> None:
         self.endpoint = dict(endpoint)
         self.model = model
@@ -248,56 +264,75 @@ class _Run:
         levels = reasoning.config_from_row(existing).levels if existing is not None else ()
         self.level: str | None = OFF_LEVEL if OFF_LEVEL in levels else None
         self.client = client
-        self.request_timeout_s = request_timeout_s
-        self.run_timeout_s = run_timeout_s
         self.clock = clock
+        self.cancel = cancel
+        self.on_step = on_step
         self.needle = make_needle()
         self.steps: list[Probe] = []
-        self.engine_hint: int | None = None
 
-    async def _probe(self, size: int, timeout_s: float) -> Probe:
+    def _publish(self, current: int | None) -> None:
+        if self.on_step is not None:
+            self.on_step([p.out() for p in self.steps], current)
+
+    async def _probe(self, size: int) -> Probe:
         messages = [{"role": "user", "content": build_prompt(size, self.needle)}]
         started = self.clock()
 
         def elapsed() -> float:
             return self.clock() - started
 
+        # The request is its own task so a cancel can close it mid-prefill
+        # (the engine releases the slot on the disconnect) while this run
+        # goes on to record the step and finish with what it has. No bound of
+        # the probe's own: after headers the wait is the prefill.
+        request = asyncio.ensure_future(
+            probe_stream(
+                self.endpoint,
+                self.model_settings,
+                messages,
+                client=self.client,
+                reasoning_level=self.level,
+                output_cap=PROBE_OUTPUT_CAP,
+                include_usage=True,
+            )
+        )
         try:
-            result = await asyncio.wait_for(
-                probe_stream(
-                    self.endpoint,
-                    self.model_settings,
-                    messages,
-                    client=self.client,
-                    reasoning_level=self.level,
-                    output_cap=PROBE_OUTPUT_CAP,
-                    include_usage=True,
-                ),
-                timeout_s,
-            )
-        except TimeoutError:
-            return Probe(
-                size,
-                "timed out",
-                f"no reply within {timeout_s:g} s — a timeout says nothing about the size",
-                elapsed(),
-            )
+            if self.cancel is None:
+                result = await request
+            else:
+                waiter = asyncio.ensure_future(self.cancel.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {request, waiter}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    waiter.cancel()
+                if request not in done:
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
+                    return Probe(
+                        size, "cancelled", "stopped by the admin; the request was closed", elapsed()
+                    )
+                result = request.result()
         except UpstreamTimeout as exc:
             return Probe(size, "timed out", f"timed out: {excerpt(exc)}", elapsed())
         except UpstreamRejected as exc:
             line = f"HTTP {exc.status} — {excerpt(exc.detail)}"
             if exc.status == 504:
                 # A router's upstream_timeout: it connected and the engine
-                # went quiet — the same inconclusive answer as our own bound.
+                # went quiet — a timeout, evidence about nothing.
                 return Probe(size, "timed out", line, elapsed())
             if 400 <= exc.status < 500:
-                hint = engine_hint(exc.detail)
-                if hint is not None:
-                    self.engine_hint = hint
                 return Probe(size, "rejected", line, elapsed())
             return Probe(size, "error", line, elapsed())
         except UpstreamUnreachable as exc:
             return Probe(size, "error", f"unreachable: {excerpt(exc)}", elapsed())
+        except asyncio.CancelledError:
+            # The RUN was cancelled (loop teardown, a caller's wait_for):
+            # asyncio.wait never cancels its members, so close the request
+            # ourselves rather than leave the prefill streaming.
+            request.cancel()
+            raise
         except Exception as exc:  # noqa: BLE001 — a probe bug must not 500 the admin route
             logger.warning("context probe request raised %s", type(exc).__name__)
             return Probe(size, "error", f"unexpected error: {type(exc).__name__}", elapsed())
@@ -330,94 +365,65 @@ class _Run:
         return Probe(
             size,
             "truncated",
-            "answered without the needle — either the engine dropped the prompt's head or the "
-            "model could not recall it at this size; counted as too large unless the engine "
-            "states its own limit",
+            "answered without the secret word — either the engine dropped the prompt's head "
+            "or the model cannot recall across this size; counted as too large",
             elapsed(),
             prompt_tokens,
         )
 
     async def run(self) -> dict[str, Any]:
         started = self.clock()
-        deadline = started + self.run_timeout_s
         search = Search()
-        stopped = False
-        engine_backed: Probe | None = None
+        # Why the search did not run to its end, when it did not.
+        stopped: str | None = None
         while (size := search.next_size()) is not None:
-            remaining = deadline - self.clock()
-            if remaining <= 0:
-                self.steps.append(
-                    Probe(
-                        size,
-                        "timed out",
-                        f"not sent: the run's {self.run_timeout_s:g} s bound was reached",
-                        0.0,
-                    )
-                )
-                stopped = True
+            if self.cancel is not None and self.cancel.is_set():
+                self.steps.append(Probe(size, "cancelled", "not sent: stopped by the admin", 0.0))
+                stopped = "cancelled"
                 break
-            probe = await self._probe(size, min(self.request_timeout_s, remaining))
+            self._publish(size)
+            probe = await self._probe(size)
             self.steps.append(probe)
-            if probe.outcome == "accepted":
-                search.record(size, True)
-            elif probe.outcome in ("rejected", "truncated"):
-                search.record(size, False)
+            self._publish(None)
+            if probe.outcome in ("accepted", "rejected", "truncated"):
+                search.record(size, probe.outcome)  # type: ignore[arg-type]
             else:
-                stopped = True
+                stopped = probe.outcome
                 break
-            # The engine's own statement of its window (parsed from a
-            # rejection) outranks the needle: on a long-context model, recall
-            # of the secret word can fail well before the engine's real limit
-            # (on one 262k-token model tested it faded from ~150k tokens while
-            # 200k-token prompts were taken), so the needle alone would
-            # propose a window far below the true one. One 200 — with
-            # or without the needle — at half the stated limit or more proves
-            # the statement is about THIS model, and the search can stop.
-            if self.engine_hint is not None and probe.outcome in ("accepted", "truncated"):
-                measured = probe.prompt_tokens if probe.prompt_tokens is not None else probe.tokens
-                if measured >= self.engine_hint // 2:
-                    engine_backed = probe
-                    break
+        self._publish(None)
         accepted = [p for p in self.steps if p.outcome == "accepted"]
         largest = max(accepted, key=lambda p: p.tokens) if accepted else None
         proposed: int | None = None
         source: str | None = None
         note: str | None = None
-        if engine_backed is not None:
-            inconclusive = False
-            proposed, source = self.engine_hint, "engine"
-            if engine_backed.outcome == "truncated":
-                measured = (
-                    engine_backed.prompt_tokens
-                    if engine_backed.prompt_tokens is not None
-                    else engine_backed.tokens
-                )
-                note = (
-                    f"the model answered a {measured}-token prompt without recalling the secret "
-                    "word: long-context recall fades before the window ends, so the window is "
-                    f"the engine's stated {self.engine_hint} — expect recall past roughly "
-                    f"{measured} tokens to be unreliable"
-                )
-        else:
-            inconclusive = stopped or largest is None
-            if not inconclusive and largest is not None:
-                if largest.prompt_tokens is not None:
-                    proposed, source = largest.prompt_tokens, "usage"
-                else:
-                    proposed, source = largest.tokens, "estimate"
-                if any(p.outcome == "truncated" for p in self.steps):
-                    note = (
-                        "some sizes answered without the secret word — either the engine drops "
-                        "the prompt's head or the model cannot recall at that length; without a "
-                        "stated limit the proposal is the largest size where it did"
-                    )
+        if largest is not None:
+            if largest.prompt_tokens is not None:
+                proposed, source = largest.prompt_tokens, "usage"
+            else:
+                proposed, source = largest.tokens, "estimate"
+        inconclusive = largest is None
+        stopped_early = stopped is not None
+        truncated = [p for p in self.steps if p.outcome == "truncated"]
+        if largest is not None and stopped_early:
+            note = (
+                f"{stopped} after {len(self.steps)} probes: the proposal is the largest size "
+                "accepted so far"
+            )
+        elif largest is not None and truncated:
+            above = min(truncated, key=lambda p: p.tokens)
+            note = (
+                f"the model answered a {above.tokens}-token prompt without the secret word: "
+                "either the engine drops the prompt's head or its recall ends between "
+                f"{largest.tokens} and {above.tokens} tokens — the proposal is the largest size "
+                "it recalled at"
+            )
         outcomes = " ".join(
             f"{name.replace(' ', '_')}={sum(1 for p in self.steps if p.outcome == name)}"
-            for name in ("accepted", "rejected", "truncated", "timed out", "error")
+            for name in ("accepted", "rejected", "truncated", "timed out", "error", "cancelled")
         )
         logger.info(
             "context_probe endpoint=%s model=%s duration_ms=%d steps=%d proposed=%s source=%s "
-            "inconclusive=%s %s",
+            "inconclusive=%s stopped_early=%s %s",
             self.endpoint.get("id"),
             self.model,
             int((self.clock() - started) * 1000),
@@ -425,14 +431,15 @@ class _Run:
             proposed,
             source,
             inconclusive,
+            stopped_early,
             outcomes,
         )
         return {
             "proposed_context_length": proposed,
             "source": source,
             "inconclusive": inconclusive,
+            "stopped_early": stopped_early,
             "largest_accepted": largest.tokens if largest is not None else None,
-            "engine_hint": self.engine_hint,
             "note": note,
             "steps": [p.out() for p in self.steps],
         }
@@ -444,31 +451,29 @@ async def measure_context(
     existing: Mapping[str, Any] | None,
     *,
     client: httpx.AsyncClient,
-    request_timeout_s: float = PROBE_REQUEST_TIMEOUT_S,
-    run_timeout_s: float = PROBE_RUN_TIMEOUT_S,
+    cancel: asyncio.Event | None = None,
+    on_step: ProgressCallback | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Run the descending probe against ``model`` on ``endpoint`` (an
-    endpoints row as a mapping); ``existing`` is its ``model_settings`` row
-    or None for a row-less model. Writes nothing.
+    """Run the probe against ``model`` on ``endpoint`` (an endpoints row as a
+    mapping); ``existing`` is its ``model_settings`` row or None for a
+    row-less model. Writes nothing.
 
     Each probe streams a prompt of the nominal size (needle first, filler at
-    ``CHARS_PER_TOKEN``, the echo instruction last) under
-    ``PROBE_OUTPUT_CAP`` with usage requested and reasoning off (the row's
-    ``off`` level when it has one, else plain), bounded by
-    ``request_timeout_s`` and by what is left of ``run_timeout_s``. A 4xx is
-    ``rejected`` (a window named in the body lands in ``engine_hint``); a
-    reply carrying the needle, in either channel and in any case, is
-    ``accepted``; one that finished without it is ``truncated`` and counts as
-    too large; one that hit the output cap without it is an ``error`` (the
-    cap, not the window); a timeout of any kind (the bound, httpx, a router's
-    504) or any other failure stops the run, inconclusive. The run is also inconclusive when
-    the floor is rejected or no probe was accepted at all. When a rejection
-    named the engine's window and a later probe reached at least half of
-    it, the proposal is that stated window (``source`` ``engine``);
-    otherwise it is the largest accepted probe's usage count (``source``
-    ``usage``), or its nominal size when usage never arrived
-    (``estimate``). ``clock`` is injected for the run-bound test.
+    ``CHARS_PER_TOKEN``, the echo instruction last) under ``PROBE_OUTPUT_CAP``
+    with usage requested and reasoning off (the row's ``off`` level when it
+    has one, else plain), with no time bound of its own. A 4xx is
+    ``rejected``; a reply carrying the needle, in either channel and in any
+    case, is ``accepted``; one that finished without it is ``truncated`` and
+    counts as too large; one that hit the output cap without it is an
+    ``error`` (the cap, not the window); a timeout (httpx, a router's 504),
+    any other failure, or ``cancel`` being set stops the run. Whatever ended
+    it, the proposal is the largest accepted probe's usage count (``source``
+    ``usage``), or its nominal size when usage never arrived (``estimate``);
+    ``inconclusive`` when nothing was accepted, ``stopped_early`` when the
+    search did not run to its end. ``on_step`` is called with the steps so
+    far and the size in flight (None between probes). ``clock`` is injected
+    for the tests.
     """
-    run = _Run(endpoint, model, existing, client, request_timeout_s, run_timeout_s, clock)
+    run = _Run(endpoint, model, existing, client, clock, cancel, on_step)
     return await run.run()

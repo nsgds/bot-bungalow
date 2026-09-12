@@ -23,6 +23,7 @@ import type {
   ContextProbeStep,
   Me,
   ModelSettings,
+  ProbeProgress,
   ProbeState,
   ReasoningPreset,
   WizardProgress,
@@ -286,11 +287,11 @@ function accepted(tokens: number, prompt_tokens: number): ContextProbeStep {
 }
 const PROBE_40K: ContextProbeResult = {
   ran_at: "2026-09-09T00:00:00Z",
-  proposed_context_length: 39938,
+  proposed_context_length: 36866,
   source: "usage",
   inconclusive: false,
-  largest_accepted: 39936,
-  engine_hint: 40000,
+  stopped_early: false,
+  largest_accepted: 36864,
   steps: [
     rejected(1048576),
     rejected(524288),
@@ -301,8 +302,27 @@ const PROBE_40K: ContextProbeResult = {
     rejected(49152),
     rejected(40960),
     accepted(36864, 36866),
-    accepted(38912, 38914),
-    accepted(39936, 39938),
+  ],
+};
+
+/* Stopped during the climb's first prefill: the descent's acceptance is the
+ * proposal, marked stopped early. */
+const PROBE_STOPPED: ContextProbeResult = {
+  ran_at: "2026-09-09T00:20:00Z",
+  proposed_context_length: 32770,
+  source: "usage",
+  inconclusive: false,
+  stopped_early: true,
+  largest_accepted: 32768,
+  note: "cancelled after 7 probes: the proposal is the largest size accepted so far",
+  steps: [
+    rejected(1048576),
+    rejected(524288),
+    rejected(262144),
+    rejected(131072),
+    rejected(65536),
+    accepted(32768, 32770),
+    { tokens: 49152, outcome: "cancelled", detail: "stopped by the admin; the request was closed", seconds: 41.2, prompt_tokens: null },
   ],
 };
 
@@ -313,8 +333,8 @@ const PROBE_TRUNCATED: ContextProbeResult = {
   proposed_context_length: null,
   source: null,
   inconclusive: true,
+  stopped_early: false,
   largest_accepted: null,
-  engine_hint: null,
   steps: [1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096, 2048, 1024].map(
     (tokens) => ({ tokens, outcome: "truncated" as const, detail: "reply without the needle", seconds: 3.1, prompt_tokens: tokens + 2 }),
   ),
@@ -322,14 +342,51 @@ const PROBE_TRUNCATED: ContextProbeResult = {
 
 /* A timeout at the first probe stops the run: one step, nothing else sent. */
 const PROBE_TIMED_OUT: ContextProbeResult = {
-  ran_at: "2026-09-09T00:00:00Z",
+  ran_at: "2026-09-09T00:05:00Z",
   proposed_context_length: null,
   source: null,
   inconclusive: true,
+  stopped_early: true,
   largest_accepted: null,
-  engine_hint: null,
-  steps: [{ tokens: 1048576, outcome: "timed out", detail: "no first chunk within 600 s", seconds: 600, prompt_tokens: null }],
+  steps: [{ tokens: 1048576, outcome: "timed out", detail: "HTTP 504 — upstream_timeout", seconds: 900, prompt_tokens: null }],
 };
+
+/* The probe as the server runs it since M7.2: the POST answers 202 at once
+ * and the page polls the GET, which carries the live steps while running
+ * and the stored result once it landed. `progress` advances the live view,
+ * `land` is the run finishing (at once when a result is given up front).
+ * Replaces any earlier stub of the same path. */
+function probeRun(result: ContextProbeResult | null = null, url = MEASURE_URL) {
+  routes = routes.filter((route) => !String(route.pattern).includes("measure-context"));
+  let state: ProbeState = {
+    running: true,
+    started_at: "2026-09-09T10:00:00Z",
+    progress: { steps: [], current: null },
+    result: null,
+  };
+  const cancels: number[] = [];
+  const land = (landed: ContextProbeResult) => {
+    state = { running: false, started_at: null, progress: null, result: landed };
+  };
+  if (result !== null) land(result);
+  on("POST", new RegExp(`^${url}/cancel$`), () => {
+    cancels.push(Date.now());
+    return { status: 202, body: { cancelling: true } };
+  });
+  on("POST", new RegExp(`^${url}$`), () => ({
+    status: 202,
+    body: { running: true, started_at: "2026-09-09T10:00:00Z" },
+  }));
+  on("GET", new RegExp(`^${url}$`), () => ({ body: state }));
+  return {
+    progress(progress: ProbeProgress) {
+      if (state.running) state = { ...state, progress };
+    },
+    land,
+    cancels,
+  };
+}
+const MEASURE_URL = "/api/admin/endpoints/e1/models/beta/measure-context";
 
 /* ---- DOM helpers ------------------------------------------------------------- */
 
@@ -707,6 +764,8 @@ describe("configuration wizard", () => {
     expect(document.querySelectorAll(".wizard .step.state-running")).toHaveLength(1);
     expect(document.querySelectorAll(".wizard .step.state-queued")).toHaveLength(6);
     expect(text()).toContain("Elapsed 0:00");
+    /* The clock sits in its own block-level span, on its own line at every width. */
+    expect(document.querySelector(".running .clock")?.textContent?.trim()).toBe("Elapsed 0:00.");
     const posts = callsTo("POST", "/api/admin/endpoints/e1/models/beta/wizard");
     expect(posts).toHaveLength(1);
     expect(posts[0].headers["Content-Type"]).toBe("application/json");
@@ -1176,8 +1235,7 @@ describe("measure context length", () => {
 
   it("two-step: the first click asks and states the cost, Cancel sends nothing, Measure now POSTs once with a running clock, and the result's 'Use N' fills the field", async () => {
     await mountWithDetail();
-    const held = deferred<Reply>();
-    on("POST", new RegExp(`^${MEASURE}$`), () => held.promise);
+    const run = probeRun();
     const form = openBeta();
     const measure = buttonByText("Measure context length", form);
     expect(text()).not.toContain("Send one full-window prompt?");
@@ -1196,7 +1254,7 @@ describe("measure context length", () => {
     expect(document.querySelector("form.model-form")).not.toBeNull();
 
     buttonByText("Measure now", arm(form)).click();
-    await until(() => text().includes("may take up to 20 minutes"), "the running state");
+    await until(() => text().includes("can take many minutes"), "the running state");
     /* The run renders in the non-modal probe panel (the URL names it);
      * the form's button now shows the state and re-opens it. */
     expect(navigate).toHaveBeenCalledWith("/admin/endpoints/e1/probe/beta", "push");
@@ -1214,35 +1272,48 @@ describe("measure context length", () => {
     /* The wizard shares the in-flight slot: refused meanwhile. */
     expect(buttonByText("Run wizard", modelRow("beta")).disabled).toBe(true);
     expect(buttonByText("Run wizard", modelRow("alpha")).disabled).toBe(false);
+    /* The steps list live: the landed rejection, then the size in flight
+     * with its own clock, and a Stop button. */
+    run.progress({
+      steps: [rejected(1048576)],
+      current: { tokens: 524288, since: "2026-09-09T10:00:02Z" },
+    });
+    await until(() => text().includes("Sending an estimated"), "the live step list");
+    const live = [...probePanel()!.querySelectorAll(".probe-steps.live li")];
+    expect(live).toHaveLength(2);
+    expect(live[0].textContent).toContain(`Sent an estimated ${(1048576).toLocaleString()} tokens → rejected`);
+    expect(live[1].textContent).toContain(`Sending an estimated ${(524288).toLocaleString()} tokens…`);
+    expect(live[1].className).toContain("in-flight");
+    expect(buttonByText("Stop measuring", probePanel()!).disabled).toBe(false);
 
-    held.resolve({ body: PROBE_40K });
+    run.land(PROBE_40K);
     await until(() => text().includes("Engine accepted"), "the result");
     /* Shown as it landed: seen, so the button reads "Result" and
      * reopens the panel; a new run starts from there. */
     expect(measure.textContent?.trim()).toBe("Result");
     expect(buttonByText("Run wizard", modelRow("beta")).disabled).toBe(false);
     const steps = [...probePanel()!.querySelectorAll(".probe-steps li")];
-    expect(steps).toHaveLength(11);
-    expect(steps[0].textContent).toContain(`${(1048576).toLocaleString()} tokens → rejected`);
+    expect(steps).toHaveLength(9);
+    expect(steps[0].textContent).toContain(`Sent an estimated ${(1048576).toLocaleString()} tokens → rejected`);
     expect(steps[0].textContent).toContain("maximum context length is 40000");
     expect(steps[0].className).toContain("rejected");
-    expect(steps[5].textContent).toContain(`${(32768).toLocaleString()} tokens → accepted`);
-    expect(steps[5].textContent).toContain(`engine counted ${(32770).toLocaleString()}`);
+    expect(steps[5].textContent).toContain(`Sent an estimated ${(32768).toLocaleString()} tokens → accepted`);
+    expect(steps[5].textContent).toContain(`the engine counted ${(32770).toLocaleString()}`);
     expect(steps[5].className).toContain("accepted");
     /* The proposal is the usage count of the largest ACCEPTED probe. */
-    expect(text()).toContain(`Engine accepted ${(39938).toLocaleString()} tokens`);
-    expect(text()).not.toContain("estimated");
-    expect(text()).toContain(`named ${(40000).toLocaleString()} tokens`);
+    expect(text()).toContain(`Engine accepted ${(36866).toLocaleString()} tokens`);
+    expect(text()).not.toContain("estimated — the engine reported no usage");
+    expect(text()).not.toContain("Stopped early");
     expect(field<HTMLInputElement>("context_length", form).value).toBe("32768");
-    buttonByText(`Use ${(39938).toLocaleString()}`, probePanel()!).click();
+    buttonByText(`Use ${(36866).toLocaleString()}`, probePanel()!).click();
     flushSync();
-    expect(field<HTMLInputElement>("context_length", form).value).toBe("39938");
+    expect(field<HTMLInputElement>("context_length", form).value).toBe("36866");
     /* The probe writes nothing: no PUT until the admin saves. "Use N" also
      * hides the panel (the form is the place to be now); the slot stays. */
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
     expect(probePanel()).toBeNull();
     expect(form.querySelector(".probe")).toBeNull();
-    expect(field<HTMLInputElement>("context_length", form).value).toBe("39938");
+    expect(field<HTMLInputElement>("context_length", form).value).toBe("36866");
     /* Closing: this page pushed the entry, but the stubbed navigate never
      * moved the URL, so the fallback replaces the endpoint's own path (in
      * the app the URL matches and closing goes Back instead). */
@@ -1252,7 +1323,7 @@ describe("measure context length", () => {
 
   it("M5.4/M5.8: a seen, hidden probe result stays reachable through the Result button", async () => {
     await mountWithDetail();
-    on("POST", new RegExp(`^${MEASURE}$`), () => ({ body: PROBE_40K }));
+    probeRun(PROBE_40K);
     const form = openBeta();
     buttonByText("Measure now", arm(form)).click();
     await until(() => text().includes("Engine accepted"), "the result");
@@ -1270,8 +1341,7 @@ describe("measure context length", () => {
 
   it("an inconclusive run says why and offers nothing to fill: truncated at every size, then a timeout at the first probe", async () => {
     await mountWithDetail();
-    let answer: ContextProbeResult = PROBE_TRUNCATED;
-    on("POST", new RegExp(`^${MEASURE}$`), () => ({ body: answer }));
+    const run = probeRun(PROBE_TRUNCATED);
     const form = openBeta();
     /* The result lives in the probe panel, not the form. */
     const useButtons = () =>
@@ -1281,20 +1351,20 @@ describe("measure context length", () => {
 
     buttonByText("Measure now", arm(form)).click();
     await until(() => text().includes("Inconclusive"), "the truncated result");
-    expect(text()).toContain("without the needle");
+    expect(text()).toContain("without the secret word");
     expect(text()).toContain("drops the prompt's head");
     const steps = [...document.querySelectorAll("dialog.panel .probe-steps li")];
     expect(steps).toHaveLength(11);
     expect(steps.every((step) => step.className.includes("truncated"))).toBe(true);
-    expect(steps[10].textContent).toContain(`${(1024).toLocaleString()} tokens → truncated`);
+    expect(steps[10].textContent).toContain(`Sent an estimated ${(1024).toLocaleString()} tokens → truncated`);
     expect(useButtons()).toHaveLength(0);
     expect(text()).not.toContain("Engine accepted");
     expect(field<HTMLInputElement>("context_length", form).value).toBe("32768");
 
     /* A second run may start from the result (M5.8: its "Measure again");
      * a timeout stops the run at once and says so — never "too large". */
-    answer = PROBE_TIMED_OUT;
     buttonByText("Measure now", rearm()).click();
+    run.land(PROBE_TIMED_OUT);
     await until(() => text().includes("timed out"), "the timed-out result");
     expect(callsTo("POST", MEASURE)).toHaveLength(2);
     expect(document.querySelectorAll("dialog.panel .probe-steps li")).toHaveLength(1);
@@ -1306,13 +1376,7 @@ describe("measure context length", () => {
 
   it("announces how the run ended in one live region, and the trigger reports its two-step state", async () => {
     await mountWithDetail();
-    const held = deferred<Reply>();
-    let first = true;
-    on("POST", new RegExp(`^${MEASURE}$`), () => {
-      if (!first) return { body: PROBE_TRUNCATED };
-      first = false;
-      return held.promise;
-    });
+    const run = probeRun();
     const form = openBeta();
     const measure = buttonByText("Measure context length", form);
     const live = () => form.querySelector<HTMLElement>("p.sr[role='status']");
@@ -1331,23 +1395,59 @@ describe("measure context length", () => {
     expect(panel.id).not.toBe("");
 
     buttonByText("Measure now", panel).click();
-    await until(() => text().includes("may take up to 20 minutes"), "the running state");
+    await until(() => text().includes("can take many minutes"), "the running state");
     expect(live()?.textContent).toContain("Measuring context length for beta");
     /* One region: the per-second clock is not announced. */
     expect(form.querySelectorAll('[role="status"]')).toHaveLength(1);
     expect(live()?.textContent).not.toContain("Elapsed");
 
-    held.resolve({ body: PROBE_40K });
+    run.land(PROBE_40K);
     await until(() => text().includes("Engine accepted"), "the result");
     expect(live()?.textContent).toContain(
-      `Context length measurement finished for beta — engine accepted ${(39938).toLocaleString()} tokens.`,
+      `Context length measurement finished for beta — engine accepted ${(36866).toLocaleString()} tokens.`,
     );
 
     buttonByText("Measure now", rearm()).click();
+    run.land({ ...PROBE_TRUNCATED, ran_at: "2026-09-09T00:10:00Z" });
     await until(() => text().includes("Inconclusive"), "the inconclusive result");
     expect(live()?.textContent).toContain(
       "Context length measurement finished for beta — inconclusive.",
     );
+  });
+
+  it("Stop measuring posts the cancel once, and the stopped-early result lands with its caveat", async () => {
+    await mountWithDetail();
+    const run = probeRun();
+    const form = openBeta();
+    buttonByText("Measure now", arm(form)).click();
+    await until(() => text().includes("can take many minutes"), "the running state");
+    const panel = () => document.querySelector<HTMLElement>("dialog.panel.probe-panel")!;
+    run.progress({
+      steps: PROBE_STOPPED.steps.slice(0, 6),
+      current: { tokens: 49152, since: "2026-09-09T10:00:30Z" },
+    });
+    await until(() => text().includes("Sending an estimated"), "the climb's probe in flight");
+    const stop = buttonByText("Stop measuring", panel());
+    stop.click();
+    flushSync();
+    await until(() => run.cancels.length === 1, "the cancel POST");
+    expect(callsTo("POST", `${MEASURE}/cancel`)[0].headers["Content-Type"]).toBe("application/json");
+    /* Asked once: the button waits for the landing, disabled. */
+    expect(stop.textContent?.trim()).toBe("Stopping…");
+    expect(stop.disabled).toBe(true);
+    stop.click();
+    flushSync();
+    expect(run.cancels).toHaveLength(1);
+    run.land(PROBE_STOPPED);
+    await until(() => text().includes("Engine accepted"), "the partial result");
+    expect(text()).toContain(`Engine accepted ${(32770).toLocaleString()} tokens`);
+    expect(text()).toContain("Stopped early");
+    expect(text()).toContain("cancelled after 7 probes");
+    const steps = [...panel().querySelectorAll(".probe-steps li")];
+    expect(steps).toHaveLength(7);
+    expect(steps[6].className).toContain("cancelled");
+    expect(steps[6].textContent).toContain(`Sent an estimated ${(49152).toLocaleString()} tokens → cancelled`);
+    expect(buttonByText(`Use ${(32770).toLocaleString()}`, panel())).not.toBeNull();
   });
 
   it("a 409 reads as 'already in progress' (a wizard run or another probe holds the model); other failures keep the server's detail", async () => {
@@ -1675,7 +1775,12 @@ describe("M5.7: runs survive navigation", () => {
   });
 
   it("a probe in flight restores as Measuring… and its stored result as Result ready, viewed per ran_at", async () => {
-    let state: ProbeState = { running: true, started_at: "2026-09-09T10:00:00Z", result: null };
+    let state: ProbeState = {
+      running: true,
+      started_at: "2026-09-09T10:00:00Z",
+      progress: { steps: [], current: null },
+      result: null,
+    };
     on("GET", new RegExp(`^${MEASURE}$`), () => ({ body: state }));
     await mountWithDetail(withRuns({ probe: running() }));
     /* The probe's button lives in the form: open it. */
@@ -1685,7 +1790,7 @@ describe("M5.7: runs survive navigation", () => {
     expect(measure().textContent?.trim()).toBe("Measuring…");
     expect(callsTo("POST", MEASURE)).toHaveLength(0);
     await until(() => callsTo("GET", MEASURE).length >= 1, "the resumed probe poll");
-    state = { running: false, started_at: null, result: PROBE_40K };
+    state = { running: false, started_at: null, progress: null, result: PROBE_40K };
     await new Promise((resolve) => setTimeout(resolve, WIZARD_POLL_MS + 50));
     await until(() => measure().textContent?.trim() === "Result ready", "the landed probe");
     measure().click();
@@ -1703,7 +1808,7 @@ describe("M5.7: runs survive navigation", () => {
     expect(measure().textContent?.trim()).toBe("Result");
 
     const later = { ...PROBE_40K, ran_at: "2026-09-09T12:00:00Z" };
-    state = { running: false, started_at: null, result: later };
+    state = { running: false, started_at: null, progress: null, result: later };
     await comeBack(withRuns({ probe: stored(later.ran_at) }));
     buttonByText("Edit", modelRow("beta")).click();
     flushSync();
@@ -1824,7 +1929,7 @@ describe("races between the page's poll and its own POST", () => {
       body: { running: true, started_at: "2026-09-09T10:00:00Z", steps: [], run: null },
     }));
     on("GET", new RegExp(`^${MEASURE}$`), () => ({
-      body: { running: true, started_at: "2026-09-09T10:00:00Z", result: null },
+      body: { running: true, started_at: "2026-09-09T10:00:00Z", progress: { steps: [], current: null }, result: null },
     }));
     await mountWithDetail(withRuns({ wizard: { ...idle(), running: true }, probe: { ...idle(), running: true } }));
     await until(() => callsTo("GET", WIZARD).length >= 1 && callsTo("GET", MEASURE).length >= 1, "polls");
@@ -1939,7 +2044,7 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
       body: { running: false, started_at: null, steps: [], run: GPT_OSS_RUN },
     }));
     on("GET", new RegExp(`^${MEASURE}$`), () => ({
-      body: { running: true, started_at: "2026-09-09T10:00:00Z", result: null },
+      body: { running: true, started_at: "2026-09-09T10:00:00Z", progress: { steps: [], current: null }, result: null },
     }));
     const detail = detailA();
     const beta = detail.models.find((entry) => entry.model === "beta")!;
@@ -1971,11 +2076,7 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
 
   it("the probe button walks Measure context length → Measuring… → Result ready → Result; Measure again and no Dismiss", async () => {
     await mountWithDetail();
-    const held = deferred<Reply>();
-    on("POST", new RegExp(`^${MEASURE}$`), () => held.promise);
-    on("GET", new RegExp(`^${MEASURE}$`), () => ({
-      body: { running: true, started_at: "2026-09-09T10:00:00Z", result: null },
-    }));
+    const run = probeRun();
     buttonByText("Edit", modelRow("beta")).click();
     flushSync();
     const form = modelForm();
@@ -1988,7 +2089,7 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
     expect(measure().textContent?.trim()).toBe("Measuring…");
     (panel()!.querySelector('[aria-label="Hide"]') as HTMLButtonElement).click();
     flushSync();
-    held.resolve({ body: PROBE_40K });
+    run.land(PROBE_40K);
     await until(() => measure().textContent?.trim() === "Result ready", "the unseen result");
     measure().click();
     await until(() => panel() !== null, "the result");
@@ -1997,9 +2098,7 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
     expect([...panel()!.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("Dismiss");
     /* Measure again: the question in the panel, NOT in the form; Cancel
      * disarms; Measure now POSTs again and the panel shows the run. */
-    const held2 = deferred<Reply>();
-    routes = routes.filter((route) => !(route.method === "POST" && String(route.pattern).includes("measure")));
-    on("POST", new RegExp(`^${MEASURE}$`), () => held2.promise);
+    const run2 = probeRun();
     buttonByText("Measure again", panel()!).click();
     flushSync();
     expect(form.querySelector(".probe")).toBeNull();
@@ -2014,8 +2113,8 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
     buttonByText("Measure now", panel()!.querySelector<HTMLElement>('[aria-label="Measure again"]')!).click();
     await until(() => callsTo("POST", MEASURE).length === 2, "the second POST");
     expect(measure().textContent?.trim()).toBe("Measuring…");
-    expect(text()).toContain("may take up to 20 minutes");
-    held2.resolve({ body: PROBE_40K });
+    expect(text()).toContain("can take many minutes");
+    run2.land({ ...PROBE_40K, ran_at: "2026-09-09T11:00:00Z" });
   });
 
   it("hiding an error panel drops the slot; the buttons return to their idle labels", async () => {
@@ -2072,11 +2171,7 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
     on("GET", new RegExp(`^${WIZARD}$`), () => ({
       body: { running: true, started_at: "2026-09-09T10:00:00Z", steps: [], run: null },
     }));
-    const heldProbe = deferred<Reply>();
-    on("POST", new RegExp(`^${MEASURE}$`), () => heldProbe.promise);
-    on("GET", new RegExp(`^${MEASURE}$`), () => ({
-      body: { running: true, started_at: "2026-09-09T10:00:00Z", result: null },
-    }));
+    const probe = probeRun();
     /* A landed report first. */
     buttonByText("Run wizard", modelRow("beta")).click();
     flushSync();
@@ -2105,7 +2200,7 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
     flushSync();
     buttonByText("Measure now", form.querySelector<HTMLElement>(".probe")!).click();
     await until(() => panel() !== null, "the running probe");
-    heldProbe.resolve({ body: PROBE_40K });
+    probe.land(PROBE_40K);
     await until(() => panel()?.textContent?.includes("Measure again") ?? false, "the result");
     buttonByText("Measure again", panel()!).click();
     flushSync();
@@ -2115,8 +2210,7 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
     flushSync();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(document.activeElement?.textContent?.trim()).toBe("Measure again");
-    routes = routes.filter((route) => !(route.method === "POST" && String(route.pattern).includes("measure")));
-    on("POST", new RegExp(`^${MEASURE}$`), () => deferred<Reply>().promise);
+    probeRun();
     buttonByText("Measure again", panel()!).click();
     flushSync();
     buttonByText("Measure now", panel()!.querySelector<HTMLElement>('[aria-label="Measure again"]')!).click();
@@ -2140,7 +2234,7 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
 
   it("the Measure again arm is cleared when another panel opens over it", async () => {
     await mountWithDetail();
-    on("POST", new RegExp(`^${MEASURE}$`), () => ({ body: PROBE_40K }));
+    probeRun(PROBE_40K);
     on("POST", new RegExp(`^${WIZARD}$`), () => ({ body: GPT_OSS_RUN }));
     buttonByText("Edit", modelRow("beta")).click();
     flushSync();

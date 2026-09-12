@@ -394,8 +394,9 @@ class FakeOpenAI:
         return httpx.Response(404, json={"error": {"message": "no such fake route"}})
 
     def _context_rejection(self, body: dict[str, Any], prompt_tokens: int) -> httpx.Response:
-        """vLLM's 400 for a prompt over the window — the wording the probe
-        parses its ``engine_hint`` from."""
+        """vLLM's 400 for a prompt over the window. The probe reads nothing
+        from the wording (it once parsed a window from it); the message is
+        realistic so the scrubbed detail in a step looks like production."""
         cap = next(
             (body[name] for name in self.honoured_cap_params if isinstance(body.get(name), int)),
             0,

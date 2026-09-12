@@ -55,7 +55,7 @@ package-relative). `compose.yml` publishes `127.0.0.1:8080:8000` only, mounts
 
 | file | what it owns |
 |---|---|
-| `bungalow/main.py` | `create_app`, lifespan (migrate, client, janitor, drain), middleware stack, `SECURITY_HEADERS`, SPA route |
+| `bungalow/main.py` | `create_app`, lifespan (migrate, client, janitor, probe stop, drain), middleware stack, `SECURITY_HEADERS`, SPA route |
 | `bungalow/config.py` | frozen `Settings` and `load_settings` — the environment is read once, at app creation; `_value` maps absent OR EMPTY to the default (compose's bare pass-through hands the container `""`, and `float("")` would crash-loop), while `BUNGALOW_ADMIN_GROUP`/`BUNGALOW_ADMIN_USERS` keep literal reads |
 | `bungalow/identity.py` | `resolve_identity`, `Identity`, `CurrentUser`, `AdminUser` (`require_admin`, 403) |
 | `bungalow/security.py` | `csrf_middleware`, `BodyCapMiddleware`, `MULTIPART_ROUTES` |
@@ -131,7 +131,9 @@ landing. `Generation.cancelled` is set BEFORE the task is cancelled: a
 to `WIND_DOWN_TIMEOUT_S` (5 s) before the row is destroyed.
 
 **Shutdown drain.** Lifespan exit cancels `app.state.janitor` first (cheap
-to stop, so the drain keeps its whole budget), then `hub.drain()` — every
+to stop, so the drain keeps its whole budget), then sets every running
+context probe's cancel event and waits up to `PROBE_SHUTDOWN_WAIT_S` (10 s)
+for them to store their partial results, then `hub.drain()` — every
 in-flight generation gets the same rollback-to-draft as a user Cancel,
 waited on for `WIND_DOWN_TIMEOUT_S` in total — then `app.state.http.aclose()`.
 The drain is reachable only because the Dockerfile CMD passes
@@ -146,8 +148,10 @@ refetch on reconnect. 3 s + 5 s + client close must fit inside
 design; multi-worker uvicorn would need shared state (out of scope).
 `app.state.wizard_progress` and `app.state.run_started_at` — the in-flight
 registry of admin runs, keyed `(endpoint_id, model)` for the wizard and
-`(endpoint_id, model, "measure-context")` for the probe; either in flight
-→ 409 (`routes.admin._claim_in_flight`).
+`(endpoint_id, model, "measure-context")` for the probe (its value there
+the live `{steps, current}`); either in flight → 409
+(`routes.admin._claim_in_flight`). `app.state.probe_runs` — the probe tasks
+running now, key → `{task, cancel}`, for the cancel route and shutdown.
 
 ### Auth modes
 
@@ -456,39 +460,49 @@ the step the run stopped at.
 
 ### contextprobe.py
 
-`measure_context(endpoint, model, existing, *, client, request_timeout_s,
-run_timeout_s, clock)` behind `POST …/models/{model}/measure-context`. It is
-never part of a wizard run because one accepted probe is a full-window
-prefill; in flight it parks under `(endpoint_id, model, PROGRESS_KEY_SUFFIX)`
-so `routes.admin._claim_in_flight` refuses a concurrent wizard or probe.
+`measure_context(endpoint, model, existing, *, client, cancel, on_step,
+clock)` behind `POST …/models/{model}/measure-context`, run as a task the
+server owns (`routes.admin._run_context_probe`). It is never part of a
+wizard run because an accepted probe is a full-window prefill; in flight it
+parks under `(endpoint_id, model, PROGRESS_KEY_SUFFIX)` so
+`routes.admin._claim_in_flight` refuses a concurrent wizard or probe, and
+its value there is the live `{steps, current}` the GET twin serves.
 
 `Search` descends from `PROBE_START_TOKENS` (2**20) halving to
-`PROBE_FLOOR_TOKENS` (1024) until a size is accepted, then bisects between
-the last rejection and the first acceptance for at most `BISECTION_MAX_STEPS`
-(6) or until the bracket is within `max(BISECTION_MIN_RESOLUTION, accepted //
-BISECTION_RESOLUTION_DIVISOR)`. `build_prompt` is `NEEDLE_PREFIX` + a fresh
-`make_needle()` (8 letters), `FILLER_WORDS` to `tokens * CHARS_PER_TOKEN`
-chars, then `INSTRUCTION`. Each probe streams via `probe_stream` with
-`include_usage=True`, `PROBE_OUTPUT_CAP` (1024), and `reasoning_level` =
-`OFF_LEVEL` when the row has it, else None, bounded by
-`PROBE_REQUEST_TIMEOUT_S` (600) and the remainder of `PROBE_RUN_TIMEOUT_S`
-(1200). Per-probe `Outcome`: 4xx → `rejected` (a window named after "maximum
-context length" / "context size" in the body, ≤ `ENGINE_HINT_MAX`, becomes
-`engine_hint`); a reply containing the case-folded needle in content or trace
-→ `accepted`; finished without it → `truncated` (counted as too large);
-`finish_reason: length` without it → `error` (stops); any timeout, a 504, or
-any other failure → `timed out`/`error` (stops, inconclusive).
+`PROBE_FLOOR_TOKENS` (1024) until a size is accepted, then climbs: bisection
+between `accepted` and `too_large` (the smallest size rejected or truncated)
+where a rejection narrows from above and the climb goes on, while the next
+PROCESSED reply ends it — accepted (`done`, the new proposal) or truncated
+(`done`, recall ends between the two); at most `CLIMB_MAX_STEPS` (8) climb
+probes or until the bracket is within `max(CLIMB_MIN_RESOLUTION, accepted //
+CLIMB_RESOLUTION_DIVISOR)` (1024, 64). So a run is the first accepted
+prefill plus at most one more processed reply in the climb (a descent
+reply without the needle is a prefill too). `build_prompt` is
+`NEEDLE_PREFIX` + a fresh `make_needle()` (8 letters), `FILLER_WORDS` to
+`tokens * CHARS_PER_TOKEN` chars, then `INSTRUCTION`. Each probe streams via
+`probe_stream` with `include_usage=True`, `PROBE_OUTPUT_CAP` (1024), and
+`reasoning_level` = `OFF_LEVEL` when the row has it, else None, with NO time
+bound of the probe's own (the shared client's connect timeout still
+applies): the request runs as its own task raced against `cancel`, an
+`asyncio.Event`; when it is set the request is cancelled (the stream closes,
+the engine releases its slot) and the step is `cancelled`. Per-probe
+`Outcome`: 4xx → `rejected` (nothing is read from the wording); a reply
+containing the case-folded needle in content or trace → `accepted`; finished
+without it → `truncated` (counted as too large); `finish_reason: length`
+without it → `error` (stops); an httpx timeout or a 504 → `timed out`
+(stops); any other failure → `error` (stops); `cancel` → `cancelled`
+(stops, also recorded unsent when set between probes).
 
-Engine-hint rule: once `engine_hint` is set, the first `accepted` OR
-`truncated` probe whose `prompt_tokens` (nominal when absent) ≥ `engine_hint
-// 2` ends the run with the stated window (`source: "engine"`, plus a `note`
-when that probe lacked the needle). Otherwise the proposal is the largest
-accepted probe's `prompt_tokens` (`"usage"`) or its nominal size
-(`"estimate"`), with a `note` when any size was truncated. Result:
-`{proposed_context_length, source, inconclusive, largest_accepted,
-engine_hint, note, steps: [{tokens, outcome, detail, seconds,
-prompt_tokens}]}`. `inconclusive` is true when the run stopped or nothing was
-accepted. The prompt and needle stay out of the result and the logs.
+The proposal is the largest accepted probe's `prompt_tokens` (`"usage"`) or
+its nominal size (`"estimate"`) — from any run that accepted a size,
+including one that stopped. Result: `{proposed_context_length, source,
+inconclusive, stopped_early, largest_accepted, note, steps: [{tokens,
+outcome, detail, seconds, prompt_tokens}]}`; `inconclusive` when nothing was
+accepted, `stopped_early` when a stop ended the search, `note` when it
+stopped early (the window may be larger) or a truncation bracketed the
+recall. `on_step(steps, current)` is called before each send with the size
+going out and after each landing with the steps so far. The prompt and
+needle stay out of the result and the logs.
 
 ### compaction.py
 
@@ -725,8 +739,9 @@ emits `compacted`. No message row is touched.
 | `DELETE /api/admin/endpoints/{id}/models/{model:path}` | 204; 404 without a row. The model's `wizard_runs` row stays. |
 | `POST …/models/{model:path}/wizard` | `run_wizard` → 200 `{ran_at, report, proposed, unmeasured}`, upserted into `wizard_runs` (a proposal-less run keeps the previous `proposed`/`unmeasured`). Never writes `model_settings`. 404 unknown endpoint, 422 empty model, 409 `{error: "already_running"}` while a wizard or probe holds the `(endpoint_id, model)` slot (`_claim_in_flight`). Slot released AFTER the store. |
 | `GET …/models/{model:path}/wizard` | `{running, started_at, steps: [{id, status, detail}], run}` — finished steps while running; `run` is the stored POST shape when idle (null while running or when only a `ran_at IS NULL` placeholder exists). |
-| `POST …/models/{model:path}/measure-context` | `measure_context` → 200 `{ran_at, proposed_context_length, source, inconclusive, largest_accepted, engine_hint, note, steps}`, upserted into `context_probes`. Same 404/422/409 as the wizard; parks under the `PROGRESS_KEY_SUFFIX` key. Never writes `model_settings`. |
-| `GET …/models/{model:path}/measure-context` | `{running, started_at, result}` — the stored result when idle, null otherwise. |
+| `POST …/models/{model:path}/measure-context` | Starts `measure_context` as a task the server owns (`_run_context_probe`, its own DB connection, registered in `app.state.probe_runs`) → 202 `{running: true, started_at}`. The result `{ran_at, proposed_context_length, source, inconclusive, stopped_early, largest_accepted, note, steps}` is upserted into `context_probes` when the run lands; the slot is released AFTER the store. Same 404/422/409 as the wizard; parks under the `PROGRESS_KEY_SUFFIX` key. Never writes `model_settings`. |
+| `GET …/models/{model:path}/measure-context` | `{running, started_at, progress, result}` — while running `progress` is the live `{steps, current: {tokens, since} | null}`; idle, `result` is the stored result (null when never probed) and `progress` null. |
+| `POST …/models/{model:path}/measure-context/cancel` | Sets the run's cancel event → 202 `{cancelling: true}`; the run lands with the largest accepted size, `stopped_early`. 404 `{error: "not_running"}` when nothing is in flight. A POST sub-path, not a DELETE: the settings row's greedy `DELETE …/models/{model:path}` is registered first. Shutdown sets every run's event and waits `PROBE_SHUTDOWN_WAIT_S` (10 s) for the partial results to store. |
 | `GET /api/admin/reasoning-presets` | `reasoning.presets_out()`: `[{id, label, description, values}]`, `values` the five struct fields. |
 | `GET` / `POST` / `PUT {id}` / `DELETE {id}` `/api/admin/prompts` | Shared presets (`owner_uid IS NULL`): list `[PromptOut]`; `PromptIn` → 201; update → `PromptOut`; 204. An owned row is 404 on every one; 422 at `PROMPTS_PER_OWNER_MAX` presets. |
 
@@ -1041,7 +1056,7 @@ text}`, `api.prompts.{list, create, update, remove}`,
 `api.settings.{get, put}` (`put` takes `{keepalive}`), `api.admin.prompts`,
 `api.admin.endpoints.{list, get, create, update, remove, upsertModel,
 removeModel}`, `api.admin.{reasoningPresets, wizard, wizardProgress,
-measureContext, probeState}`; plus `sendMessage` (overloaded: an SSE
+measureContext, probeState, cancelProbe}`; plus `sendMessage` (overloaded: an SSE
 generator when `stream: true`, JSON otherwise), `reattachStream`,
 `saveDraft` and `attachmentUrl`. Wire types live here and mirror the route
 docstrings in `bungalow/routes/`: `Me`, `ReasoningConfig`, `ModelOption`
@@ -1080,9 +1095,12 @@ scheme is one block here plus one `SCHEMES` entry.
 
 `bw` and `bw-dark` use only `#000000` and `#ffffff`, so everything the other
 schemes say with a grey is said by `bw.css`: lighter weight and size for the
-dim-text classes, inset `--fg` outlines for hover/selection/tints, dashed
-borders for disabled, no shadows, hatched backdrops, solid/striped/hollow
-meter bands, a focus ring held off by a `--bg` gap, a static shimmer.
+dim-text classes, inset `--fg` outlines for hover/selection/tints, disabled
+controls dashed and dithered (masked through a 2 px checkerboard, so the
+half-tone is pure `--fg`/`--bg` pixels), spinners with a transparent top edge
+(both ring colours are `--fg` here, so the cutout is what shows rotation),
+no shadows, hatched backdrops, solid/striped/hollow meter bands, a focus
+ring held off by a `--bg` gap, a static shimmer.
 Every rule is `html:is([data-scheme="bw"], [data-scheme="bw-dark"]) …`,
 written in `var(--fg)`/`var(--bg)` so one file serves both orientations
 and no literal colour appears.
@@ -1413,7 +1431,8 @@ shows `messageMeta`; the per-message copy button copies the raw markdown.
 and `reasoningLevel`; takes `reasoning`, `uploadTarget`, `vision`,
 `reservedSlots`, `disabled`, `busy`, `cancelling`, `onsend`, `oncancel`.
 While `busy` the textarea and toggles wait, and Send morphs into Cancel when
-`oncancel` is given. A user flip of Streaming calls `saveToggles` (the
+`oncancel` is given. Enter inserts a newline; Ctrl+Enter or Cmd+Enter sends
+(never mid-IME-composition), so on a phone the button is the only send. A user flip of Streaming calls `saveToggles` (the
 account default); a programmatic restore of another conversation's prefs
 must not, hence no `$effect`. The reasoning level is per-model state: never
 mirrored to localStorage nor PUT to `/api/settings`. `sendable` requires no
@@ -1442,7 +1461,9 @@ row still has it, else `config.default` — the server's own stale-level rule.
 a `none` row, `reasoning on` for a null-level row with `reasoning_enabled`.
 
 `Reasoning.svelte`: collapsed by default, expansion per-mount; `live` adds
-the shimmer and a per-second elapsed timer from `startedAt`.
+the shimmer and a per-second elapsed timer from `startedAt`, and renders the
+body through Markdown's live (morph) path so a code block inside the trace
+keeps its node — and its horizontal scroll — across chunks.
 
 `AttachmentList.svelte`: images as bounded thumbnails linking to
 `attachmentUrl(id)` in a new tab; text chips open `TextAttachmentViewer`.
@@ -1522,9 +1543,11 @@ and any other tail to `Markdown` in live mode.
 reservation, the same line the send gate refuses on, so the meter and the
 gate cannot disagree. `meterBand`: red when `room <= 0` or `used > room`
 (the next turn would not fit), amber from `AMBER_FRACTION` (0.8) of room.
-`meterLabel` marks the estimated part `~` (`12.4k +~0.4k / 127k`, or
-`~12.8k / 127k` without a measured count); `meterTitle` gives the exact
-figures and their source. `compactDisabledReason({generating, compacting,
+`meterLabel` is the rounded total against the room with the unit named
+(`12.4k / 127k tokens`); `meterTitle` leads with the model's count and names
+each estimated part — the latest reply (`replyEstimate`, the server's
+`added_estimate`), the draft, attachments waiting in the composer — then
+the exact total, or says no count has been reported yet. `compactDisabledReason({generating, compacting,
 unavailable, plan})` returns a `COMPACT_BLOCKED` text — local states first,
 then the plan's `too_short` / `unchanged` / `no_room`; a null plan reads as
 unavailable — or null when Compact may run. The server re-plans on the
@@ -1665,8 +1688,16 @@ claimed the slot and would otherwise read the previous result as this run's
 outcome. At the end, the stored result lands when its `ran_at !==
 previousRanAt`; the same `ran_at` means the run stored nothing —
 `RUN_ENDED_WITHOUT_RESULT`. A failed poll keeps the last snapshot, except a
-404 (endpoint gone), which ends the run. The POST's own landing defers to a
-poll that landed first.
+404 (endpoint gone), which ends the run. The wizard's POST lands its own
+result (deferring to a poll that landed first); the probe's POST answers
+202 and only then starts `pollProbe(id, model, true)` — the claim is known
+to exist, so no first-poll race — and each poll copies the live `progress`
+into the running slot, whose panel lists the steps and the size in flight
+(`probeInFlightText`, clocked from `startedAtMs(current.since)`) with a
+**Stop measuring** button: `cancelProbe` posts the cancel once
+(`cancelling` disables the button; a 404 means it already landed) and the
+poll reads the landing like any other, its `stopped_early` shown as
+`PROBE_STOPPED_EARLY_NOTE` under the proposal.
 
 Restore on load: `restoreRuns(id, detail)` reads each row's
 `runs.{wizard,probe}` (`{running, started_at, ran_at}`). A run in flight
@@ -1759,7 +1790,7 @@ probe panel; nothing is written until the form is saved.
 - Probe wording: `PROBE_COST_NOTE`, `PROBE_RUNNING_NOTE`,
   `PROBE_ALREADY_RUNNING`, `RUN_ENDED_WITHOUT_RESULT`, `elapsedLabel`,
   `probeStepText`, `probeOutcomeClass`, `probeVerdict(result)` →
-  `{proposed, text, engineHint, note}` — a number is offered only when
+  `{proposed, text, stoppedEarly, note}` — a number is offered only when
   `proposed_context_length` is set and `inconclusive` is false.
 - `modelRowId(model)`: `model-row-` plus the id with runs of characters
   outside `[A-Za-z0-9_-]` collapsed to one hyphen.
@@ -1769,7 +1800,8 @@ probe panel; nothing is written until the form is saved.
 Props: `model`, `running`, `run`, `error`, `progress`, `startedAt`,
 `onuse(proposal)`, `onendpoint`, `onrerun`, `rerunDisabled`. Running: the
 seven steps via `runningSteps(progress)` with `MARKS` / `▸` / `…`, and an
-elapsed clock ticked here from the parent-owned `startedAt` (the parent
+elapsed clock on its own line (`.clock`, block) ticked here from the
+parent-owned `startedAt` (the parent
 replaces the slot object on every poll, so a start captured here would
 restart with it; the effect only advances `now`). Landed: `ran_at`,
 `wizardSummary`, `endpoint_flags` (with "Open the endpoint form" →
@@ -1909,12 +1941,12 @@ runs as an asyncio task and the test pokes it through other requests
 | `test_cancel.py` | `POST …/cancel`: mid-stream 200 `{cancelled}` with the `cancelled` terminal and the draft written back, the buffered send settling as `{cancelled, draft}`, 409 `nothing_to_cancel` when idle or past `begin_persist`, a cancel racing an error rollback refused with the error terminal landing, a cancel parked in `connect()` still emitting the terminal, the rollback prepended to a draft another device saved, owner-scoped 404 |
 | `test_compaction.py` | `new_cutoff` / `cutoff_for` / `split_at_cutoff` / `system_content` / `plan` as pure rules, `POST …/compact` (202 then the `compacted` event, 422 `nothing_to_compact` and `context_overflow` with nothing transmitted, 409 `model_unavailable` / `already_generating`), the summarization request at the row's lowest level with the plan's budget and the real attachments, ONE system message carrying `SUMMARY_BLOCK_HEADER`, traces replayed on a `resend_reasoning` row, all-or-nothing writes (empty, `length`, error, cancel), the detail's `context` (usage vs estimate, `reserved = cap + CLAMP_MARGIN_TOKENS`) and `compact` objects, the gate reckoning from the measured count |
 | `test_config.py` | `EMPTY_MEANS_DEFAULT`: an env variable present but empty reads as its default, with a real-value control, and identity still resolves under each empty header setting |
-| `test_contextprobe.py` | the contract constants, `make_needle`, `build_prompt`, `Search` (halve from 2^20, bisect within `max(1024, accepted // 64)`, `BISECTION_MAX_STEPS`), `engine_hint` incl. `ENGINE_HINT_MAX`, `measure_context` against the fake's window knobs (source `engine` / `usage` / `estimate`, `truncated`, `timed out`, `error`, the run bound), reasoning off and the cap name on each probe, no prompt text in result or logs, the route writing nothing and 409 both ways against the wizard through `app.state.wizard_progress` |
+| `test_contextprobe.py` | the contract constants (no timeout of its own), `make_needle`, `build_prompt`, `Search` (halve from 2^20, then climb: rejections narrow for free, the next processed reply ends it, `CLIMB_MAX_STEPS`, the 1/64 resolution), `measure_context` against the fake's window knobs (source `usage` / `estimate`, `truncated` in the descent and in the climb, a fading recall proposing the recall-safe size, `timed out`, `error`), cancel mid-prefill closing the request and keeping an earlier acceptance, the `on_step` sequence, a 700 s-per-probe clock completing, reasoning off and the cap name on each probe, no prompt text in the result or the logs; the routes: 202 + the landing, the GET's live `progress`, the cancel route (202, 404 `not_running`, 415 without JSON), 409 in both directions against the wizard, 404/422/403, a landed result on upstream misbehaviour |
 | `test_conversations.py` | the migrated schema column by column at `user_version == 9`, struct defaults on bare rows, migration idempotence and the two-process race, CRUD, `TITLE_MAX_CHARS`, the 60-char auto-title, send happy path, the failure wire (`upstream_rejected` + `code`, `upstream_timeout` vs `upstream_unreachable`, no upstream body relayed), rollback on any exception, the system-prompt snapshot (leading `system` message, immutable, counted by the fit check), `reasoning_level` per shape with 422 naming the levels, the detail's effective level and stale flag, replay under `resend_reasoning` and its fit cost |
 | `test_drafts.py` | `PUT …/draft` round trip, `""`/null clearing, `DRAFT_MAX_CHARS`, `composer_prefs` `{reasoning_level?, streaming}` riding the same PUT and surviving draft-only saves, strict validation, owner scoping, a failed send writing the draft and a successful one clearing it |
 | `test_isolation.py` | FKs on per connection, uid-keyed rows, every conversation route 404 for another user with zero upstream calls, lists never leak, admin group grants no read path |
 | `test_lifecycle.py` | DELETE mid-generation winds the task down (204, `cancelled` terminal, no orphan rows), waits out a settling persist, `conversation_gone` when the delete lands inside the pre-flight probe, lifespan shutdown draining to `conversations.draft`, and under a real `uvicorn.Server` SIGTERM (`should_exit`) reaching the drain only with `timeout_graceful_shutdown` |
-| `test_runs_persist.py` | migration 009's `context_probes` (unique per endpoint+model, cascade), the probe result persisted and re-served by `GET …/measure-context`, the in-flight slot released only after the store, the detail's per-row `runs`, the wizard progress GET carrying the stored `run` |
+| `test_runs_persist.py` | migration 009's `context_probes` (unique per endpoint+model, cascade), the probe result persisted (the 202 start, then polled to its landing) and re-served by `GET …/measure-context` with `progress` while running, the in-flight slot released only after the store, the detail's per-row `runs`, the wizard progress GET carrying the stored `run` |
 | `test_migration_reasoning_config.py` / `_007.py` / `_008.py` | each migration against a fixture DB at the prior version: 006's on/off-pair classification into presets with a proposal-less `wizard_runs` row and `composer_prefs` rewritten per shape; 007 additive and NULL with the seam FK `SET NULL`; 008 collapsing the two caps into one bounded to half the window, `messages.long_response` kept |
 | `test_migrations.py` | `run_migrations` fails a file with an incomplete trailing statement by name, `user_version` untouched, and applies it once fixed; trailing comments and a missing final `;` are fine |
 | `test_pinning.py` | the SPA fallback (index for non-API paths, real asset bytes, unmatched `/api` 404), the traversal guard against a `%2e%2e` vector, and two `<think>` parser branches: a whole block in one delta and a stream ending on a held partial close tag |

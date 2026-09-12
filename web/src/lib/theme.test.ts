@@ -154,6 +154,12 @@ describe("SCHEMES registry", () => {
     expect(body).not.toMatch(/rgba?\(/);
     expect(body).toContain("var(--fg)");
     expect(body).toContain("var(--bg)");
+    /* The spinner's ring and its accent edge are both --fg here, so the
+     * rotation needs a cutout; disabled controls are dithered through a
+     * checkerboard mask rather than faded to a grey. */
+    expect(body).toMatch(/\.spinner \{\s*border-top-color: transparent;/);
+    expect(body).toContain("mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%)");
+    expect(body).toContain("mask-size: 2px 2px");
     expect(readFileSync(resolve(HERE, "../main.ts"), "utf8")).toContain('import "./styles/bw.css"');
   });
 

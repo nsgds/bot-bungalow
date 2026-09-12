@@ -195,7 +195,19 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"]) ::placeholder {
   font-weight: 300;
 }
 
-/* ---- disabled: dashed, lighter, never faded -------------------------------- */
+/* ---- spinners: a ring with a cutout ------------------------------------------ */
+/* Every spinner is a ring in --border with its top edge in --accent; here both
+ * are --fg, so the ring spun invisibly. A transparent top edge is the gap that
+ * shows the rotation. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .spinner {
+  border-top-color: transparent;
+}
+
+/* ---- disabled: dashed, lighter, dithered — never faded ----------------------- */
+/* A dashed 1 px border reads as solid at small sizes. The monochrome cue for
+ * "greyed out" is a 50 % dither: the control is masked through a 2 px
+ * checkerboard, so it renders in pure --fg/--bg pixels yet reads as half-tone,
+ * label included and still legible. */
 
 html:is([data-scheme="bw"], [data-scheme="bw-dark"])
   :is(
@@ -217,6 +229,10 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .toggle:has(select:disabled
   font-weight: 300;
   color: var(--fg);
   background: var(--bg);
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
 }
 
 /* Disabled controls that have no border to dash (a menu item, a notice's
@@ -226,10 +242,23 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.item, .act, .retry, .p
   outline-offset: -1px;
 }
 
-/* A locked checkbox toggle was faded like the select twin. */
+/* A locked checkbox toggle was faded like the select twin; it is dithered
+ * as a whole, like the select twin. */
 html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .toggle:has(input:disabled) {
   opacity: 1;
   font-weight: 300;
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
+}
+
+/* Inside a dithered toggle the control itself is NOT masked again: two
+ * checkerboards compose — identical at an even offset, complementary (the
+ * control vanishes) at an odd one. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .toggle:has(:is(input, select):disabled) :is(input, select) {
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 
 /* A pending upload chip and a queued wizard step were faded. */
@@ -237,6 +266,10 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .chip.pending {
   opacity: 1;
   border-style: dashed;
   font-weight: 300;
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
 }
 
 html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .step.state-queued :is(.status, .label) {

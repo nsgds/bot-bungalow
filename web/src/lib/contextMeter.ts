@@ -57,6 +57,12 @@ export interface MeterFigures {
   /* Everything estimated on top of `measured`: the server's added_estimate,
    * the draft, and any extra the caller charges (composer attachments). */
   added: number;
+  /* The three parts of `added`, kept apart for the title: the latest reply
+   * itself (the server's added_estimate), the draft, the composer's
+   * attachments. */
+  replyEstimate: number;
+  draftEstimate: number;
+  attachmentEstimate: number;
   used: number;
   room: number;
   source: "usage" | "estimate";
@@ -73,11 +79,16 @@ export function meterFigures(
   draftChars: number,
   extraTokens = 0,
 ): MeterFigures {
-  const added = context.added_estimate + draftTokens(draftChars) + Math.max(0, extraTokens);
+  const draftEstimate = draftTokens(draftChars);
+  const attachmentEstimate = Math.max(0, extraTokens);
+  const added = context.added_estimate + draftEstimate + attachmentEstimate;
   const measured = context.measured;
   return {
     measured,
     added,
+    replyEstimate: context.added_estimate,
+    draftEstimate,
+    attachmentEstimate,
     used: (measured ?? 0) + added,
     room: Math.max(context.context_length - context.reserved, 0),
     source: context.source,
@@ -94,30 +105,40 @@ export function meterBand(used: number, room: number): MeterBand {
   return "neutral";
 }
 
-/* The visible number. With a measured count the added part is marked ~
- * beside it ("12.4k +~0.4k / 127k"); without one the whole figure is an
- * estimate and carries the mark ("~12.8k / 127k"). */
+/* The visible number: the rounded total in use against the room, unit
+ * named ("12.4k / 127k tokens"). The split and its sources are the title's
+ * job; the strip stays one glance wide. */
 export function meterLabel(figures: MeterFigures): string {
-  const room = formatK(figures.room);
-  if (figures.source === "usage" && figures.measured !== null) {
-    const added = figures.added > 0 ? ` +~${formatK(figures.added)}` : "";
-    return `${formatK(figures.measured)}${added} / ${room}`;
-  }
-  return `~${formatK(figures.used)} / ${room}`;
+  return `${formatK(figures.used)} / ${formatK(figures.room)} tokens`;
 }
 
-/* The exact figures and their source, for the title / the menu's detail line. */
+/* The exact figures and their sources, for the title / the menu's detail
+ * line. Leads with the model's own count, then names each estimated part:
+ * the latest reply (its tokens are not in its own prompt count, so it is
+ * re-estimated from its text — only prompt_tokens is stored, and the
+ * engine's completion count includes reasoning tokens a non-replaying row
+ * never resends), then the draft and any attachments waiting to go. */
 export function meterTitle(figures: MeterFigures): string {
   const used = figures.used.toLocaleString();
   const room = figures.room.toLocaleString();
   if (figures.source === "usage" && figures.measured !== null) {
-    const added = figures.added.toLocaleString();
+    const pending = figures.draftEstimate + figures.attachmentEstimate;
+    const what =
+      figures.draftEstimate > 0 && figures.attachmentEstimate > 0
+        ? "your draft and attachments"
+        : figures.attachmentEstimate > 0
+          ? "your attachments"
+          : "your draft";
+    const parts: string[] = [];
+    if (figures.replyEstimate > 0) parts.push(`${figures.replyEstimate.toLocaleString()} for that response`);
+    if (pending > 0) parts.push(`${pending.toLocaleString()} for ${what}`);
+    const estimated = parts.length > 0 ? `, plus an estimated ${parts.join(" and ")}` : "";
     return (
-      `About ${used} of ${room} tokens: ${figures.measured.toLocaleString()} measured by the model` +
-      ` on its last reply, plus about ${added} estimated since (its reply, your draft).`
+      `${figures.measured.toLocaleString()} tokens reported by the model at its last response` +
+      `${estimated}. Roughly ${used} of ${room}.`
     );
   }
-  return `About ${used} of ${room} tokens, estimated (no usage count from the model yet).`;
+  return `Not yet counted by the model. Roughly ${used} of ${room}, estimated.`;
 }
 
 /* GET /api/conversations/{id} → `compact`: the server's plan. */

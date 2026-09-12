@@ -491,10 +491,17 @@ export interface WizardProgress {
  * any GPU work — nearly free), `accepted` a reply echoing the prompt's
  * needle, `truncated` a 200 WITHOUT it (an engine silently dropping the
  * prompt's head: too large for the search, and flagged), `timed out` the
- * per-request or whole-run bound, `error` a transport failure — the last
- * two stop the run as inconclusive (a timeout says nothing about size).
- * `prompt_tokens` is the engine's usage count when it arrived. */
-export type ContextProbeOutcome = "accepted" | "rejected" | "truncated" | "timed out" | "error";
+ * router's 504, `error` a transport failure, `cancelled` the admin's stop
+ * — the last three end the run with whatever was accepted so far (a
+ * timeout says nothing about size). `prompt_tokens` is the engine's usage
+ * count when it arrived. */
+export type ContextProbeOutcome =
+  | "accepted"
+  | "rejected"
+  | "truncated"
+  | "timed out"
+  | "error"
+  | "cancelled";
 
 export interface ContextProbeStep {
   tokens: number;
@@ -504,32 +511,45 @@ export interface ContextProbeStep {
   prompt_tokens: number | null;
 }
 
-/* `proposed_context_length` is the engine's STATED window (source
- * "engine") once a rejection named one and a prompt of at least half that
- * size got a 200 — the needle is then only about recall, and `note` says so
- * when it was missing; otherwise the usage count of the LARGEST accepted
+/* `proposed_context_length` is the usage count of the LARGEST accepted
  * probe (source "usage"), or its nominal size when usage never arrived
- * (source "estimate"); null with `inconclusive` when the run stopped early,
- * the 1024 floor was rejected, or every accepted size was truncated.
- * `engine_hint` is the limit parsed from a rejection's wording, when any.
+ * (source "estimate") — from any run that accepted a size, including one
+ * that was cancelled, timed out or failed before its search ended
+ * (`stopped_early`, with `note` saying so); null with `inconclusive` when
+ * nothing was accepted. Nothing is read from an engine's error wording.
  * The server writes none of it to the row — the admin fills the field. */
 export interface ContextProbeResult {
   /* When the probe ran (server time, ISO Z) - the result persists and
    * this is what the page keys seen/unseen on. */
   ran_at: string;
   proposed_context_length: number | null;
-  source: "usage" | "estimate" | "engine" | null;
+  source: "usage" | "estimate" | null;
   inconclusive: boolean;
+  stopped_early: boolean;
   largest_accepted: number | null;
-  engine_hint: number | null;
   note?: string | null;
   steps: ContextProbeStep[];
+}
+
+/* The live view of a run: the steps landed so far and what is being sent
+ * now (`since` is the server's clock, like `started_at`). */
+export interface ProbeProgress {
+  steps: ContextProbeStep[];
+  current: { tokens: number; since: string } | null;
 }
 
 export interface ProbeState {
   running: boolean;
   started_at: string | null;
+  /* While running, the live view; null otherwise. */
+  progress: ProbeProgress | null;
   result: ContextProbeResult | null;
+}
+
+/* What the POST answers: the run is the server's from here on. */
+export interface ProbeStarted {
+  running: true;
+  started_at: string;
 }
 
 /* The DEFINITIVE reasons a pinned model is unavailable (available: false):
@@ -903,24 +923,36 @@ export const api = {
         `/api/admin/endpoints/${encodeURIComponent(id)}/models/${encodeURIComponent(model)}/wizard`,
       ),
 
-    /* The opt-in context-length probe (see ContextProbeResult) — its
-     * own button, never a wizard step, because the first accepted probe is
-     * a full-window prefill (minutes on a slow model, money on a metered
-     * endpoint); the POST stays open for the whole run. Bodyless. 404 for an
-     * unknown endpoint, 422 for an empty model, 409 {error: "already_running"}
-     * while a wizard run or another probe holds the same (endpoint, model);
-     * upstream misbehaviour lands in `steps`, not in the status. Never
-     * writes model_settings. */
-    measureContext: (id: string, model: string): Promise<ContextProbeResult> => {
+    /* Start the opt-in context-length probe (see ContextProbeResult) — its
+     * own button, never a wizard step, because an accepted probe is a
+     * full-window prefill (minutes on a slow model, money on a metered
+     * endpoint). The server owns the run: the POST answers 202 at once and
+     * `probeState` is polled for the steps and the result. Bodyless. 404
+     * for an unknown endpoint, 422 for an empty model, 409 {error:
+     * "already_running"} while a wizard run or another probe holds the same
+     * (endpoint, model). Never writes model_settings. */
+    measureContext: (id: string, model: string): Promise<ProbeStarted> => {
       const base = `/api/admin/endpoints/${encodeURIComponent(id)}/models`;
       return request(`${base}/${encodeURIComponent(model)}/measure-context`, { method: "POST" });
     },
 
-    /* GET of the same path - running (with `started_at`), or the
-     * stored result once nothing is in flight; null when never probed. */
+    /* GET of the same path - running (with `started_at` and the live
+     * `progress`), or the stored result once nothing is in flight; null
+     * when never probed. */
     probeState: (id: string, model: string): Promise<ProbeState> => {
       const base = `/api/admin/endpoints/${encodeURIComponent(id)}/models`;
       return request(`${base}/${encodeURIComponent(model)}/measure-context`);
+    },
+
+    /* Stop the run in flight: the request being prefilled is closed and
+     * the run lands with the largest size accepted so far, marked stopped
+     * early — read from `probeState` like any landing. 202 {cancelling:
+     * true}; 404 {error: "not_running"} when nothing is in flight. */
+    cancelProbe: (id: string, model: string): Promise<{ cancelling: true }> => {
+      const base = `/api/admin/endpoints/${encodeURIComponent(id)}/models`;
+      return request(`${base}/${encodeURIComponent(model)}/measure-context/cancel`, {
+        method: "POST",
+      });
     },
   },
 };

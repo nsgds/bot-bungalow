@@ -223,3 +223,51 @@ describe("Composer attach button", () => {
     expect(button.innerHTML).not.toContain("\u{1F4CE}");
   });
 });
+
+describe("Enter", () => {
+  function textarea(): HTMLTextAreaElement {
+    const el = document.querySelector<HTMLTextAreaElement>("textarea");
+    if (!el) throw new Error("no textarea");
+    return el;
+  }
+
+  function type(text: string): void {
+    const el = textarea();
+    el.value = text;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  }
+
+  function press(init: KeyboardEventInit): KeyboardEvent {
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init });
+    textarea().dispatchEvent(event);
+    flushSync();
+    return event;
+  }
+
+  it("a bare Enter inserts a newline and never sends", () => {
+    const props = mountComposer({ reasoning: null, reasoningLevel: null });
+    type("hello");
+    const event = press({});
+    expect(props.onsend).not.toHaveBeenCalled();
+    /* Not prevented: the textarea keeps its default, the newline. */
+    expect(event.defaultPrevented).toBe(false);
+    expect(press({ shiftKey: true }).defaultPrevented).toBe(false);
+    expect(props.onsend).not.toHaveBeenCalled();
+  });
+
+  it("Ctrl+Enter and Cmd+Enter send when there is something to send", () => {
+    const props = mountComposer({ reasoning: null, reasoningLevel: null });
+    /* Empty: the chord is swallowed but nothing is sent. */
+    expect(press({ ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(props.onsend).not.toHaveBeenCalled();
+    type("hello");
+    expect(press({ ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(props.onsend).toHaveBeenCalledTimes(1);
+    press({ metaKey: true });
+    expect(props.onsend).toHaveBeenCalledTimes(2);
+    /* Mid-composition (an IME's Enter) is never a send. */
+    press({ ctrlKey: true, isComposing: true });
+    expect(props.onsend).toHaveBeenCalledTimes(2);
+  });
+});

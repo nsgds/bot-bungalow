@@ -629,27 +629,38 @@ describe("attachments.text", () => {
 });
 
 describe("admin.measureContext", () => {
-  const RESULT = {
-    proposed_context_length: 32000,
-    source: "usage",
-    inconclusive: false,
-    largest_accepted: 32768,
-    engine_hint: 40000,
-    steps: [
-      { tokens: 65536, outcome: "rejected", detail: "400", seconds: 0.1, prompt_tokens: null },
-      { tokens: 32768, outcome: "accepted", detail: "ok", seconds: 11.2, prompt_tokens: 32000 },
-    ],
-  };
+  const STARTED = { running: true, started_at: "2026-09-12T10:00:00+00:00" };
 
-  it("POSTs measure-context bodyless, JSON-typed, ids encoded, and returns the result", async () => {
-    const calls = jsonStub(200, RESULT);
-    expect(await api.admin.measureContext("e 1", "org/model")).toEqual(RESULT);
+  it("POSTs measure-context bodyless, JSON-typed, ids encoded, and returns the 202 start", async () => {
+    const calls = jsonStub(202, STARTED);
+    expect(await api.admin.measureContext("e 1", "org/model")).toEqual(STARTED);
     expect(calls).toHaveLength(1);
     expect(calls[0].path).toBe("/api/admin/endpoints/e%201/models/org%2Fmodel/measure-context");
     expect(calls[0].init.method).toBe("POST");
     /* No body — the server owns the schedule; JSON declared like every mutation. */
     expect(calls[0].init.body).toBeUndefined();
     expect(headersOf(calls[0]).get("content-type")).toBe("application/json");
+  });
+
+  it("cancelProbe POSTs the cancel sub-path the same way; a 404 not_running is an ApiError", async () => {
+    const calls = jsonStub(202, { cancelling: true });
+    expect(await api.admin.cancelProbe("e 1", "org/model")).toEqual({ cancelling: true });
+    expect(calls[0].path).toBe(
+      "/api/admin/endpoints/e%201/models/org%2Fmodel/measure-context/cancel",
+    );
+    expect(calls[0].init.method).toBe("POST");
+    expect(calls[0].init.body).toBeUndefined();
+    expect(headersOf(calls[0]).get("content-type")).toBe("application/json");
+    stubFetch(() => ({
+      ok: false,
+      status: 404,
+      statusText: "nope",
+      json: () => Promise.resolve({ detail: { error: "not_running" } }),
+    }));
+    await expect(api.admin.cancelProbe("e1", "m")).rejects.toMatchObject({
+      status: 404,
+      detail: { error: "not_running" },
+    });
   });
 
   it("surfaces 409 already_running and the 404/422 refusals as ApiError with the detail", async () => {

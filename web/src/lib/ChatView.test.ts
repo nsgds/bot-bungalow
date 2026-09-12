@@ -1738,12 +1738,17 @@ describe("context meter", () => {
     state.getCalls = 0;
     await mountDetail({ messages: answered().messages });
     expect(meter()).not.toBeNull();
-    expect(meterNums()).toBe("12k +~400 / 127k");
-    expect(meter()?.getAttribute("title")).toContain("12,000 measured by the model");
+    expect(meterNums()).toBe("12.4k / 127k tokens");
+    expect(meter()?.getAttribute("title")).toContain("12,000 tokens reported by the model");
     expect(meter()?.classList.contains("neutral")).toBe(true);
-    /* The draft is charged at ceil(chars/4). */
+    /* The draft is charged at ceil(chars/4); the strip's rounding hides 11
+     * tokens, the title names them. */
     typeText("a".repeat(41));
-    await until(() => meterNums() === "12k +~411 / 127k", "the draft charged");
+    await until(
+      () => meter()?.getAttribute("title")?.includes("and 11 for your draft") === true,
+      "the draft charged",
+    );
+    expect(meterNums()).toBe("12.4k / 127k tokens");
   });
 
   it("no meter without a context (the model row is gone), even with replies", async () => {
@@ -1758,8 +1763,8 @@ describe("context meter", () => {
       composer_prefs: { streaming: true },
     });
     /* 131072 − 16640: the server's reservation, not a client re-derivation. */
-    expect(meterNums()).toBe("~400 / 114k");
-    expect(meter()?.getAttribute("title")).toContain("estimated (no usage count");
+    expect(meterNums()).toBe("400 / 114k tokens");
+    expect(meter()?.getAttribute("title")).toContain("Not yet counted by the model");
   });
 
   it("bands: amber from 80 %, red when the next turn would not fit", async () => {
@@ -1848,7 +1853,7 @@ describe("context meter", () => {
     expect(item.disabled).toBe(true);
     expect(menuReason()).toBe(COMPACT_BLOCKED.tooShort);
     /* The menu also carries the exact figures for touch. */
-    expect(document.querySelector(".meter .detail")?.textContent).toContain("12,000 measured");
+    expect(document.querySelector(".meter .detail")?.textContent).toContain("12,000 tokens reported by the model");
     /* Escape closes it. */
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await until(() => document.querySelector(".meter .item") === null, "the menu to close");
@@ -1956,7 +1961,7 @@ describe("compaction", () => {
     expect(seam()?.nextElementSibling?.getAttribute("data-message-id")).toBe("u2");
     expect(seam()?.textContent?.replace(/\s+/g, " ").trim()).toBe("✂ compacted here ▸ view summary");
     /* The meter went back to an estimate: the measured count is stale. */
-    expect(meterNums()).toBe("~400 / 127k");
+    expect(meterNums()).toBe("400 / 127k tokens");
     /* Nothing was rolled back into the composer. */
     expect(document.querySelector("textarea")?.value).toBe("");
     expect(document.querySelector(".notice")).toBeNull();

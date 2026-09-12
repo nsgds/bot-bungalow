@@ -79,6 +79,8 @@ import {
   wizardConfirmText,
   wizardStepLabel,
   wizardSummary,
+  PROBE_STOPPED_EARLY_NOTE,
+  probeInFlightText,
 } from "./adminModels";
 
 /* The shipped catalogue as GET /api/admin/reasoning-presets serves it. */
@@ -957,15 +959,16 @@ describe("context-length probe", () => {
   }
   const found: ContextProbeResult = {
     ran_at: "2026-09-09T00:00:00Z",
-    proposed_context_length: 39938,
+    proposed_context_length: 36866,
     source: "usage",
     inconclusive: false,
-    largest_accepted: 39936,
-    engine_hint: 40000,
+    stopped_early: false,
+    largest_accepted: 36864,
     steps: [
       step(65536, "rejected", { detail: "HTTP 400: maximum context length is 40000 tokens" }),
       step(32768, "accepted", { prompt_tokens: 32770 }),
-      step(39936, "accepted", { prompt_tokens: 39938 }),
+      step(49152, "rejected"),
+      step(36864, "accepted", { prompt_tokens: 36866 }),
     ],
   };
   const nothing: ContextProbeResult = {
@@ -973,56 +976,74 @@ describe("context-length probe", () => {
     proposed_context_length: null,
     source: null,
     inconclusive: true,
+    stopped_early: false,
     largest_accepted: null,
-    engine_hint: null,
     steps: [],
   };
-  it("probeVerdict offers the usage count of the largest accepted probe, marks an estimate, and carries the engine's hint", () => {
+  it("probeVerdict offers the usage count of the largest accepted probe, marks an estimate, and a stopped-early caveat", () => {
     const usage = probeVerdict(found);
-    expect(usage.proposed).toBe(39938);
-    expect(usage.text).toBe(`Engine accepted ${(39938).toLocaleString()} tokens`);
-    expect(usage.engineHint).toBe(`The engine's own rejection named ${(40000).toLocaleString()} tokens.`);
+    expect(usage.proposed).toBe(36866);
+    expect(usage.text).toBe(`Engine accepted ${(36866).toLocaleString()} tokens`);
+    expect(usage.stoppedEarly).toBeNull();
+    expect(usage.note).toBeNull();
 
     /* Usage never arrived: the nominal size, said so. */
     const estimate = probeVerdict({
       ...found,
-      proposed_context_length: 39936,
+      proposed_context_length: 36864,
       source: "estimate",
-      engine_hint: null,
     });
-    expect(estimate.proposed).toBe(39936);
+    expect(estimate.proposed).toBe(36864);
     expect(estimate.text).toBe(
-      `Engine accepted ${(39936).toLocaleString()} tokens (estimated — the engine reported no usage)`,
+      `Engine accepted ${(36864).toLocaleString()} tokens (estimated — the engine reported no usage)`,
     );
-    expect(estimate.engineHint).toBeNull();
+    expect(estimate.stoppedEarly).toBeNull();
 
-    /* The engine named its window and took a prompt at half of it: its
-     * statement is the proposal, the hint line is redundant, and a missing
-     * word arrives as the server's recall note. */
-    const engine = probeVerdict({
+    /* Cancelled after the descent's acceptance: the largest size accepted
+     * so far is still offered, with the caveat and the server's note. */
+    const stopped = probeVerdict({
       ...found,
-      proposed_context_length: 40000,
-      source: "engine",
-      note: "the model answered a 32768-token prompt without recalling the secret word",
+      proposed_context_length: 32770,
+      largest_accepted: 32768,
+      stopped_early: true,
+      note: "cancelled after 7 probes: the proposal is the largest size accepted so far",
+      steps: [step(65536, "rejected"), step(32768, "accepted", { prompt_tokens: 32770 }), step(49152, "cancelled")],
     });
-    expect(engine.proposed).toBe(40000);
-    expect(engine.text).toBe(`The engine states a ${(40000).toLocaleString()}-token maximum`);
-    expect(engine.engineHint).toBeNull();
-    expect(engine.note).toContain("without recalling");
-    expect(usage.note).toBeNull();
+    expect(stopped.proposed).toBe(32770);
+    expect(stopped.text).toBe(`Engine accepted ${(32770).toLocaleString()} tokens`);
+    expect(stopped.stoppedEarly).toBe(PROBE_STOPPED_EARLY_NOTE);
+    expect(stopped.note).toContain("cancelled after 7 probes");
+
+    /* A recall that ended in the climb arrives as the server's note. */
+    const recall = probeVerdict({
+      ...found,
+      note: "the model answered a 49152-token prompt without the secret word: recall ends between 32768 and 49152 tokens",
+    });
+    expect(recall.proposed).toBe(36866);
+    expect(recall.note).toContain("recall ends between");
 
     /* A proposal on an inconclusive run is a shape the server does not
-     * produce (it proposes only when the run concluded); if one ever
+     * produce (it proposes whenever a size was accepted); if one ever
      * arrived, nothing is offered to fill. */
     const mixed = probeVerdict({ ...found, inconclusive: true, steps: [step(1024, "timed out")] });
     expect(mixed.proposed).toBeNull();
     expect(mixed.text).toMatch(/^Inconclusive/);
   });
 
-  it("an inconclusive run says why — timed out, error, truncated, floor rejected — and offers nothing", () => {
+  it("an inconclusive run says why — cancelled, timed out, error, truncated, floor rejected — and offers nothing", () => {
+    const cancelled = probeVerdict({
+      ...nothing,
+      stopped_early: true,
+      steps: [step(1048576, "cancelled", { detail: "stopped by the admin" })],
+    });
+    expect(cancelled.proposed).toBeNull();
+    expect(cancelled.text).toBe("Stopped before any size was accepted — nothing to propose.");
+    expect(cancelled.stoppedEarly).toBeNull();
+
     const timedOut = probeVerdict({
       ...nothing,
-      steps: [step(1048576, "timed out", { detail: "no first chunk within 600 s", seconds: 600 })],
+      stopped_early: true,
+      steps: [step(1048576, "timed out", { detail: "HTTP 504", seconds: 600 })],
     });
     expect(timedOut.proposed).toBeNull();
     expect(timedOut.text).toContain(`${(1048576).toLocaleString()}-token probe timed out`);
@@ -1030,6 +1051,7 @@ describe("context-length probe", () => {
 
     const failed = probeVerdict({
       ...nothing,
+      stopped_early: true,
       steps: [step(1048576, "rejected"), step(524288, "error", { detail: "connection reset" })],
     });
     expect(failed.proposed).toBeNull();
@@ -1043,7 +1065,7 @@ describe("context-length probe", () => {
       steps: [step(2048, "truncated"), step(1024, "truncated")],
     });
     expect(truncated.proposed).toBeNull();
-    expect(truncated.text).toContain("without the needle");
+    expect(truncated.text).toContain("without the secret word at every size");
     expect(truncated.text).toContain("drops the prompt's head");
 
     /* A timeout wins the wording over an earlier truncation: it is what
@@ -1054,30 +1076,33 @@ describe("context-length probe", () => {
 
     const floor = probeVerdict({
       ...nothing,
-      engine_hint: 512,
       steps: [step(2048, "rejected"), step(1024, "rejected")],
     });
     expect(floor.proposed).toBeNull();
     expect(floor.text).toBe(
       `Inconclusive — even the smallest probe (${(1024).toLocaleString()} tokens) was rejected.`,
     );
-    expect(floor.engineHint).toContain((512).toLocaleString());
 
     expect(probeVerdict(nothing).text).toBe("Inconclusive — no size could be confirmed.");
   });
 
+  it("probeInFlightText names the size being sent", () => {
+    expect(probeInFlightText(262144)).toBe(`Sending an estimated ${(262144).toLocaleString()} tokens…`);
+  });
+
   it("probeStepText words a step; probeOutcomeClass is CSS-safe", () => {
     expect(probeStepText(step(1048576, "rejected", { detail: "HTTP 400: too long" }))).toBe(
-      `${(1048576).toLocaleString()} tokens → rejected — HTTP 400: too long`,
+      `Sent an estimated ${(1048576).toLocaleString()} tokens → rejected — HTTP 400: too long`,
     );
-    expect(probeStepText(step(32768, "accepted", { prompt_tokens: 32770 }))).toBe(
-      `${(32768).toLocaleString()} tokens → accepted (engine counted ${(32770).toLocaleString()})`,
-    );
+    /* The engine's count replaces the server's "accepted; …" detail. */
+    expect(
+      probeStepText(step(32768, "accepted", { prompt_tokens: 32770, detail: "accepted; the engine counted 32770 prompt tokens" })),
+    ).toBe(`Sent an estimated ${(32768).toLocaleString()} tokens → accepted — the engine counted ${(32770).toLocaleString()}`);
     /* A truncated reply's usage count is not a count of anything trusted. */
     expect(probeStepText(step(32768, "truncated", { prompt_tokens: 32770 }))).toBe(
-      `${(32768).toLocaleString()} tokens → truncated`,
+      `Sent an estimated ${(32768).toLocaleString()} tokens → truncated`,
     );
-    expect(probeStepText(step(1024, "timed out"))).toBe(`${(1024).toLocaleString()} tokens → timed out`);
+    expect(probeStepText(step(1024, "timed out"))).toBe(`Sent an estimated ${(1024).toLocaleString()} tokens → timed out`);
     expect(probeOutcomeClass("timed out")).toBe("timed-out");
     expect(probeOutcomeClass("accepted")).toBe("accepted");
   });

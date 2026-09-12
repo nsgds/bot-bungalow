@@ -39,6 +39,17 @@ async def rows(app: FastAPI, table: str) -> list[dict[str, Any]]:
         await db.close()
 
 
+async def landed(client: httpx.AsyncClient, url: str = PROBE) -> dict[str, Any]:
+    """Poll the GET until the run the POST started has stored its result."""
+    for _ in range(400):
+        state = (await client.get(url, headers=as_admin())).json()
+        if not state["running"]:
+            assert state["result"] is not None, "the run ended without storing a result"
+            return state["result"]
+        await asyncio.sleep(0.01)
+    raise AssertionError("the probe never landed")
+
+
 async def detail_runs(client: httpx.AsyncClient, model: str = "test-model") -> dict[str, Any]:
     response = await client.get(EP, headers=as_admin())
     assert response.status_code == 200, response.text
@@ -97,14 +108,20 @@ async def test_probe_result_persists_and_a_rerun_replaces_it(
     # Nothing probed yet: the GET says so, in the shape the page restores from.
     response = await client.get(PROBE, headers=as_admin())
     assert response.status_code == 200
-    assert response.json() == {"running": False, "started_at": None, "result": None}
+    assert response.json() == {
+        "running": False,
+        "started_at": None,
+        "progress": None,
+        "result": None,
+    }
     assert (await detail_runs(client))["probe"] == {
         "running": False,
         "started_at": None,
         "ran_at": None,
     }
 
-    first = (await client.post(PROBE, headers=as_admin() | JSON)).json()
+    assert (await client.post(PROBE, headers=as_admin() | JSON)).status_code == 202
+    first = await landed(client)
     # The same form as the wizard's ran_at.
     assert isinstance(first["ran_at"], str) and first["ran_at"].endswith("+00:00")
     assert first["proposed_context_length"] == PROBE_START_TOKENS
@@ -113,10 +130,11 @@ async def test_probe_result_persists_and_a_rerun_replaces_it(
         ("ep-1", "test-model", first["ran_at"])
     ]
     assert json.loads(stored[0]["result"]) == first
-    # The GET returns exactly what the POST returned; the detail carries its ran_at.
+    # The GET returns exactly what was stored; the detail carries its ran_at.
     assert (await client.get(PROBE, headers=as_admin())).json() == {
         "running": False,
         "started_at": None,
+        "progress": None,
         "result": first,
     }
     assert (await detail_runs(client))["probe"]["ran_at"] == first["ran_at"]
@@ -124,8 +142,9 @@ async def test_probe_result_persists_and_a_rerun_replaces_it(
     assert (await rows(app, "model_settings"))[0]["context_length"] == 8192
 
     fake_openai.max_context_tokens = 40000
-    second = (await client.post(PROBE, headers=as_admin() | JSON)).json()
-    assert second["proposed_context_length"] == 40000
+    assert (await client.post(PROBE, headers=as_admin() | JSON)).status_code == 202
+    second = await landed(client)
+    assert second["proposed_context_length"] == 36864
     assert second["ran_at"] >= first["ran_at"]
     stored = await rows(app, "context_probes")
     assert len(stored) == 1 and json.loads(stored[0]["result"]) == second
@@ -140,7 +159,8 @@ async def test_probe_get_reports_a_run_in_flight_and_releases_after_the_store(
 ) -> None:
     await seed_model(app)
     # A previous result to hold still: a poll during THIS run must never read it.
-    previous = (await client.post(PROBE, headers=as_admin() | JSON)).json()
+    assert (await client.post(PROBE, headers=as_admin() | JSON)).status_code == 202
+    previous = await landed(client)
     reached = asyncio.Event()
     release = asyncio.Event()
     stored = asyncio.Event()
@@ -161,12 +181,17 @@ async def test_probe_get_reports_a_run_in_flight_and_releases_after_the_store(
     monkeypatch.setattr(contextprobe, "probe_stream", gated_stream)
     monkeypatch.setattr(admin_module, "store_context_probe", gated_store)
     fake_openai.max_context_tokens = 40000
-    run = asyncio.create_task(client.post(PROBE, headers=as_admin() | JSON))
+    assert (await client.post(PROBE, headers=as_admin() | JSON)).status_code == 202
     try:
         await asyncio.wait_for(reached.wait(), 5)
         state = (await client.get(PROBE, headers=as_admin())).json()
         assert state["running"] is True and state["result"] is None
         assert isinstance(state["started_at"], str)
+        since = state["progress"]["current"]["since"]
+        assert state["progress"] == {
+            "steps": [],
+            "current": {"tokens": PROBE_START_TOKENS, "since": since},
+        }
         runs = await detail_runs(client)
         assert runs["probe"]["running"] is True
         assert runs["probe"]["started_at"] == state["started_at"]
@@ -180,10 +205,10 @@ async def test_probe_get_reports_a_run_in_flight_and_releases_after_the_store(
     finally:
         release.set()
         release_store.set()
-    landed = (await run).json()
-    assert landed["proposed_context_length"] == 40000
+    result = await landed(client)
+    assert result["proposed_context_length"] == 36864
     state = (await client.get(PROBE, headers=as_admin())).json()
-    assert state["running"] is False and state["result"] == landed
+    assert state["running"] is False and state["result"] == result
     assert ("ep-1", "test-model", PROGRESS_KEY_SUFFIX) not in app.state.wizard_progress
     assert app.state.run_started_at == {}
 

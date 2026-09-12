@@ -53,6 +53,9 @@ describe("meterFigures", () => {
     expect(figures).toEqual({
       measured: 12000,
       added: 410,
+      replyEstimate: 400,
+      draftEstimate: 10,
+      attachmentEstimate: 0,
       used: 12410,
       room: 131072 - 4352,
       source: "usage",
@@ -84,8 +87,8 @@ describe("meterFigures", () => {
     const sane = meterFigures({ ...small, max_output_tokens: 2048, reserved: 2048 + 256 }, 0);
     expect(sane.room).toBe(8192 - 2304);
     expect(meterBand(sane.used, sane.room)).toBe("neutral");
-    expect(meterLabel(sane)).toBe("~400 / 5.9k");
-    expect(meterTitle(sane)).toContain("of 5,888 tokens");
+    expect(meterLabel(sane)).toBe("400 / 5.9k tokens");
+    expect(meterTitle(sane)).toContain("of 5,888,");
   });
 
   it("without a measured count the whole figure is the estimate", () => {
@@ -99,6 +102,10 @@ describe("meterFigures", () => {
     const figures = meterFigures(CONTEXT, 0, 1000);
     expect(figures.added).toBe(1400);
     expect(figures.used).toBe(13400);
+    /* The parts stay apart for the title. */
+    expect(figures.replyEstimate).toBe(400);
+    expect(figures.draftEstimate).toBe(0);
+    expect(figures.attachmentEstimate).toBe(1000);
     /* A negative extra is not a credit. */
     expect(meterFigures(CONTEXT, 0, -50).added).toBe(400);
   });
@@ -120,31 +127,44 @@ describe("meterBand", () => {
 });
 
 describe("meterLabel / meterTitle", () => {
-  it("measured: the count, the added part marked ~, and the room", () => {
-    const figures = meterFigures(CONTEXT, 40);
-    expect(meterLabel(figures)).toBe("12k +~410 / 127k");
-    expect(meterTitle(figures)).toBe(
-      "About 12,410 of 126,720 tokens: 12,000 measured by the model on its last reply, plus about 410 estimated since (its reply, your draft).",
+  it("the strip is the rounded total against the room, unit named", () => {
+    expect(meterLabel(meterFigures(CONTEXT, 40))).toBe("12.4k / 127k tokens");
+    expect(meterLabel(meterFigures({ ...CONTEXT, added_estimate: 0 }, 0))).toBe("12k / 127k tokens");
+  });
+
+  it("measured: leads with the model's count, then names each estimated part", () => {
+    expect(meterTitle(meterFigures(CONTEXT, 40))).toBe(
+      "12,000 tokens reported by the model at its last response, plus an estimated 400 for that response and 10 for your draft. Roughly 12,410 of 126,720.",
     );
-    /* Nothing added: no ~ part. */
-    expect(meterLabel(meterFigures({ ...CONTEXT, added_estimate: 0 }, 0))).toBe(
-      "12k / 127k",
+    /* No draft: the draft clause goes. */
+    expect(meterTitle(meterFigures(CONTEXT, 0))).toBe(
+      "12,000 tokens reported by the model at its last response, plus an estimated 400 for that response. Roughly 12,400 of 126,720.",
+    );
+    /* Attachments waiting in the composer are named, with or without a draft. */
+    expect(meterTitle(meterFigures(CONTEXT, 0, 1000))).toContain(
+      "and 1,000 for your attachments. Roughly 13,400 of 126,720.",
+    );
+    expect(meterTitle(meterFigures(CONTEXT, 40, 1000))).toContain(
+      "and 1,010 for your draft and attachments.",
+    );
+    /* Nothing estimated at all: just the count and the total. */
+    expect(meterTitle(meterFigures({ ...CONTEXT, added_estimate: 0 }, 0))).toBe(
+      "12,000 tokens reported by the model at its last response. Roughly 12,000 of 126,720.",
     );
   });
 
-  it("estimate: the whole figure carries the ~", () => {
+  it("estimate: says the model has not reported yet", () => {
     const figures = meterFigures({ ...CONTEXT, measured: null, source: "estimate" }, 0);
-    expect(meterLabel(figures)).toBe("~400 / 127k");
-    expect(meterTitle(figures)).toBe(
-      "About 400 of 126,720 tokens, estimated (no usage count from the model yet).",
-    );
+    expect(meterLabel(figures)).toBe("400 / 127k tokens");
+    expect(meterTitle(figures)).toBe("Not yet counted by the model. Roughly 400 of 126,720, estimated.");
   });
 
   it("a stale measured count with source estimate is treated as an estimate", () => {
     /* The server nulls `measured` after a compaction; should a payload ever
      * carry both, `source` decides. */
     const figures = meterFigures({ ...CONTEXT, source: "estimate" }, 0);
-    expect(meterLabel(figures)).toBe("~12.4k / 127k");
+    expect(meterLabel(figures)).toBe("12.4k / 127k tokens");
+    expect(meterTitle(figures)).toContain("Not yet counted by the model.");
   });
 });
 

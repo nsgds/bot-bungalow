@@ -6,6 +6,7 @@
     type AdminEndpointDetail,
     type AdminModelEntry,
     type ContextProbeResult,
+    type ProbeProgress,
     type Me,
     type ReasoningPreset,
     type ReasoningShape,
@@ -36,6 +37,7 @@
     RUN_ENDED_WITHOUT_RESULT,
     PROBE_COST_NOTE,
     PROBE_RUNNING_NOTE,
+    probeInFlightText,
     probeOutcomeClass,
     probeStepText,
     probeVerdict,
@@ -154,6 +156,10 @@
         previousRanAt: string | null;
         /* The result that was there before, handed back on an error. */
         heldResult: ContextProbeResult | null;
+        /* The steps landed so far and the size in flight, from the poll. */
+        progress: ProbeProgress;
+        /* The stop was asked for; the poll lands the run. */
+        cancelling: boolean;
       }
     | { phase: "done"; result: ContextProbeResult; seen: boolean }
     | { phase: "error"; message: string; seen: boolean; result: ContextProbeResult | null };
@@ -604,6 +610,8 @@
             startedAt: startedAtMs(probe.started_at),
             previousRanAt: probe.ran_at,
             heldResult: held?.phase === "done" ? held.result : null,
+            progress: { steps: [], current: null },
+            cancelling: false,
           };
           /* A run from elsewhere replaces the form's own question. */
           if (editingModel === row.model) probeArmed = false;
@@ -727,6 +735,9 @@
          * and drop the real one when the POST lands (a review measured
          * that order 14 times in 20 over loopback HTTP). */
         sawRunning ||= state.running;
+        if (slot?.phase === "running" && id === endpointId && state.running && state.progress) {
+          probes[model] = { ...slot, progress: state.progress };
+        }
         if (slot?.phase === "running" && id === endpointId && sawRunning && !state.running) {
           probes[model] =
             state.result !== null && state.result.ran_at !== slot.previousRanAt
@@ -879,9 +890,9 @@
       ?.scrollIntoView?.({ block: "center", behavior: "smooth" });
   }
 
-  /* The opt-in probe: one long POST, bounded server-side (20 minutes); the
-   * result proposes a number the admin fills in and saves — the route never
-   * writes the row. A 409 is the shared in-flight registry: a wizard run or
+  /* The opt-in probe: the POST starts a run the server owns (202) and the
+   * poll follows it — no time bound, Stop ends it; the result proposes a
+   * number the admin fills in and saves — the route never writes the row. A 409 is the shared in-flight registry: a wizard run or
    * another probe on this model. */
   async function measureContext(model: string) {
     probeArmed = false;
@@ -903,13 +914,17 @@
           : previous?.phase === "running"
             ? previous.heldResult
             : (previous?.result ?? null),
+      progress: { steps: [], current: null },
+      cancelling: false,
     };
     openPanel("probe", model);
-    void pollProbe(id, model, false);
     try {
-      const result = await api.admin.measureContext(id, model);
+      /* 202: the server owns the run from here; the poll — started only
+       * once the claim is known to exist, so it can never read the
+       * previous result as this run's — carries the steps and the landing. */
+      await api.admin.measureContext(id, model);
       if (id !== endpointId || probes[model]?.phase !== "running") return;
-      probes[model] = landedProbe(id, model, result);
+      void pollProbe(id, model, true);
     } catch (cause) {
       if (id !== endpointId || probes[model]?.phase !== "running") return;
       probes[model] = erroredProbe(
@@ -918,6 +933,29 @@
           ? PROBE_ALREADY_RUNNING
           : describeApiError(cause, "The measurement could not run"),
       );
+    }
+  }
+
+  /* Stop the run in flight. The server closes the request being prefilled
+   * and lands the run with what it measured; the poll reads that landing.
+   * A 404 means it already landed (or a restart took it) — the poll has
+   * it; any other failure re-enables the button for another try. */
+  async function cancelProbe(model: string) {
+    const id = endpointId;
+    const slot = probes[model];
+    if (slot?.phase !== "running" || slot.cancelling) return;
+    probes[model] = { ...slot, cancelling: true };
+    try {
+      await api.admin.cancelProbe(id, model);
+    } catch (cause) {
+      const current = probes[model];
+      if (
+        current?.phase === "running" &&
+        id === endpointId &&
+        !(cause instanceof ApiError && cause.status === 404)
+      ) {
+        probes[model] = { ...current, cancelling: false };
+      }
     }
   }
 
@@ -984,7 +1022,7 @@
     </div>
     {#if modelErrors.context_length}<p class="field-error">{modelErrors.context_length}</p>{/if}
     <!-- ONE live region for the whole panel, always mounted: a run this UI
-         itself calls a 20-minute wait must announce how it ended, while the
+         itself calls a minutes-long wait must announce how it ended, while the
          steps list, the "Use N" button and the ticking clock stay outside it.
          The error phase says nothing here — its own paragraph is a live
          region carrying the actual message, and two would announce twice. -->
@@ -995,7 +1033,9 @@
         {@const measured = probeVerdict(probe.result)}
         Context length measurement finished for {model} — {measured.proposed === null
           ? "inconclusive."
-          : `engine accepted ${measured.proposed.toLocaleString()} tokens.`}
+          : `engine accepted ${measured.proposed.toLocaleString()} tokens${
+              probe.result.stopped_early ? " (stopped early)" : ""
+            }.`}
       {/if}
     </p>
     {#if probeArmed && probe === null}
@@ -1018,8 +1058,10 @@
       </div>
     {/if}
     <p class="hint">
-      Required. The standard /v1/models schema carries no metadata, so this is your assertion —
-      the wizard reports it as asserted, not tested.
+      Required. Nothing in the standard API reports a model's window, so this is your assertion
+      — the wizard reports it as asserted, not tested. Measure context length, below, finds the
+      largest prompt the model both accepts and recalls the start of, and proposes that number
+      here.
     </p>
     <label class="check">
       <input type="checkbox" name="enabled" bind:checked={modelForm.enabled} disabled={!canEnable(modelForm)} />
@@ -1411,12 +1453,49 @@
   {@const probe = probes[model]}
   <Panel name="probe-panel" title="Context length — {model}" onclose={closePanel}>
     {#if probe.phase === "running"}
+      <!-- Spinner beside a text block (not a wrapping flex row: a long note
+           as a flex item drops under the spinner and leaves it alone on a
+           line); the clock on its own line, like the wizard's. -->
       <p class="probe running">
         <span class="spinner" aria-hidden="true"></span>
-        <span>{PROBE_RUNNING_NOTE}</span>
-        <span class="elapsed">Elapsed {elapsedLabel((probeNow - probe.startedAt) / 1000)}.</span>
+        <span class="running-text">
+          {PROBE_RUNNING_NOTE}
+          <span class="clock">Elapsed {elapsedLabel((probeNow - probe.startedAt) / 1000)}.</span>
+        </span>
       </p>
-      <p class="hint">Hiding this keeps the measurement running; the form's button shows its state.</p>
+      <!-- The steps as they land (rejections take seconds; the wait is an
+           accepted size's prefill, so the in-flight row carries its own
+           clock, from the server's send time), in the same box as a landed
+           result so the two states line up. -->
+      <div class="probe result">
+        <ol class="probe-steps live">
+          {#each probe.progress.steps as step, index (index)}
+            <li class={probeOutcomeClass(step.outcome)}>{probeStepText(step)}</li>
+          {/each}
+          {#if probe.progress.current !== null}
+            <li class="in-flight">
+              {probeInFlightText(probe.progress.current.tokens)}
+              <span class="elapsed"
+                >{elapsedLabel((probeNow - startedAtMs(probe.progress.current.since)) / 1000)}</span
+              >
+            </li>
+          {/if}
+        </ol>
+        <p class="again">
+          <button
+            type="button"
+            class="secondary small probe-stop"
+            disabled={probe.cancelling}
+            onclick={() => void cancelProbe(model)}
+          >
+            {probe.cancelling ? "Stopping…" : "Stop measuring"}
+          </button>
+        </p>
+        <p class="hint">
+          Stopping keeps the sizes accepted so far as the result. Hiding this keeps the
+          measurement running; the form's button shows its state.
+        </p>
+      </div>
     {:else if probe.phase === "error" && probe.result === null}
       <p class="probe error" role="alert">{probe.message}</p>
       <p class="hint">Hide this to try again from the form's button.</p>
@@ -1448,7 +1527,7 @@
             </button>
           {/if}
         </p>
-        {#if verdict.engineHint !== null}<p class="hint">{verdict.engineHint}</p>{/if}
+        {#if verdict.stoppedEarly !== null}<p class="hint stopped-early">{verdict.stoppedEarly}</p>{/if}
         {#if verdict.note !== null}<p class="hint">{verdict.note}</p>{/if}
         <p class="hint">Nothing is written until you save the form.</p>
         {#if rerunArmed}
@@ -1659,10 +1738,17 @@
 
   .probe.running {
     display: flex;
-    align-items: center;
-    flex-wrap: wrap;
+    align-items: flex-start;
     gap: 0.5rem;
     color: var(--fg-dim);
+  }
+
+  .probe.running .spinner {
+    margin-top: 0.15rem;
+  }
+
+  .probe.running .clock {
+    display: block;
   }
 
   .spinner {
@@ -1721,6 +1807,11 @@
     color: var(--accent-text);
   }
 
+  .probe-steps .in-flight {
+    font-style: italic;
+  }
+
+  .probe-steps .cancelled,
   .probe-steps .truncated,
   .probe-steps .timed-out,
   .probe-steps .error {

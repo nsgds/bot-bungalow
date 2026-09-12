@@ -42,7 +42,9 @@
   </button>
   {#if expanded}
     <div class="body">
-      <Markdown source={text} />
+      <!-- live: patched in place (morph), so a code block's node — and the
+           horizontal scroll bound to it — survives each chunk, as in the reply. -->
+      <Markdown source={text} {live} />
     </div>
   {/if}
 </div>

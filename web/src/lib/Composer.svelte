@@ -157,8 +157,10 @@
     !locked && (value.trim() !== "" || attachments.length > 0) && !inFlight,
   );
 
+  /* Enter inserts a newline; Ctrl/Cmd+Enter sends. On a phone the on-screen
+   * keyboard's Enter therefore never sends — the button is the way. */
   function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
       event.preventDefault();
       if (sendable) onsend();
     }
@@ -335,7 +337,13 @@
         {cancelling ? "Cancelling…" : "Cancel"}
       </button>
     {:else}
-      <button class="send" disabled={!sendable} onclick={() => onsend()}>Send</button>
+      <button
+        class="send"
+        disabled={!sendable}
+        title="Send (Ctrl+Enter)"
+        aria-keyshortcuts="Control+Enter Meta+Enter"
+        onclick={() => onsend()}>Send</button
+      >
     {/if}
   </div>
   <div class="toggles">

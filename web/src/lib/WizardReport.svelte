@@ -133,9 +133,11 @@
   {#if running}
     <p class="running">
       <span class="spinner" aria-hidden="true"></span>
-      Running — each step below lands as it finishes, the report and the proposal with the
-      run; expect 4–8 minutes on a slow local model.
-      Elapsed <span aria-hidden="true">{elapsed}</span>.
+      <span class="running-text">
+        Running — each step below lands as it finishes, the report and the proposal with the
+        run; expect 4–8 minutes on a slow local model.
+        <span class="clock">Elapsed <span aria-hidden="true">{elapsed}</span>.</span>
+      </span>
     </p>
     <ol class="steps">
       {#each liveSteps as step (step.id)}
@@ -333,6 +335,12 @@
     align-items: center;
     gap: 0.5rem;
     color: var(--fg-dim);
+  }
+
+  /* Its own line at every width: the clock is what the eye returns to.
+   * Not `.elapsed` — bw.css de-emphasises that class for the chat's timer. */
+  .clock {
+    display: block;
   }
 
   .spinner {

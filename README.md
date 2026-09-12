@@ -135,7 +135,10 @@ switches. Each one has a URL, `/c/<id>`, that survives a reload and can be
 bookmarked or opened on another of your devices; an id that is not yours —
 or no longer exists — lands on a not-found page offering a new chat, the
 same either way. Rename one by clicking its title in the header (Enter
-saves, Escape cancels); a title is at most 60 characters.
+saves, Escape cancels); a title is at most 60 characters. In the composer,
+Enter starts a new line; Ctrl+Enter (Cmd+Enter on a Mac) sends, as does the
+Send button — on a phone, where the on-screen keyboard's Enter is a newline
+too, the button is the way.
 
 The conversation list is a sidebar on a wide screen and a drawer on a
 phone. On a wide screen the button at the left of the header collapses it
@@ -336,8 +339,9 @@ Every model has a context length its admin asserted, and a conversation
 grows toward it: the system prompt, every turn so far (with its reasoning,
 on a model that replays it), every attachment re-sent, and the message you
 are typing. A thin **context meter** beside the composer shows how much of
-it is spoken for — a bar and a number, `12.4k / 118k`, from the first reply
-on. Hover (or tap) for the exact figures and where they come from. Room is
+it is spoken for — a bar and a number, `12.4k / 118k tokens`, from the first
+reply on. Hover (or tap) for the exact figures and where they come from: the
+count the model reported, then each estimated part on its own. Room is
 the context length minus what the server holds back for the reply — the
 model's output cap plus a small margin — the very number the server refuses
 a send on, so the meter and the "does not fit" error never disagree. The
@@ -351,8 +355,8 @@ ground truth, not a guess (streamed requests ask for it with
 `stream_options.include_usage`, which the endpoint's *Send include_usage*
 setting controls). Whatever was added since — the reply itself and your
 draft — is estimated at four characters per token (images at the fixed
-estimate described under [Attachments](#attachments)), and that part is
-marked `~`. When no count exists — an endpoint that never reports usage,
+estimate described under [Attachments](#attachments)); the hover text names
+each estimated part separately. When no count exists — an endpoint that never reports usage,
 messages from before the upgrade, or a conversation that was just
 compacted — the whole figure is an estimate, and the meter says so: it is
 degraded, not hidden. A conversation that no longer fits is refused before
@@ -420,9 +424,9 @@ The gear at the bottom of the sidebar opens `/settings`:
   amber) and *Forest* (moss green). *High contrast*: *Black & White* and
   *B&W Inverted* — pure black and white and nothing else, no greys: secondary
   text is lighter and smaller rather than dimmer, hover and selection are
-  outlines rather than fills, a disabled control is dashed rather than
-  faded, and the context meter's three bands are solid, striped and
-  hollow. Every scheme clears the 4.5:1 text-contrast bar on every text
+  outlines rather than fills, a disabled control is dashed and dithered
+  rather than faded, spinners show a cutout so their turning is visible,
+  and the context meter's three bands are solid, striped and hollow. Every scheme clears the 4.5:1 text-contrast bar on every text
   surface, checked by a test rather than by eye. There is no separate light/dark
   switch; each scheme is complete, native controls included. Clicking a
   swatch applies it at once and saves it. The logo in the sidebar follows
@@ -847,60 +851,69 @@ alone, with the reply capped at about a thousand tokens — small beside the
 prompt, but room enough for a model that thinks before answering. Reasoning
 is switched OFF for the measurement where the model has an off setting: the
 window belongs to the engine, not to the setting, and a model that spends
-the reply budget thinking never gets to the word. Sizes descend from about
-a million tokens, halving each time, until the engine accepts one; then a
-short bisection between the last rejection and the first acceptance
-narrows the answer. Rejections are practically free on an engine that
-checks the length before scheduling the request (vLLM does: a rejection
-answers in a fraction of a second, an acceptance takes the whole prefill)
-— so **the cost of a run is a single full prefill, the first accepted
-prompt.** On a metered endpoint
-that prefill costs money; on a shared local engine it occupies the model
-for as long as a full-window prompt takes to process. The page says so
-before *Measure now*.
+the reply budget thinking never gets to the word.
 
-Four rules keep the answer honest. **The engine's own statement wins.**
-Most engines refuse an over-long prompt with a message naming the window
-("maximum context length is N tokens"); when the run has seen one, the first
-prompt the engine took at half that size or more settles it — the proposal
-is the stated N, marked as the engine's own — and the secret word then only
-says something about recall (below). On a long-context model the word can
-stop coming back well before the engine's real limit — on one 262k-token
-model tested, from about 150k tokens while 200k-token prompts were taken —
-so a needle alone would propose a window far too small. Without a stated
-limit, a reply that
-finished without the secret word counts as *truncated*: an engine that
-silently drops the head of an over-long prompt answers the very first probe
-with a 200 and would otherwise be measured at a million tokens, so such a
-size is treated as too large, and a run in which every accepted size was
-truncated is inconclusive; the result carries a note that the missing word
-may equally be the model's recall fading, which it cannot tell apart. (The
-word is matched whatever case the model echoes it in, and a reply that
-simply ran out of its cap is not read as a dropped head — that says nothing
-about the size, so the run stops and says so.) A
-**timeout is inconclusive, not "too large"**: a probe that does not answer
-— a 504 from a router in front of the engine, or the app's own ten-minute
-bound on one probe — says nothing about the window, so the run stops there
-and proposes nothing rather than guessing lower. And when no limit was stated, the
-proposal is the engine's own count of the largest accepted prompt
-(`usage.prompt_tokens`), falling back to the nominal size, marked as an
-estimate, when the engine reports no usage.
+The search has two phases. Sizes **descend** from about a million tokens,
+halving each time, until the model answers one with the secret word. Then
+the search **climbs** back toward the last size that was too large, by
+bisection: a rejection narrows the answer from above for free, and the next
+prompt the engine actually processes ends the run — with the word, it is the
+proposal; without it, the model's recall ends between the two sizes and the
+earlier acceptance stands. Rejections are practically free on an engine
+that checks the length before scheduling the request (a rejection answers
+in a fraction of a second, an acceptance takes the whole prefill), so **a
+run normally costs two prefills** — the first accepted prompt's, plus at
+most one more in the climb; a reply the engine processed but answered
+without the word is a prefill too, so a model whose recall ends well below
+the window pays one more for each such size the descent meets — and lands
+within about a sixty-fourth of the smaller of the engine's limit and the
+model's recall. On a metered endpoint those prefills cost money; on a
+shared local engine they occupy the model for as long as a full-window
+prompt takes to process. The page says so before *Measure now*.
+
+Only the standard API is assumed: prompts are accepted or refused, and the
+engine's own count of an accepted prompt (`usage.prompt_tokens`) is the
+proposal, falling back to the nominal size, marked as an estimate, when the
+engine reports no usage. Nothing is read from an error message's wording —
+an engine that names its window in a refusal is not taken at its word,
+because a model can stop recalling well before that limit, and the size it
+still recalls at is the one the *Context length* field should hold.
+
+Three rules keep the answer honest. A reply that finished **without the
+secret word** counts as *too large*: an engine that silently drops the head
+of an over-long prompt answers the very first probe with a 200 and would
+otherwise be measured at a million tokens, and a model whose recall fades
+before its window has, for this purpose, run out of window. The result
+says which of the two it could not tell apart. (The word is matched
+whatever case the model echoes it in, and a reply that simply ran out of
+its cap is not read as a dropped head — that says nothing about the size,
+so the run stops and says so.) A **timeout is inconclusive, not "too
+large"**: a 504 from a router in front of the engine says nothing about the
+window, so the run stops there rather than guessing lower. And **the run
+has no time bound of its own**: after the engine has answered with headers,
+the wait is the prefill, which on a slow model with a large window is
+minutes — the page shows an elapsed clock and every probe as it lands, and
+**Stop measuring** ends the run whenever you decide to, closing the request
+in flight (the engine frees its slot) and keeping the largest size accepted
+so far as the result, marked *stopped early*. A run stopped by anything —
+you, a timeout, an error — proposes what it had accepted by then, and says
+that the window may be larger.
 
 The result lists every probe — size, outcome, seconds — and, when there
-is one, the proposal: *Engine accepted N tokens — Use N*, or *The engine states an
-N-token maximum — Use N* when its rejection named the window. **Use N** fills
+is one, the proposal: *Engine accepted N tokens — Use N*. **Use N** fills
 the field; nothing is written to the model until you save, and a run that
-ends inconclusive (timed out, truncated, an upstream error, or the smallest
-size refused) says why and offers no number. The result itself is kept
+ends with nothing accepted (stopped before the first acceptance, a timeout
+or an error before it, the smallest size refused, or every size answered
+without the word) says why and offers no number. The result itself is kept
 (one per model, replaced by the next run), so leaving the page and coming
-back finds *Measuring…* still ticking, or *Result ready* until you open it. The whole run is bounded at
-twenty minutes and may take that long on a slow model — the page shows an
-elapsed clock — and a wizard run or another measurement in flight for the
-same model is refused (409) rather than doubled up, in either direction: a
-wizard started from a second tab while a measurement runs is refused the
-same way. The measurement writes
-nothing to the model's row or to the wizard's stored run; like the
-wizard's proposal, it is confirmed through the form.
+back finds *Measuring…* still ticking — with the probes so far — or *Result
+ready* until you open it. A wizard run or another measurement in flight for
+the same model is refused (409) rather than doubled up, in either direction:
+a wizard started from a second tab while a measurement runs is refused the
+same way. A restart of the app while a measurement runs stops it like
+*Stop measuring* would, keeping what it had. The measurement writes nothing
+to the model's row or to the wizard's stored run; like the wizard's
+proposal, it is confirmed through the form.
 
 ### Upgrading from 0.1.0
 
@@ -992,27 +1005,31 @@ curl -sS -X POST http://localhost:8080/api/admin/endpoints/$EP/models/my-model/w
 
 Measure the context length, for a number rather than a guess — `POST
 /api/admin/endpoints/$EP/models/my-model/measure-context` (an empty JSON
-body; no settings row needed) runs the descending probe described under
-[Measuring the context length](#measuring-the-context-length) and returns
-`{ran_at, proposed_context_length, source, inconclusive, largest_accepted,
-engine_hint, note, steps}`: `source` is `"engine"` when the engine stated
-its own limit in a rejection and a later probe reached at least half of
-it, `"usage"` when the proposal is the engine's own prompt count,
-`"estimate"` when it is the nominal size, `null` when there is no
-proposal; `steps` is `[{tokens, outcome, detail, seconds, prompt_tokens}]`
-with `outcome` one of `accepted`, `rejected`, `truncated`, `timed out`,
-`error`; `engine_hint` is the limit the engine named in a rejection, when
-it named one; `note` explains a proposal worth a caveat. The result is
-stored per model (the admin page restores it); the model row is not
-written — pass the
-proposal into the `PUT` below yourself — answers 409 `already_running`
-while a wizard run or another measurement is in flight for the model (and
-refuses a wizard asked for meanwhile, the same way), and can take up to
-twenty minutes:
+body; no settings row needed) starts the probe described under
+[Measuring the context length](#measuring-the-context-length) and answers
+202 `{running: true, started_at}` at once: the run is the server's from
+there, with no time bound of its own. `GET` the same path to follow it —
+`{running, started_at, progress, result}`, where `progress` is `{steps,
+current: {tokens, since} | null}` while it runs and `result` the stored
+outcome once it has landed: `{ran_at, proposed_context_length, source,
+inconclusive, stopped_early, largest_accepted, note, steps}`. `source` is
+`"usage"` when the proposal is the engine's own prompt count, `"estimate"`
+when it is the nominal size, `null` when there is no proposal; `steps` is
+`[{tokens, outcome, detail, seconds, prompt_tokens}]` with `outcome` one of
+`accepted`, `rejected`, `truncated`, `timed out`, `error`, `cancelled`;
+`stopped_early` says the search did not run to its end (the proposal is
+then the largest size accepted by then, and `note` says so). `POST …/
+measure-context/cancel` stops a running measurement (202; 404
+`not_running` otherwise). The result is stored per model (the admin page
+restores it); the model row is not written — pass the proposal into the
+`PUT` below yourself. The start answers 409 `already_running` while a
+wizard run or another measurement is in flight for the model (and refuses
+a wizard asked for meanwhile, the same way):
 
 ```sh
 curl -sS -X POST http://localhost:8080/api/admin/endpoints/$EP/models/my-model/measure-context \
   -H 'Content-Type: application/json' -d '{}'
+curl -sS http://localhost:8080/api/admin/endpoints/$EP/models/my-model/measure-context
 ```
 
 Enable a model — `context_length` is mandatory; the optional fields are

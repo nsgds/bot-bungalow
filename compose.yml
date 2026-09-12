@@ -5,8 +5,9 @@ services:
   bungalow:
     build: .
     # Room for the graceful-shutdown budget (Dockerfile CMD): 3s connection
-    # grace + the 5s in-flight drain bound + client close. Docker's default
-    # 10s would leave under 2s for the drain's rollback commits to land.
+    # grace + up to 5s for a running context probe to store its partial
+    # result + the 5s in-flight drain bound + client close. Docker's default
+    # 10s would cut the drain's rollback commits off.
     stop_grace_period: 15s
     # Hard ceiling on the image-decode envelope, sized from one deployment's
     # measurements (yours may differ): the app idled near 100 MB RSS; one

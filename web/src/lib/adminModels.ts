@@ -931,21 +931,30 @@ export function flagText(flag: unknown): string {
 
 /* ---- Context-length probe --------------------------------------------- */
 
-/* The wire shape is api.ts's ContextProbeResult: POST …/measure-context, one
- * long call, never writing the row. The helpers below word it for the model
- * form; the number offered to fill context_length is the window the engine
- * named in a rejection when a later probe of at least half that size was
- * accepted ("engine"), else the engine's own usage count of the largest
- * accepted probe ("usage"), else its nominal size when usage never arrived
- * ("estimate"). */
+/* The wire shape is api.ts's ContextProbeResult, read from GET
+ * …/measure-context once the run the POST started has landed; nothing
+ * writes the row. The helpers below word it for the model form; the number
+ * offered to fill context_length is the engine's own usage count of the
+ * largest accepted probe ("usage"), else its nominal size when usage never
+ * arrived ("estimate") — from any run that accepted a size, a stopped one
+ * included. */
 
 /* Stated before the run: rejections cost nothing (the engine refuses before
- * any GPU work) but the first accepted probe is a full prefill. */
+ * any GPU work) but an accepted probe is a full prefill, and a run has at
+ * most two. */
 export const PROBE_COST_NOTE =
-  "Sends prompts up to 1M tokens — rejections are free, the first accepted one is a full " +
-  "prefill; on a metered endpoint that costs money.";
+  "Sends prompts up to 1M tokens — rejections are free; every prompt the engine processes " +
+  "is a full prefill, normally two per run (more when the model answers without the secret " +
+  "word at large sizes); on a metered endpoint that costs money.";
 
-export const PROBE_RUNNING_NOTE = "Measuring — may take up to 20 minutes on a slow model.";
+/* No time bound of the run's own: a full-window prefill on a slow model is
+ * minutes, and Cancel keeps whatever was accepted so far. */
+export const PROBE_RUNNING_NOTE =
+  "Measuring — a full-window prefill can take many minutes on a slow model. " +
+  "Stop measuring keeps the sizes accepted so far.";
+
+/* The caveat under a proposal from a run that did not search to its end. */
+export const PROBE_STOPPED_EARLY_NOTE = "Stopped early — the window may be larger than this.";
 
 /* The 409 both long actions answer with: they share one in-flight registry
  * per (endpoint, model), so whichever is asked for second — a probe while a
@@ -966,12 +975,15 @@ export function elapsedLabel(seconds: number): string {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
 
-/* One step as a line: the nominal size, the outcome, then the engine's own
- * prompt count and the scrubbed detail when present. */
+/* One step as a line. The size sent is an ESTIMATE (the prompt is built at
+ * four characters per token, and a tokenizer counts differently — on one
+ * model about three quarters of it), so it is labelled as one; the engine's
+ * own count, when it arrived, is the number that matters and replaces the
+ * server's "accepted; …" detail, which would repeat it. */
 export function probeStepText(step: ContextProbeStep): string {
-  let line = `${step.tokens.toLocaleString()} tokens → ${step.outcome}`;
+  let line = `Sent an estimated ${step.tokens.toLocaleString()} tokens → ${step.outcome}`;
   if (step.prompt_tokens !== null && step.outcome === "accepted") {
-    line += ` (engine counted ${step.prompt_tokens.toLocaleString()})`;
+    return `${line} — the engine counted ${step.prompt_tokens.toLocaleString()}`;
   }
   if (step.detail !== "") line += ` — ${step.detail}`;
   return line;
@@ -987,20 +999,24 @@ export interface ProbeVerdict {
   proposed: number | null;
   /* One sentence: what was found, or why nothing was. */
   text: string;
-  /* The size the engine's own rejection named, when its wording carried one. */
-  engineHint: string | null;
-  /* The server's caveat about the run — a recall that faded before the
-   * window, or a missing word it could not attribute; null when none. */
+  /* PROBE_STOPPED_EARLY_NOTE beside a proposal from a run that was
+   * cancelled, timed out or failed before its search ended; null otherwise. */
+  stoppedEarly: string | null;
+  /* The server's caveat about the run — a recall that ended before the
+   * engine's window, or a stop it recorded; null when none. */
   note: string | null;
 }
 
-/* Why an inconclusive run found nothing, from its steps. A timeout says
- * nothing about the size (the run stops there); a needle-less 200 means
- * the engine truncates the prompt's head, so no accepted size is trusted;
- * an error stops the run; and every size down to the floor rejected leaves
- * nothing to bisect. */
+/* Why an inconclusive run found nothing, from its steps. A cancel before
+ * any acceptance; a timeout says nothing about the size (the run stops
+ * there); a needle-less 200 means the engine truncates the prompt's head
+ * or the model recalls nothing at that size; an error stops the run; and
+ * every size down to the floor rejected leaves nothing to climb from. */
 function inconclusiveText(result: ContextProbeResult): string {
   const steps = result.steps;
+  if (steps.some((step) => step.outcome === "cancelled")) {
+    return "Stopped before any size was accepted — nothing to propose.";
+  }
   const timedOut = steps.find((step) => step.outcome === "timed out");
   if (timedOut !== undefined) {
     return (
@@ -1016,8 +1032,8 @@ function inconclusiveText(result: ContextProbeResult): string {
   }
   if (steps.some((step) => step.outcome === "truncated")) {
     return (
-      "Inconclusive — the engine answered without the needle: it silently drops the " +
-      "prompt's head, so no size it accepts can be trusted."
+      "Inconclusive — the engine answered without the secret word at every size: it drops " +
+      "the prompt's head, or the model recalls nothing even at the smallest size."
     );
   }
   if (steps.length > 0 && steps.every((step) => step.outcome === "rejected")) {
@@ -1028,38 +1044,28 @@ function inconclusiveText(result: ContextProbeResult): string {
 }
 
 export function probeVerdict(result: ContextProbeResult): ProbeVerdict {
-  const engineHint =
-    result.engine_hint === null
-      ? null
-      : `The engine's own rejection named ${result.engine_hint.toLocaleString()} tokens.`;
   const proposed = result.proposed_context_length;
-  /* A number to fill is offered only by a run that CONCLUDED: a stopped run
-   * proposes nothing (the server assigns the proposal under `not
-   * inconclusive`), and the flag is read here too so a mixed shape from an
-   * older or misbehaving server falls through to "why nothing was found"
-   * rather than filling the field from a search that never finished. */
+  /* A number is offered whenever a size was accepted — the server proposes
+   * the largest one even from a run that stopped early, and says so; the
+   * `inconclusive` flag is read here too so a mixed shape from an older or
+   * misbehaving server falls through to "why nothing was found". */
   const note = result.note ?? null;
   if (proposed !== null && !result.inconclusive) {
-    if (result.source === "engine") {
-      /* The engine named its window in a rejection and took a prompt of at
-       * least half that size: its statement, not our needle, is the answer. */
-      return {
-        proposed,
-        text: `The engine states a ${proposed.toLocaleString()}-token maximum`,
-        engineHint: null,
-        note,
-      };
-    }
     const estimated =
       result.source === "estimate" ? " (estimated — the engine reported no usage)" : "";
     return {
       proposed,
       text: `Engine accepted ${proposed.toLocaleString()} tokens${estimated}`,
-      engineHint,
+      stoppedEarly: result.stopped_early ? PROBE_STOPPED_EARLY_NOTE : null,
       note,
     };
   }
-  return { proposed: null, text: inconclusiveText(result), engineHint, note };
+  return { proposed: null, text: inconclusiveText(result), stoppedEarly: null, note };
+}
+
+/* The in-flight row of the live step list: what is being sent now. */
+export function probeInFlightText(tokens: number): string {
+  return `Sending an estimated ${tokens.toLocaleString()} tokens…`;
 }
 
 /* ---- Model rows ------------------------------------------------------------- */

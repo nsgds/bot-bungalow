@@ -4,6 +4,53 @@ Notable changes to Bot Bungalow. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-09-12
+
+The context-length measurement reworked around the standard API alone,
+with no time bound and a Stop button, plus a round of interface fixes from
+daily use. No migration.
+
+### Changed
+
+- The context-length measurement no longer reads the engine's error
+  wording for a stated window: only the standard API is assumed, and the
+  proposal is the largest prompt the model both accepted and recalled the
+  secret word from. After the first acceptance the search climbs back
+  toward the last size that was too large — rejections narrow it for free,
+  and the next reply the engine processes ends the run — so a run normally
+  costs two prefills (the first accepted one plus at most one more in the
+  climb; a reply answered without the word is a prefill too), where it used
+  to bisect through several.
+- The measurement has no time bound of its own any more (a full-window
+  prefill on a slow model took longer than the old ten-minute bound and was
+  thrown away at 90 %); the engine's connect timeout still applies. It runs
+  as a job the server owns: the start answers at once, the page lists every
+  probe as it lands (each size labelled as the estimate it is, beside the
+  engine's own count once it answered) with the size in flight on its own
+  clock, **Stop measuring** closes the request in flight and keeps the largest size
+  accepted so far as the result, marked stopped early, and a restart of the
+  app stops a running measurement the same way. A stuck measurement no
+  longer blocks re-runs until a restart. Headless callers: the start now
+  answers 202 and the result is read from the GET, which also carries the
+  live progress; the result has `stopped_early` and no longer `engine_hint`
+  or the `"engine"` source; `POST …/measure-context/cancel` is new.
+- The composer's Enter key inserts a newline; Ctrl+Enter or Cmd+Enter sends
+  (the Send button says so on hover). On a phone the on-screen keyboard's
+  Enter no longer sends — use the button.
+- The context meter's strip reads as the rounded total against the room with
+  the unit named (`12.4k / 127k tokens`). Its hover title and menu line lead
+  with the model's own count and name each estimated part separately: the
+  latest response, the draft, attachments waiting to go.
+- The wizard's elapsed clock sits on its own line.
+- Black & White and B&W Inverted: spinners show a cutout so their rotation is
+  visible, and disabled controls are dithered through a checkerboard rather
+  than dashed alone.
+
+### Fixed
+
+- Code blocks inside the Reasoning section can be scrolled horizontally while
+  the trace is still streaming; each chunk used to reset the scroll position.
+
 ## [0.2.0] — 2026-09-10
 
 Attachments, a system-prompt library, per-model reasoning configuration with

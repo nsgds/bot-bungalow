@@ -22,6 +22,12 @@ from bungalow.routes import settings as settings_routes
 from bungalow.streamhub import hub
 from bungalow.upstream import make_client
 
+# How long shutdown waits for stopped probes to store their partial results:
+# the cancel closes the request at once and the store is milliseconds, and the
+# whole budget (uvicorn's 3 s + this + the 5 s drain) must fit compose.yml's
+# stop_grace_period.
+PROBE_SHUTDOWN_WAIT_S = 5.0
+
 # One static header set, API and SPA alike. The CSP permits what the built
 # SPA needs — same-origin scripts/styles (the current bundle has no inline
 # ones) and same-origin fetch/SSE via default-src — while img-src stays
@@ -138,6 +144,15 @@ def create_app(
         # this shutdown half once client connections close, so the Dockerfile's
         # --timeout-graceful-shutdown bounds that wait (attached clients miss
         # the terminal event and refetch).
+        # Context probes are stopped like a user's Cancel would: each lands
+        # with what it measured so far (a restart mid-prefill keeps the
+        # accepted sizes, marked stopped early) — bounded, before the client
+        # they stream through closes.
+        runs = list(app.state.probe_runs.values())
+        for run in runs:
+            run["cancel"].set()
+        if runs:
+            await asyncio.wait([run["task"] for run in runs], timeout=PROBE_SHUTDOWN_WAIT_S)
         await hub.drain()
         await app.state.http.aclose()
 
@@ -157,6 +172,10 @@ def create_app(
     app.state.wizard_progress = {}
     # When each in-flight run started, keyed like wizard_progress.
     app.state.run_started_at = {}
+    # The context probes running RIGHT NOW: key -> {task, cancel}, so the
+    # DELETE twin can stop one and shutdown can stop them all. In-process,
+    # like the rest.
+    app.state.probe_runs = {}
 
     # Registration order matters: the last-added middleware runs outermost.
     # The body cap goes in first, innermost, so its 413s ride out
