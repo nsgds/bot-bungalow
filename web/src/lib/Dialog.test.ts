@@ -80,6 +80,10 @@ describe("Dialog", () => {
     expect(close).not.toBeNull();
     expect(extra!.compareDocumentPosition(close!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(close?.querySelector("svg")).not.toBeNull();
+    /* Both in one group after the title, so a narrow header wraps them
+     * together (M8.13). */
+    const tools = header?.querySelector(".tools");
+    expect(Array.from(tools?.children ?? [])).toEqual([extra, close]);
     /* No URL: a read-only viewer leaves history alone. */
     expect(location.pathname).toBe("/");
   });
@@ -89,6 +93,7 @@ describe("Dialog", () => {
     const header = dialog().querySelector("header");
     expect(header?.querySelector(".extra")).toBeNull();
     expect(header?.children).toHaveLength(2);
+    expect(header?.querySelector(".tools")?.children).toHaveLength(1);
   });
 
   it("the Close button closes and reports once", () => {

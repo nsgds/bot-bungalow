@@ -1,8 +1,8 @@
 """Per-user settings: the defaults without a row (and GET creating
 none), the PUT round trip and upsert, strict validation — every key
-required, strict booleans, the color_scheme id pattern, and no
-unknown key, the retired ``default_reasoning`` included — and per-user
-scoping."""
+required (the M8.5 ``font`` and ``text_size`` ids included), strict
+booleans, the id pattern on all three ids, and no unknown key, the
+retired ``default_reasoning`` included — and per-user scoping."""
 
 from typing import Any
 
@@ -15,6 +15,8 @@ from bungalow.routes.settings import DEFAULT_SETTINGS
 
 CHOSEN = {
     "color_scheme": "slate",
+    "font": "lexend",
+    "text_size": "l",
     "default_streaming": False,
 }
 
@@ -48,6 +50,8 @@ async def test_defaults_without_a_row_and_get_creates_none(
     # own default level.
     assert await get_settings(client) == {
         "color_scheme": "lavender-light",
+        "font": "system",
+        "text_size": "m",
         "default_streaming": True,
     }
     assert await row_count(app) == 0
@@ -87,6 +91,13 @@ async def test_put_validation_is_422_and_changes_nothing(
         {**CHOSEN, "color_scheme": "slate\n"},  # a $-anchored match would pass this
         {**CHOSEN, "color_scheme": "a" * 33},  # 32 is the cap
         {**CHOSEN, "color_scheme": None},
+        {k: v for k, v in CHOSEN.items() if k != "font"},  # M8.5: the two ids are required
+        {k: v for k, v in CHOSEN.items() if k != "text_size"},
+        {**CHOSEN, "font": "Inter"},  # the same shape rule as the scheme
+        {**CHOSEN, "font": ""},
+        {**CHOSEN, "text_size": "XL"},
+        {**CHOSEN, "text_size": "1"},
+        {**CHOSEN, "text_size": None},
     ]
     for body in rejected:
         response = await put_settings(client, body)
@@ -99,6 +110,11 @@ async def test_put_validation_is_422_and_changes_nothing(
         response = await put_settings(client, {**CHOSEN, "color_scheme": scheme})
         assert response.status_code == 200, scheme
         assert (await get_settings(client))["color_scheme"] == scheme
+    # The font and size ids are opaque to the server too: an id the client
+    # does not ship is stored and falls back client-side.
+    response = await put_settings(client, {**CHOSEN, "font": "no-such-face", "text_size": "xxl"})
+    assert response.status_code == 200
+    assert (await get_settings(client))["font"] == "no-such-face"
 
 
 async def test_settings_are_per_user(app: FastAPI, client: httpx.AsyncClient) -> None:

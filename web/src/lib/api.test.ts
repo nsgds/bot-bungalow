@@ -19,6 +19,7 @@ import {
   api,
   ApiError,
   isContextOverflow,
+  isImagesOverBudget,
   reattachStream,
   saveDraft,
   sendMessage,
@@ -153,6 +154,41 @@ describe("cancel", () => {
   });
 });
 
+describe("undoLast", () => {
+  it("POSTs the undo route bodyless with the JSON content type and returns the draft and ids", async () => {
+    const calls = stubFetch(() => ({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ draft: "again", attachment_ids: ["a1"] }),
+    }));
+    expect(await api.conversations.undoLast("c 1", { user_id: "u1", reply_id: "r1" })).toEqual({
+      draft: "again",
+      attachment_ids: ["a1"],
+    });
+    expect(calls[0].path).toBe("/api/conversations/c%201/undo");
+    expect(calls[0].init.method).toBe("POST");
+    /* The body names the exchange the reader confirmed. */
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({ user_id: "u1", reply_id: "r1" });
+    expect(new Headers(calls[0].init.headers as HeadersInit).get("Content-Type")).toBe(
+      "application/json",
+    );
+    for (const [status, detail] of [
+      [409, { error: "already_generating" }],
+      [422, { error: "behind_summary" }],
+    ] as const) {
+      stubFetch(() => ({
+        ok: false,
+        status,
+        statusText: "nope",
+        json: () => Promise.resolve({ detail }),
+      }));
+      await expect(
+        api.conversations.undoLast("c1", { user_id: "u", reply_id: null }),
+      ).rejects.toMatchObject({ status, detail });
+    }
+  });
+});
+
 /* ---- M4: compaction, overflow ------------------------------------------- */
 
 describe("compact", () => {
@@ -189,6 +225,33 @@ describe("compact", () => {
       }));
       await expect(api.conversations.compact("c1")).rejects.toMatchObject({ status, detail });
     }
+  });
+});
+
+describe("isImagesOverBudget", () => {
+  const over = { error: "images_over_budget", image_bytes: 500 * 1024 ** 2, max_image_bytes: 452 * 1024 ** 2 };
+
+  it("recognises the send route's over-budget 422 and narrows the detail (M8.10)", () => {
+    const cause: unknown = new ApiError(422, over, { detail: over });
+    expect(isImagesOverBudget(cause)).toBe(true);
+    if (isImagesOverBudget(cause)) expect(cause.detail.max_image_bytes).toBe(452 * 1024 ** 2);
+  });
+
+  it("controls: another status, a string 422, a validation array, missing or non-finite numbers, another error, a non-ApiError", () => {
+    expect(isImagesOverBudget(new ApiError(409, over, { detail: over }))).toBe(false);
+    expect(isImagesOverBudget(new ApiError(422, "This model can't see images", { detail: "x" }))).toBe(false);
+    const validation = [{ loc: ["body", "content"], msg: "field required" }];
+    expect(isImagesOverBudget(new ApiError(422, validation, { detail: validation }))).toBe(false);
+    const partial = { error: "images_over_budget", image_bytes: 1 };
+    expect(isImagesOverBudget(new ApiError(422, partial, { detail: partial }))).toBe(false);
+    const stringy = { ...over, max_image_bytes: "452" };
+    expect(isImagesOverBudget(new ApiError(422, stringy, { detail: stringy }))).toBe(false);
+    const infinite = { ...over, image_bytes: Number.POSITIVE_INFINITY };
+    expect(isImagesOverBudget(new ApiError(422, infinite, { detail: infinite }))).toBe(false);
+    const other = { ...over, error: "context_overflow" };
+    expect(isImagesOverBudget(new ApiError(422, other, { detail: other }))).toBe(false);
+    expect(isImagesOverBudget(new Error("network"))).toBe(false);
+    expect(isImagesOverBudget(null)).toBe(false);
   });
 });
 
@@ -241,6 +304,8 @@ const UPLOADED = {
   filename: "notes.txt",
   mime: "text/plain",
   size: 5,
+  source_id: null,
+  page: null,
   token_estimate: 2,
   context_length: 8192,
 };
@@ -465,9 +530,11 @@ describe("prompts", () => {
 });
 
 describe("settings", () => {
-  it("GETs and PUTs the full shape — two keys, no default_reasoning nor default_long_response", async () => {
+  it("GETs and PUTs the full shape — four keys, no default_reasoning nor default_long_response", async () => {
     const settings = {
       color_scheme: "slate",
+      font: "system",
+      text_size: "m",
       default_streaming: false,
     };
     const calls = jsonStub(200, settings);
@@ -480,7 +547,7 @@ describe("settings", () => {
     const body = JSON.parse(String(calls[1].init.body));
     expect(body).toEqual(settings);
     /* The server refuses unknown keys, and default_reasoning is one now. */
-    expect(Object.keys(body).sort()).toEqual(["color_scheme", "default_streaming"]);
+    expect(Object.keys(body).sort()).toEqual(["color_scheme", "default_streaming", "font", "text_size"]);
   });
 });
 
@@ -610,6 +677,17 @@ describe("attachments.text", () => {
       json: () => Promise.resolve({ detail: "Not Found" }),
     }));
     await expect(api.attachments.text("gone")).rejects.toMatchObject({ status: 404 });
+    /* M8.6: a document row answers application/pdf — refused like an image. */
+    stubFetch(() => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/pdf" }),
+      text: () => Promise.resolve("%PDF-"),
+    }));
+    await expect(api.attachments.text("doc")).rejects.toMatchObject({
+      status: 415,
+      detail: "This attachment is a PDF.",
+    });
     const text = vi.fn(() => Promise.resolve("\u0089PNG"));
     stubFetch(() => ({
       ok: true,

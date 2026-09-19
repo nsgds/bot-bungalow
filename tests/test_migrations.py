@@ -70,3 +70,25 @@ async def test_trailing_comment_and_missing_final_semicolon_still_apply(tmp_path
     await run_migrations(tmp_path / "t.db", migrations)
     version, tables = await _state(tmp_path / "t.db")
     assert version == 3 and {"one", "two", "three"} <= tables
+
+
+async def test_a_database_stamped_by_a_newer_build_is_refused(tmp_path: Path) -> None:
+    """M8.11: downgrading onto a newer file fails at startup, naming both
+    versions, instead of reading rows the older code misunderstands."""
+    import aiosqlite
+
+    from bungalow.db import MIGRATIONS_DIR, run_migrations
+
+    db_file = tmp_path / "bungalow.db"
+    await run_migrations(db_file)
+    newest = max(int(f.name.split("_", 1)[0]) for f in MIGRATIONS_DIR.glob("[0-9]*.sql"))
+    async with aiosqlite.connect(db_file) as db:
+        await db.execute(f"PRAGMA user_version = {newest + 1}")
+        await db.commit()
+    expected = f"schema {newest + 1} is newer than this build's {newest}"
+    with pytest.raises(RuntimeError, match=expected):
+        await run_migrations(db_file)
+    # The stamp is untouched: the right build will find its own version.
+    async with aiosqlite.connect(db_file) as db:
+        cursor = await db.execute("PRAGMA user_version")
+        assert (await cursor.fetchone())[0] == newest + 1

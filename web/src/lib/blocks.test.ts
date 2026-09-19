@@ -18,6 +18,31 @@ function reassembled(segments: Segments): string {
   return segments.closed.join("") + segments.tail;
 }
 
+describe("segmentBlocks with display math (M8.4)", () => {
+  it("a $$ block with an interior blank line is ONE closed block", () => {
+    const source = "intro\n\n$$\na\n\n+ b\n$$\n\nafter\n\ntail";
+    const segments = segmentBlocks(source);
+    expect(segments.closed).toEqual(["intro\n\n", "$$\na\n\n+ b\n$$\n\n", "after\n\n"]);
+    expect(segments.tail).toBe("tail");
+    expect(reassembled(segments)).toBe(source);
+  });
+
+  it("an unclosed $$ stays in the tail as it grows, and closes into one block", () => {
+    let segments = segmentBlocks("intro\n\n$$\na\n\n");
+    expect(segments.closed).toEqual(["intro\n\n"]);
+    expect(segments.tail).toBe("$$\na\n\n");
+    segments = advanceSegments(segments, "intro\n\n$$\na\n\n+ b\n$$\n\nnext");
+    expect(segments.closed).toEqual(["intro\n\n", "$$\na\n\n+ b\n$$\n\n"]);
+    expect(segments.tail).toBe("next");
+  });
+
+  it("a \\[ block behaves the same", () => {
+    const segments = segmentBlocks("\\[\nx\n\ny\n\\]\n\nafter");
+    expect(segments.closed).toEqual(["\\[\nx\n\ny\n\\]\n\n"]);
+    expect(segments.tail).toBe("after");
+  });
+});
+
 describe("segmentBlocks", () => {
   it("returns empty segments for empty input", () => {
     expect(segmentBlocks("")).toEqual({ closed: [], tail: "" });

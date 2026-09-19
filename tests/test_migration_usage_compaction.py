@@ -63,7 +63,7 @@ async def test_migration_007_is_additive_and_nullable(tmp_path: Path) -> None:
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert int((await cursor.fetchone())[0]) == 9
+        assert int((await cursor.fetchone())[0]) == 12
         message_columns = await _columns(db, "messages")
         assert "prompt_tokens" in message_columns
         conversation_columns = await _columns(db, "conversations")

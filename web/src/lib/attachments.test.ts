@@ -18,7 +18,10 @@ import {
   filesFrom,
   formatSize,
   formatTokens,
+  groupAttachments,
   isFileDrag,
+  isMarkdownName,
+  pageCount,
   isLargeForContext,
   MAX_ATTACHMENTS,
   partitionForModel,
@@ -98,6 +101,8 @@ function upload(overrides: Partial<UploadResult> = {}): UploadResult {
     filename: "notes.txt",
     mime: "text/plain",
     size: 3,
+    source_id: null,
+    page: null,
     token_estimate: 1,
     context_length: 8192,
     ...overrides,
@@ -105,6 +110,12 @@ function upload(overrides: Partial<UploadResult> = {}): UploadResult {
 }
 
 describe("acceptList", () => {
+  it("offers PDFs only with vision (M8.6): they render to page images", () => {
+    expect(acceptList(true)).toContain("application/pdf");
+    expect(acceptList(true)).toContain(".pdf");
+    expect(acceptList(false)).not.toContain("pdf");
+  });
+
   it("offers text types to every model and images only with vision", () => {
     const text = acceptList(false);
     expect(text).toContain("text/*");
@@ -160,6 +171,9 @@ describe("describeUploadError", () => {
       "File is too large.",
     );
     expect(describeUploadError(new ApiError(415, "", null))).toBe("Unsupported file type.");
+    expect(describeUploadError(new ApiError(408, "", null))).toBe(
+      "Upload stalled — nothing arrived for a while. Try again.",
+    );
     /* Pydantic validation errors carry an array, not prose. */
     expect(
       describeUploadError(new ApiError(422, [{ loc: ["body", "model"] }], { detail: [] })),
@@ -204,6 +218,13 @@ describe("filesFrom", () => {
 });
 
 describe("partitionForModel", () => {
+  it("drops a document with the images when the model cannot see (M8.6)", () => {
+    const doc = { id: "d", kind: "document" as const, filename: "r.pdf", mime: "application/pdf", size: 1, source_id: null, page: null, token_estimate: 2048, context_length: 8192, pages: [] };
+    const txt = { id: "t", kind: "text" as const, filename: "n.txt", mime: "text/plain", size: 1, source_id: null, page: null, token_estimate: 1, context_length: 8192 };
+    expect(partitionForModel([doc, txt], false)).toEqual({ kept: [txt], dropped: [doc] });
+    expect(partitionForModel([doc, txt], true)).toEqual({ kept: [doc, txt], dropped: [] });
+  });
+
   it("drops images for a model without vision and keeps text everywhere", () => {
     const text = upload({ id: "t", kind: "text" });
     const image = upload({ id: "i", kind: "image", token_estimate: null });
@@ -223,6 +244,53 @@ describe("slotsLeft", () => {
     /* Reserved alone fills the cap: carried stubs are real attachment_ids. */
     expect(slotsLeft(0, 0, MAX_ATTACHMENTS)).toBe(0);
     expect(slotsLeft(MAX_ATTACHMENTS, 1, 0)).toBe(0);
+  });
+});
+
+describe("groupAttachments / pageCount (M8.6)", () => {
+  const doc = { id: "d1", kind: "document" as const, filename: "report.pdf", mime: "application/pdf", size: 9, source_id: null, page: null };
+  const p2 = { id: "p2", kind: "image" as const, filename: "report p2.png", mime: "image/png", size: 1, source_id: "d1", page: 2 };
+  const p1 = { id: "p1", kind: "image" as const, filename: "report p1.png", mime: "image/png", size: 1, source_id: "d1", page: 1 };
+  const cat = { id: "c", kind: "image" as const, filename: "cat.png", mime: "image/png", size: 1, source_id: null, page: null };
+
+  it("gathers a document's pages in page order and lists nothing twice", () => {
+    const grouped = groupAttachments([cat, doc, p2, p1]);
+    expect(grouped.documents.map((g) => [g.document.id, g.pages.map((p) => p.id)])).toEqual([["d1", ["p1", "p2"]]]);
+    expect(grouped.others.map((a) => a.id)).toEqual(["c"]);
+  });
+
+  it("a page whose document row is gone stays a plain image; an upload shape's pages list stands in before the refetch", () => {
+    expect(groupAttachments([p1]).others.map((a) => a.id)).toEqual(["p1"]);
+    const fresh = groupAttachments([{ ...doc, pages: [{ id: "p1", page: 1 }, { id: "p2", page: 2 }] }]);
+    expect(fresh.documents[0].pages.map((p) => [p.id, p.page, p.kind, p.source_id])).toEqual([
+      ["p1", 1, "image", "d1"],
+      ["p2", 2, "image", "d1"],
+    ]);
+    expect(fresh.others).toEqual([]);
+  });
+
+  it("pageCount", () => {
+    expect(pageCount(1)).toBe("1 page");
+    expect(pageCount(12)).toBe("12 pages");
+    expect(pageCount(0)).toBe("0 pages");
+  });
+});
+
+describe("isMarkdownName", () => {
+  it("is the .md/.markdown extension, any case, trailing space tolerated", () => {
+    expect(isMarkdownName("notes.md")).toBe(true);
+    expect(isMarkdownName("README.MD")).toBe(true);
+    expect(isMarkdownName("a.b.markdown")).toBe(true);
+    expect(isMarkdownName("notes.md ")).toBe(true);
+  });
+
+  it("anything else is not, including a stub's missing name", () => {
+    expect(isMarkdownName("notes.txt")).toBe(false);
+    expect(isMarkdownName("md")).toBe(false);
+    expect(isMarkdownName("notes.md.txt")).toBe(false);
+    expect(isMarkdownName("")).toBe(false);
+    expect(isMarkdownName(null)).toBe(false);
+    expect(isMarkdownName(undefined)).toBe(false);
   });
 });
 
@@ -342,6 +410,34 @@ describe("Composer attachments (mounted)", () => {
     expect(attachButton().disabled).toBe(false);
   });
 
+  it("a PDF lands as one chip: first page as its thumbnail, the page count, the tokens (M8.6)", async () => {
+    mountComposer({ vision: true });
+    pick(new File(["%PDF-"], "report.pdf", { type: "application/pdf" }));
+    expect(state.uploads).toHaveLength(1);
+    state.uploads[0].resolve({
+      id: "d1",
+      kind: "document",
+      filename: "report.pdf",
+      mime: "application/pdf",
+      size: 5,
+      source_id: null,
+      page: null,
+      token_estimate: 3072,
+      context_length: 131072,
+      pages: [{ id: "p1", page: 1 }, { id: "p2", page: 2 }, { id: "p3", page: 3 }],
+    });
+    await settle();
+    const chip = document.querySelector("li.chip:not(.pending)");
+    expect(chip?.querySelector("img.thumb")?.getAttribute("src")).toBe("/api/attachments/p1");
+    expect(chip?.textContent?.replace(/\s+/g, " ")).toContain("report.pdf");
+    expect(chip?.textContent?.replace(/\s+/g, " ")).toContain("3 pages · ~3,072 tokens");
+    expect(chip?.textContent).not.toContain("B");
+    /* One chip, one id: removing it forgets the whole document. */
+    (chip?.querySelector("button.x") as HTMLButtonElement).click();
+    flushSync();
+    expect(document.querySelector("li.chip")).toBeNull();
+  });
+
   it("a pick uploads immediately to the target and blocks send until it lands", async () => {
     mountComposer();
     typeText("hello");
@@ -392,7 +488,7 @@ describe("Composer attachments (mounted)", () => {
     mountComposer();
     pick(new File(["png"], "photo.png", { type: "image/png" }));
     state.uploads[0].resolve(
-      upload({ id: "img1", kind: "image", filename: "photo.png", mime: "image/png", size: 2048, token_estimate: null }),
+      upload({ id: "img1", kind: "image", filename: "photo.png", mime: "image/png", size: 2048, source_id: null, page: null, token_estimate: null }),
     );
     await settle();
     const thumb = document.querySelector<HTMLImageElement>("li.chip img.thumb");
@@ -638,6 +734,8 @@ const IMAGE_ROW = {
   filename: "cat.png",
   mime: "image/png",
   size: 4096,
+  source_id: null,
+  page: null,
 };
 const TEXT_ROW = {
   id: "t/1",
@@ -645,6 +743,8 @@ const TEXT_ROW = {
   filename: "notes.txt",
   mime: "text/plain",
   size: 1536,
+  source_id: null,
+  page: null,
 };
 
 function mountList(): void {
@@ -695,5 +795,55 @@ describe("AttachmentList (mounted, M4)", () => {
     (dialog?.querySelector('button[aria-label="Close"]') as HTMLButtonElement).click();
     flushSync();
     expect(document.querySelector("dialog.attachment")).toBeNull();
+  });
+
+  it("a PDF is a card with a strip of its first pages; a page click opens the viewer at that page (M8.6)", async () => {
+    const doc = { id: "d1", kind: "document" as const, filename: "deck.pdf", mime: "application/pdf", size: 9, source_id: null, page: null };
+    const pages = [1, 2, 3, 4, 5, 6].map((n) => ({ id: `p${n}`, kind: "image" as const, filename: `deck p${n}.png`, mime: "image/png", size: 1, source_id: "d1", page: n }));
+    component = mount(AttachmentList, { target: document.body, props: { attachments: [doc, ...pages, TEXT_ROW] } });
+    flushSync();
+    const card = document.querySelector(".document");
+    expect(card?.querySelector("button.chip")?.textContent?.replace(/\s+/g, " ").trim()).toBe("deck.pdf · 6 pages");
+    /* Four thumbnails then the rest as a count; no page listed as a plain image. */
+    expect(Array.from(card?.querySelectorAll(".strip .page img") ?? [], (img) => img.getAttribute("src"))).toEqual([
+      "/api/attachments/p1",
+      "/api/attachments/p2",
+      "/api/attachments/p3",
+      "/api/attachments/p4",
+    ]);
+    expect(card?.querySelector(".strip .more")?.textContent?.trim()).toBe("+2 more");
+    expect(document.querySelectorAll("a.thumb").length).toBe(0);
+    expect(document.querySelectorAll("button.chip").length).toBe(2); // the PDF and the text file
+    (card?.querySelectorAll(".strip .page")[2] as HTMLButtonElement).click();
+    flushSync();
+    const dialog = document.querySelector("dialog.pdf");
+    expect(dialog?.querySelector(".readout")?.textContent).toBe("Page 3 of 6");
+    expect(dialog?.querySelector("a.sheet")?.getAttribute("href")).toBe("/api/attachments/p3");
+    (dialog?.querySelector('button[aria-label="Close"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.querySelector("dialog.pdf")).toBeNull();
+    (card?.querySelector(".strip .more") as HTMLButtonElement).click();
+    flushSync();
+    expect(document.querySelector("dialog.pdf .readout")?.textContent).toBe("Page 5 of 6");
+  });
+
+  it("a .md row's chip opens the viewer rendered, with the switch (M8.3)", async () => {
+    state.textResult = "# Heading\n\n<i>tag</i>";
+    component = mount(AttachmentList, {
+      target: document.body,
+      props: { attachments: [{ ...TEXT_ROW, id: "t/2", filename: "notes.md" }] },
+    });
+    flushSync();
+    (document.querySelector("button.chip") as HTMLButtonElement).click();
+    flushSync();
+    const dialog = document.querySelector<HTMLDialogElement>("dialog.attachment");
+    expect(state.textCalls).toEqual(["t/2"]);
+    expect(dialog?.querySelector(".view button[aria-pressed='true']")?.textContent?.trim()).toBe(
+      "Rendered",
+    );
+    await settle();
+    expect(dialog?.querySelector(".rendered .md h1")?.textContent).toBe("Heading");
+    expect(dialog?.querySelector(".rendered .md i")?.textContent).toBe("tag");
+    expect(dialog?.querySelector("pre.text")).toBeNull();
   });
 });

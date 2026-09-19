@@ -30,6 +30,7 @@
  * it lives. */
 
 import { api, type ComposerPrefs, type UserSettings } from "./api";
+import { applyFont, applyTextSize, DEFAULT_FONT_ID, DEFAULT_TEXT_SIZE_ID } from "./text";
 import { applyScheme, DEFAULT_SCHEME_ID } from "./theme";
 
 export type { UserSettings } from "./api";
@@ -163,6 +164,8 @@ function parseSettings(raw: unknown): UserSettings {
   return {
     color_scheme:
       typeof record.color_scheme === "string" ? record.color_scheme : DEFAULT_SCHEME_ID,
+    font: typeof record.font === "string" ? record.font : DEFAULT_FONT_ID,
+    text_size: typeof record.text_size === "string" ? record.text_size : DEFAULT_TEXT_SIZE_ID,
     default_streaming:
       typeof record.default_streaming === "boolean"
         ? record.default_streaming
@@ -171,13 +174,27 @@ function parseSettings(raw: unknown): UserSettings {
 }
 
 /* Toggles ↔ the settings row. Only the naming differs (`default_` prefix,
- * `streaming` for `stream`, as in composer_prefs). */
+ * `streaming` for `stream`, as in composer_prefs); the appearance ids ride
+ * along untouched. */
 export function settingsToToggles(settings: UserSettings): Toggles {
   return { stream: settings.default_streaming };
 }
 
-export function togglesToSettings(toggles: Toggles, color_scheme: string): UserSettings {
-  return { color_scheme, default_streaming: toggles.stream };
+export type Appearance = Pick<UserSettings, "color_scheme" | "font" | "text_size">;
+
+export function togglesToSettings(toggles: Toggles, appearance: Appearance): UserSettings {
+  return {
+    color_scheme: appearance.color_scheme,
+    font: appearance.font,
+    text_size: appearance.text_size,
+    default_streaming: toggles.stream,
+  };
+}
+
+function applyAppearance(settings: Appearance): void {
+  applyScheme(settings.color_scheme);
+  applyFont(settings.font);
+  applyTextSize(settings.text_size);
 }
 
 function sameToggles(a: Toggles, b: Toggles): boolean {
@@ -222,11 +239,11 @@ async function reconcileMirror(uid: string, fetched: UserSettings): Promise<User
     !sameToggles(mirror, DEFAULT_TOGGLES) &&
     sameToggles(settingsToToggles(fetched), DEFAULT_TOGGLES)
   ) {
-    const promoted = togglesToSettings(mirror, fetched.color_scheme);
+    const promoted = togglesToSettings(mirror, fetched);
     try {
       result = parseSettings(await api.settings.put(promoted));
     } catch {
-      const { color_scheme: _scheme, ...defaults } = promoted;
+      const { color_scheme: _scheme, font: _font, text_size: _size, ...defaults } = promoted;
       localEdits = { ...defaults, ...localEdits };
       return fetched;
     }
@@ -247,13 +264,13 @@ async function fetchSettings(): Promise<UserSettings | null> {
   serverSettings = await reconcileMirror(uid, fetched);
   const effective = { ...serverSettings, ...localEdits };
   mirrorToggles(uid, effective);
-  applyScheme(effective.color_scheme);
+  applyAppearance(effective);
   return effective;
 }
 
 /* The boot sync: one GET per page load (memoized while it succeeds; a
  * failure is not cached, so a later caller retries), run after /api/me. On
- * success it applies the row's colour scheme — rewriting the pre-paint
+ * success it applies the row's appearance (scheme, face, size) — rewriting the pre-paint
  * hint — and refreshes the toggle mirror; this session's own edits stay
  * layered on top. Every composer mount (loadStoredToggles) and the Settings
  * page call it, so a page that shows neither must call it itself for the
@@ -340,12 +357,12 @@ if (typeof document !== "undefined") {
   });
 }
 
-/* The Settings page path: applies at once (scheme on <html>, toggle mirror)
+/* The Settings page path: applies at once (appearance on <html>, toggle mirror)
  * and PUTs the given full row without a debounce. Rejects on failure — the
  * page reports it — with the intent still layered for the next PUT. */
 export async function saveSettings(next: UserSettings): Promise<UserSettings> {
   localEdits = { ...next };
-  applyScheme(next.color_scheme);
+  applyAppearance(next);
   const uid = await storageUid();
   if (uid !== null) mirrorToggles(uid, next);
   const put = putChain.then(async () => {

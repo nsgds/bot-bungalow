@@ -12,6 +12,12 @@ COPY bungalow/ bungalow/
 RUN pip install --no-cache-dir .
 # main.py resolves web/dist relative to the working directory.
 COPY --from=web /web/dist web/dist
+# M8.10: glibc keeps freed multi-megabyte blocks (the data URLs and JSON
+# of an image-bearing send) in the heap by default — measured: ~2.6× a
+# send's stored bytes stayed resident after its reply. A fixed mmap
+# threshold hands blocks over 1 MiB straight back to the kernel on free,
+# and a zero trim threshold returns the heap's top at once.
+ENV MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_TRIM_THRESHOLD_=0
 EXPOSE 8000
 # --timeout-graceful-shutdown makes the shutdown drain REACHABLE at all:
 # without it uvicorn waits unboundedly for open connections

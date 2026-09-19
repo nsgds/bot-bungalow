@@ -128,6 +128,8 @@ def _text_fragments(content: Any) -> Iterator[str]:
         for part in content:
             if isinstance(part, Mapping) and part.get("type") == "text":
                 yield str(part.get("text") or "")
+            elif isinstance(part, str):
+                yield part  # the _scrub_shape form: fragments already extracted
     elif content is not None:
         yield str(content)
 
@@ -204,6 +206,69 @@ def _headers(endpoint: Mapping[str, Any]) -> dict[str, str]:
     if api_key:
         return {"Authorization": f"Bearer {api_key}"}
     return {}
+
+
+class _BodyStream:
+    """The request body as chunks (M8.10): everything but ``messages`` in one
+    head, then each message as its own JSON, then the close. ``httpx`` gets
+    an explicit Content-Length (summed from a first pass over the same
+    chunks, each freed as it goes), so the wire carries an ordinary body,
+    never chunked transfer — and the process never holds the whole
+    serialised request: ``json=`` would have built it twice, as ``str`` and
+    as ``bytes``, each a third larger than the images it carries, and kept
+    the bytes alive for the response's life. The messages are dropped once
+    the last chunk has gone out."""
+
+    def __init__(self, body: Mapping[str, Any]) -> None:
+        rest = {key: value for key, value in body.items() if key != "messages"}
+        self._head = (json.dumps(rest)[:-1] + ', "messages": [').encode()
+        self._messages: Sequence[Mapping[str, Any]] | None = list(body["messages"])
+        self.length = sum(len(chunk) for chunk in self._chunks())
+
+    def _chunks(self) -> Iterator[bytes]:
+        yield self._head
+        for index, message in enumerate(self._messages or ()):
+            if index:
+                yield b", "
+            content = message.get("content")
+            if not isinstance(content, list):
+                yield json.dumps(message).encode()
+                continue
+            # A multipart message goes out part by part: a turn with eight
+            # images would otherwise be serialised whole, twice its size at
+            # the moment of encoding, on top of the history that holds it.
+            rest = {key: value for key, value in message.items() if key != "content"}
+            yield (json.dumps(rest)[:-1] + ', "content": [').encode()
+            for part_index, part in enumerate(content):
+                yield (", " if part_index else "").encode() + json.dumps(part).encode()
+            yield b"]}"
+        yield b"]}"
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks():
+            yield chunk
+        self._messages = None
+
+    def headers(self, endpoint: Mapping[str, Any]) -> dict[str, str]:
+        return {
+            **_headers(endpoint),
+            "Content-Type": "application/json",
+            "Content-Length": str(self.length),
+        }
+
+
+def _scrub_shape(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """What ``_scrubbed_detail`` needs of the messages — their text and any
+    replayed trace, never an image part — so the caller can drop the real
+    messages (and every data URL in them) the moment the body is sent
+    (M8.10) and still scrub an error body afterwards."""
+    return [
+        {
+            "content": list(_text_fragments(message.get("content"))),
+            "reasoning_content": message.get("reasoning_content"),
+        }
+        for message in messages
+    ]
 
 
 def _scrubbed_detail(
@@ -510,18 +575,23 @@ async def chat_completion(
         size=size,
         extra_body=extra_body,
     )
+    stream = _BodyStream(body)
+    scrub = _scrub_shape(messages)
+    # M8.10: from here the encoder is the last holder of the images; they go
+    # as the body goes, not when the (possibly long) completion returns.
+    del body, messages
     try:
         response = await client.post(
             _url(endpoint, "/v1/chat/completions"),
-            json=body,
-            headers=_headers(endpoint),
+            content=stream,
+            headers=stream.headers(endpoint),
         )
     except httpx.TimeoutException as exc:
         raise UpstreamTimeout(str(exc), connect=isinstance(exc, httpx.ConnectTimeout)) from exc
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise UpstreamUnreachable(str(exc)) from exc
     if response.is_error:
-        raise _rejected(response, messages, endpoint)
+        raise _rejected(response, scrub, endpoint)
     try:
         payload = response.json()
         choice = payload["choices"][0]
@@ -550,12 +620,14 @@ async def _open_stream(
     an unparseable stored base_url, is ``UpstreamUnreachable``. Exceptions
     raised inside the ``with`` body pass through the same mapping (they
     surface at the ``yield``)."""
+    stream = _BodyStream(body)
+    del body
     try:
         async with client.stream(
             "POST",
             _url(endpoint, "/v1/chat/completions"),
-            json=body,
-            headers=_headers(endpoint),
+            content=stream,
+            headers=stream.headers(endpoint),
         ) as response:
             yield response
     except httpx.TimeoutException as exc:
@@ -597,6 +669,9 @@ class _SSEChunks:
         if response.is_error:
             await response.aread()  # streamed body must be read before .text
             raise _rejected(response, self._messages, self._endpoint)
+        # The status is in: the scrub above was the last use of the messages,
+        # so their images (M8.10) go now rather than at the stream's end.
+        self._messages = ()
         content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
         if content_type != "text/event-stream":
             raise UpstreamRejected(
@@ -903,7 +978,9 @@ async def chat_completion_stream(
     # rejection rules, raised pre-yield so they surface at the first
     # __anext__ like every request error.
     async with _open_stream(endpoint, body, client) as response:
-        async for chunk in _SSEChunks(response, messages, endpoint):
+        chunks = _SSEChunks(response, _scrub_shape(messages), endpoint)
+        del body, messages
+        async for chunk in chunks:
             # The usage chunk has empty choices, so _delta_of yields nothing
             # for it: read the count and move on — it is not a content chunk.
             if isinstance(chunk.get("usage"), dict):

@@ -13,6 +13,8 @@ interface Props {
   text: string;
   live?: boolean;
   startedAt?: number | null;
+  open?: boolean;
+  ontoggle?: (open: boolean) => void;
 }
 
 interface Handle {
@@ -49,6 +51,38 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+describe("Reasoning open state", () => {
+  it("controlled: `open` shows the body and a click only reports the flip", () => {
+    const flips: boolean[] = [];
+    const handle = mountReasoning({ text: FENCE, open: true, ontoggle: (v) => flips.push(v) });
+    expect(document.querySelector(".reasoning .body")).not.toBeNull();
+    expect(document.querySelector(".reasoning .head")?.getAttribute("aria-expanded")).toBe("true");
+    document.querySelector<HTMLButtonElement>(".reasoning .head")!.click();
+    flushSync();
+    expect(flips).toEqual([false]);
+    expect(document.querySelector(".reasoning .body")).not.toBeNull(); // the parent owns it
+    handle.$set({ open: false });
+    flushSync();
+    expect(document.querySelector(".reasoning .body")).toBeNull();
+  });
+
+  it("uncontrolled: collapsed by default, a click opens it; `open` alone is the initial value", () => {
+    mountReasoning({ text: FENCE });
+    expect(document.querySelector(".reasoning .body")).toBeNull();
+    document.querySelector<HTMLButtonElement>(".reasoning .head")!.click();
+    flushSync();
+    expect(document.querySelector(".reasoning .body")).not.toBeNull();
+    component?.$destroy();
+    component = null;
+    document.body.innerHTML = "";
+    mountReasoning({ text: FENCE, open: true });
+    expect(document.querySelector(".reasoning .body")).not.toBeNull();
+    document.querySelector<HTMLButtonElement>(".reasoning .head")!.click();
+    flushSync();
+    expect(document.querySelector(".reasoning .body")).toBeNull(); // still toggleable
+  });
+});
+
 describe("Reasoning while streaming", () => {
   it("keeps a code block's node (and its scroll) across chunks when live", () => {
     const handle = mountReasoning({ text: FENCE, live: true, startedAt: Date.now() });
@@ -74,5 +108,24 @@ describe("Reasoning while streaming", () => {
     flushSync();
     expect(currentPre()).not.toBe(pre);
     expect(pre.isConnected).toBe(false);
+  });
+});
+
+describe("Markdown live tail cap (M8.12)", () => {
+  it("a live tail past the cap shows as text until it closes; a short one renders", () => {
+    const open = "$" + "\\frac{a}{b".repeat(2000); // 20k chars of one unclosed formula
+    mountReasoning({ text: open, live: true, open: true });
+    const body = document.querySelector(".reasoning .body")!;
+    expect(body.querySelector("pre.plain-text")).not.toBeNull();
+    expect(body.querySelector("pre.plain-text")?.textContent?.startsWith("$\\frac")).toBe(true);
+    expect(body.querySelector("math, span.math-src")).toBeNull();
+    /* Control: under the cap the same tail renders as markdown. */
+    component?.$destroy();
+    component = null;
+    document.body.innerHTML = "";
+    mountReasoning({ text: "see $x$ and **bold**", live: true, open: true });
+    const short = document.querySelector(".reasoning .body")!;
+    expect(short.querySelector("pre.plain-text")).toBeNull();
+    expect(short.querySelector("strong")?.textContent).toBe("bold");
   });
 });

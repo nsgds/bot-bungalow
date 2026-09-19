@@ -135,7 +135,13 @@ switches. Each one has a URL, `/c/<id>`, that survives a reload and can be
 bookmarked or opened on another of your devices; an id that is not yours —
 or no longer exists — lands on a not-found page offering a new chat, the
 same either way. Rename one by clicking its title in the header (Enter
-saves, Escape cancels); a title is at most 60 characters. In the composer,
+saves, Escape cancels); a title is at most 60 characters. **Undo**, beside
+Copy on the latest reply, takes the latest exchange back: the reply is
+removed and your message returns to the composer, attachments and all, so
+you can rephrase it, change a setting, or just send it again. It asks
+first, since the reply is gone for good; it works on the latest exchange
+only, never on one already folded into a compaction summary; and while a
+reply is still generating, Cancel is the way. In the composer,
 Enter starts a new line; Ctrl+Enter (Cmd+Enter on a Mac) sends, as does the
 Send button — on a phone, where the on-screen keyboard's Enter is a newline
 too, the button is the way.
@@ -152,6 +158,20 @@ source, and every code block has one of its own. Copying shows "Copied" for
 a moment; when the browser exposes no clipboard API — plain `http` on
 anything but `localhost` is the usual reason — the button says so instead of
 silently doing nothing.
+
+TeX math in a reply renders as MathML, which browsers draw natively:
+`$…$` and `\(…\)` inline, `$$…$$` and `\[…\]` as display blocks. A single
+dollar is math only when it opens against a non-space and closes against
+one that is not followed by a digit or a letter, so "$5 and $10" and
+"$HOME/$PATH" stay prose (write `$n$-th`, not `$n$th`); `\$` is a literal
+dollar; code spans and fences are never touched. TeX that fails to parse
+shows as written. A formula too wide for the message scrolls inside it
+rather than widening the page. The renderer (Temml) loads the first time a
+message contains a possible opener — a dollar sign counts — and the math
+font downloads when the first formula is drawn; neither happens on a page
+without one; if the renderer fails to load, formulas stay as written and
+say so on hover until the page is reloaded. Reasoning traces and rendered markdown attachments get the
+same treatment; a compaction summary is shown as plain text and does not.
 
 Timestamps are stored in UTC and shown in your local time zone: hover a
 message on a desktop, tap it on a phone. A date line separates one day's
@@ -281,38 +301,94 @@ browser's Content-Type are not consulted:
   the model's context length minus its output cap is rejected at upload, with
   the numbers — allowing it would just move the failure to send time.
 
+- **PDFs** — for vision-capable models only, as page images: each page is
+  rendered to a picture at the same size limit as an image (a text page
+  as a small PNG, a scan or photo page as a JPEG) and sent to the model as
+  one, so the model reads the pages exactly as it would a photo of them;
+  filled-in form fields are drawn; the PDF itself is kept for download and
+  never sent. Up to a page cap (20 by default, `BUNGALOW_PDF_MAX_PAGES`;
+  an admin can change it under Uploads on the admin page), each page
+  costing an image's estimate against the context (see below),
+  so the fit check refuses a document the model has no room for, with the
+  numbers. A PDF that needs a password, or that cannot be rendered, is
+  refused at upload; on a model without vision the picker does not offer
+  PDFs and an upload is refused like an image. Rendering runs in a separate
+  process with its own memory and time limits — 512 MB of address space,
+  0.3 CPU seconds per allowed page and at least 20, twice that on the
+  clock — so a hostile file costs one
+  upload, never the app, and a file built to burn CPU holds a render slot
+  for seconds rather than a minute.
+
 Anything else is refused (415), and the refusal names what it recognised
-and what to do instead rather than saying "unsupported file type": a PDF
-("paste the text, or export it as .txt or .md"), a Word document ("save as
+and what to do instead rather than saying "unsupported file type": a Word
+document ("save as
 .txt or .md, or paste the text"), an Excel workbook ("export a sheet as
 CSV"), a PowerPoint file ("paste the text"), a ZIP archive ("attach the
 files inside"), a UTF-16 text file ("save it as UTF-8 and attach again"),
 HEIC/HEIF as above; any other file with a NUL byte or invalid UTF-8 reads
 "not an image or UTF-8 text file". The recognition reads the file's leading
-bytes — no document parser is involved, and none is planned: PDF and DOCX
-ingestion stay out of scope, because a PDF has to become text or images
-before a model can use it, and every parser added is code reachable by an
-untrusted upload.
+bytes. The one document parser in the app is the PDF renderer, which is
+why that renderer runs in a separate process. Text extraction from PDFs or Word documents is not
+offered: what a model would get from a PDF here is its pages as pictures.
 
 In the transcript an image shows as a thumbnail that opens the full image
 in a new tab; a text attachment shows as a chip that opens the stored text
-in a read-only viewer — filename, size and the text itself, shown as plain
-text and not rendered as HTML or markdown, since it is what the model was
-sent. The download link lives inside the viewer.
+in a read-only viewer — filename, size and the text itself. The text is
+shown plain, never rendered as HTML, since it is what the model was sent;
+the one exception is a file named `.md` or `.markdown`, which opens
+rendered as markdown with a Rendered/Source switch above it, Source being
+that same plain view. The download link lives inside the viewer. A PDF
+shows as a card — its name, its page count, and a strip of its first pages
+— that opens a page viewer: one page at a time, arrows and the arrow keys
+to move, "Page 3 of 12" between them, and "Download PDF" for the original.
+Clicking the page opens that page's image in a new tab, like an image
+thumbnail, so zoom and save are the browser's.
 
-Each file is capped at `BUNGALOW_MAX_UPLOAD_MB` (default 20). Files are
+Each file is capped at `BUNGALOW_MAX_UPLOAD_MB` (default 20; an admin can
+change the cap in force under Uploads on the admin page). Files are
 stored under the data directory (`data/attachments/<uid>/`, named by a
 server-generated id, not the filename you uploaded) and served back to their
 owner alone — another user's attachment id answers 404 exactly like a missing
 one. Because the chat-completions API is stateless, attachments are
 **re-sent on every later turn** of their conversation (that is how the model
-keeps seeing an image); against a local engine this costs prefill time rather
-than money. One exception: if the conversation's model has since lost its
-`vision` flag (an admin edit), the images already in the history are left
-out of what is sent — a short note takes each one's place — and the reply
+keeps seeing an image; a PDF's pages are re-sent the same way). Against a
+local engine this costs prefill time rather than money. One exception: if
+the conversation's model has since lost its `vision` flag (an admin edit),
+the images already in the history are left out of what is sent — a short
+note takes each one's place, one per PDF rather than one per page — and the reply
 carries a one-line notice saying so, instead of the send failing; new image
 uploads to that conversation are refused as before. Uploads that never make
 it into a sent message are deleted after 24 hours.
+
+Because every image and PDF page is re-read and encoded into each request,
+a conversation heavy with them costs memory on the server while its
+request is built and sent — measured at about 1.7 times their stored size
+at the peak, and back to idle within a couple of seconds of the request
+going out, since the body is streamed piece by piece and nothing keeps the
+encoded images afterwards. Sends are admitted against a budget: the
+container's memory less what uploads, image decodes and PDF renders can
+need at once (so a higher upload cap leaves sends less), each send weighed
+at three times its stored image bytes. A send that fits passes at once, a
+heavier one waits for earlier sends to open their responses — a matter of
+seconds — and a lighter send may go ahead of a heavier one that is
+waiting, until that one has waited ten seconds, after which it is next. A
+conversation whose images exceed the whole budget is refused before
+anything is written, with the numbers and a Compact action: compaction of
+such a conversation sends its images as notes, so it is always the way out
+(a new chat is the other). The admin Uploads section shows the resulting
+"images per conversation" figure. Text-only conversations never wait. When
+a wait lasts more than about a second at that gate, the reply shows
+"Waiting to send — another large message is going out first." and the
+indicator reads "Waiting to send…" rather than "Generating…", since nothing
+has left yet. When a few seconds pass after the request has gone out with
+no reply started, the line becomes "Waiting for the model to start. This
+can take a while on a long conversation, or when it's handling other
+requests." — the app cannot tell its own long prefill from other traffic,
+this app's or another client's, nor know a queue position, so it offers
+both causes and names no place. Either line clears when the first token
+arrives. Cancel works while waiting, and returns the text to the
+composer. Compaction takes the same gate, since its summary
+request re-sends the history too.
 
 Attachments count toward the model's context: a text file at its rough
 estimate (characters ÷ 4), an image at a fixed 1024-token estimate whatever
@@ -325,13 +401,16 @@ a small margin) under its context length, otherwise the send is refused with the
 *Compact* (see [Context and compaction](#context-and-compaction)) — rather
 than relayed as a request the engine would reject with an opaque error.
 
-Image decoding is the one memory-hungry thing the app does: a decode peaks
+Image decoding is the memory-hungry step of an upload (PDF rendering and an image-bearing send have their own bounds, above): a decode peaks
 at roughly four times the raw pixel buffer, and at most two run at once —
 and at most one per user, so one person's burst of photos queues behind
 itself, not in front of another person's text upload. The shipped
-`compose.yml` sets `mem_limit: 2g` on the container — the operator's knob
-for the app's memory ceiling, derived from the app's baseline plus two
-concurrent decodes at the pixel limit, with margin.
+`compose.yml` sets `mem_limit: 4g` on the container — the operator's one
+memory knob: the app reads that limit back from its cgroup and derives the
+upload ceilings from it (see [Uploads](#uploads) under Administration),
+and the number must also cover the app's baseline, two concurrent decodes
+at the pixel limit, two PDF render processes, and a send's images while
+its request is built.
 
 ## Context and compaction
 
@@ -438,6 +517,17 @@ The gear at the bottom of the sidebar opens `/settings`:
   pink body — have near-identical luminance, so desaturating them collapses
   the mark into one grey shape. The browser tab's icon keeps the brand
   colours; an icon file gets no access to the page's scheme.
+- **Text** — the size and the face of all text. Four sizes, Small to
+  Extra large, scale the whole interface, so the composer and the meter
+  grow with the words beside them. Ten faces: the system sans (the default)
+  and serif, and eight bundled under the SIL Open Font License — Inter,
+  Lexend, Source Serif, Mali, Delius, Playwrite (a joined school cursive)
+  and Marck Script (a joined brush hand), plus JetBrains Mono for an
+  all-monospace look. Code always uses JetBrains Mono, whatever the body
+  face. A chat page downloads only the face in use (and the code face at
+  its first code block); the Settings page fetches every face once, to show
+  each sample in its own. A reload paints your face and size before the app
+  loads, like the colour scheme.
 - **My prompts** — create, rename, edit and delete your own system prompts
   (up to 100), with a preview of the exact text (see
   [System prompts](#system-prompts)).
@@ -744,7 +834,7 @@ model's row in the table, so you land where you started rather than inside
 the report. Any listed model can be run, with or without a settings row.
 
 It runs on click — nothing schedules it — and it is a one-time job per
-model: about 45 requests, each capped at 1024 output tokens and bounded at
+model: about 45 requests, capped at 1024 output tokens (the two cap probes ask for ten) and bounded at
 120 seconds, so a slow local model takes **4–8 minutes**. While it runs, a
 panel over the page lists the steps and ticks each one off as it finishes,
 beside an elapsed clock; the report and the proposal arrive with the run.
@@ -943,6 +1033,50 @@ badges are re-derived on every read, so a row that read *unverified* only
 because its default level differed from the wizard's proposal now reads
 *verified*.
 
+### Downgrading
+
+A database written by a newer build is refused at startup, naming both
+versions: older code reading newer rows does the wrong thing quietly (an
+older build once sent a PDF's raw bytes to the model as a text block). To
+go back, run the build that wrote the file, or restore the snapshot taken
+before it migrated — never point an older build at a newer file.
+
+### Uploads
+
+The admin page's *Uploads* section holds the two caps on what users may
+attach: the largest file, in MB, and the most pages a PDF may have. The
+environment sets the defaults (`BUNGALOW_MAX_UPLOAD_MB`,
+`BUNGALOW_PDF_MAX_PAGES`); a value saved here overrides it for the next
+upload, with no restart, and *Use default* hands the knob back to the
+environment; Save writes only the values you edited. How high each may go follows the container's memory, which
+the app reads from its own cgroup (with no limit of its own readable it
+assumes a quarter of the host, and never more than 2 GB — the section says
+which): the
+largest upload up to a sixteenth of
+it (128 MB at 2 GB, 256 MB at 4 GB, never above 500), the page cap one
+page per 64 MB (32 at 2 GB, 64 at 4 GB, between 4 and 200). The section
+shows the memory it read and each field's most. If the container is later
+made smaller, a saved value above the new ceiling is clamped in force —
+the page says "saved 100, in force 64" — and the saved value is kept, so
+enlarging the container restores it. The reasoning behind the fractions:
+the memory must first carry two image decodes at the pixel limit and two
+PDF renders; beyond that an upload is read into memory at about twice its
+size before it is checked, with several allowed at once, and every page of
+a PDF is re-sent on every turn of its conversation. So the container's memory limit is the
+whole knob: raise it and both ceilings rise with it. The fixed costs — the
+idle process, two image decodes at the pixel limit, two PDF renders, and
+four uploads being read at the file cap in force (one per user at a time,
+and a body that sends nothing for 30 seconds is dropped with a 408, so a
+stalled upload cannot hold a slot and one user holds at most one) — come
+off the top, and
+what is left is the send budget above; when that would be under 64 MB the
+app warns at startup, and 2 GB is the minimum. The compose file sets the swap
+limit equal to the memory limit, so the number the app reads is the number
+the kernel enforces rather than one it can page past. Headless: `GET`/`PUT
+/api/admin/settings` with `max_upload_mb` and `pdf_max_pages`; `null`
+clears an override; the response's `memory` carries `send_budget_bytes`
+and `max_image_bytes`.
+
 ### Shared presets
 
 System prompts every user sees under *Presets* in the new-chat picker are
@@ -1080,8 +1214,8 @@ verified at once); `/api/admin/prompts` (`GET`, `POST`, `PUT /{id}`,
 `DELETE /{id}`) manages the shared presets (at most 100) with `{name,
 body}` payloads. The user-facing halves follow the same shape:
 `/api/prompts` for a user's own prompts and `/api/settings` (`GET`, and
-`PUT` of the full document — `color_scheme`, `default_streaming`) for the
-Settings page.
+`PUT` of the full document — `color_scheme`, `font`, `text_size`,
+`default_streaming`, all four required) for the Settings page.
 
 ## Configuration
 
@@ -1101,14 +1235,15 @@ database, never in this repo.
 | `BUNGALOW_PROXY_SECRET` | *(empty = off)* | proxy shared secret; see the hard deployment requirements under [Reverse-proxy auth](#reverse-proxy-auth) |
 | `BUNGALOW_PROXY_SECRET_HEADER` | `X-Bungalow-Proxy-Secret` | the header the proxy sends it in |
 | `BUNGALOW_UPSTREAM_TIMEOUT_S` | `0` | idle-gap timeout between streamed chunks; `0` disables it (Cancel is the escape) |
-| `BUNGALOW_MAX_UPLOAD_MB` | `20` | per-attachment byte cap; a larger upload is rejected (413) |
+| `BUNGALOW_MAX_UPLOAD_MB` | `20` | per-attachment byte cap; a larger upload is rejected (413). The default: an admin can override it under Uploads on the admin page, up to a ceiling the container's memory sets, no restart |
+| `BUNGALOW_PDF_MAX_PAGES` | `20` | pages a PDF may have; more is rejected (413). The default, likewise adjustable on the admin page up to a memory-derived ceiling |
 | `BUNGALOW_MAX_IMAGE_DIM` | `2048` | longest side, in pixels, an uploaded image is downscaled to |
 | `BUNGALOW_MAX_BODY_KB` | `256` | cap on every request body other than an attachment upload (those have `BUNGALOW_MAX_UPLOAD_MB`); a larger body is refused (413) |
 
 The shipped `compose.yml` binds `127.0.0.1:8080` — loopback by default, because a
 bare `docker compose up` must never publish an auth-less port on every interface.
-It also sets `mem_limit: 2g` on the container (see [Attachments](#attachments)
-for the derivation) and `restart: unless-stopped`, so a container the kernel
+It also sets `mem_limit: 4g` on the container (see [Uploads](#uploads) for
+what the app derives from it) and `restart: unless-stopped`, so a container the kernel
 kills at that limit comes back on its own instead of leaving the deployment
 without the app until someone notices — an explicit `docker compose stop`
 still holds. Deployment-specific settings (real port, network, header names,
@@ -1135,4 +1270,6 @@ separate fake-user mechanism.
 
 ## License
 
-0BSD.
+0BSD. The bundled fonts under `web/public/fonts/` are third-party work
+under the SIL Open Font License, each family with its licence text beside
+it; the math renderer, Temml, is MIT.

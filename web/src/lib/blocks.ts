@@ -23,6 +23,7 @@
  */
 
 import { marked } from "marked";
+import "./math";
 
 export interface Segments {
   closed: string[];

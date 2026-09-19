@@ -709,6 +709,9 @@ async def test_context_measured_from_usage_then_estimate_after_compaction(
     }
     # No reply yet: the whole would-be payload is estimated — the prompt.
     detail = await get_detail(client, conversation_id)
+    # M8.10: the image numbers ride along; the budget depends on the host.
+    assert detail["context"].pop("image_bytes") == 0
+    assert isinstance(detail["context"].pop("max_image_bytes"), int)
     assert detail["context"] == {
         **window,
         "measured": None,
@@ -723,6 +726,8 @@ async def test_context_measured_from_usage_then_estimate_after_compaction(
     assistant = detail["messages"][1]
     # The fake counts every message's chars // 4: prompt + "q1".
     assert assistant["prompt_tokens"] == (len(PROMPT["body"]) + 2) // 4
+    detail["context"].pop("image_bytes")
+    detail["context"].pop("max_image_bytes")
     assert detail["context"] == {
         **window,
         "measured": assistant["prompt_tokens"],
@@ -745,6 +750,8 @@ async def test_context_measured_from_usage_then_estimate_after_compaction(
         {"role": "user", "content": "q3"},
         {"role": "assistant", "content": "a3"},
     ]
+    detail["context"].pop("image_bytes")
+    detail["context"].pop("max_image_bytes")
     assert detail["context"] == {
         **window,
         "measured": None,

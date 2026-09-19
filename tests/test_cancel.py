@@ -245,7 +245,7 @@ async def test_cancel_while_connecting_still_emits_cancelled(
 ) -> None:
     """A cancel landing before the task's own DB connection even opens must
     still end the stream with the cancelled terminal — nothing is persisted
-    yet, so there is nothing to roll back and the stored draft is untouched.
+    yet, so there is nothing to roll back; the text still returns as the draft (M8.9).
     Pre-fix, connect() sat outside the try and the stream closed event-less."""
     await seed_model(app)
     conversation_id = await start_conversation(client)
@@ -269,7 +269,10 @@ async def test_cancel_while_connecting_still_emits_cancelled(
     assert sse_events((await task).text) == [{"type": "cancelled", "draft": "early"}]
     detail = await get_detail(client, conversation_id)
     assert detail["messages"] == []
-    assert detail["draft"] is None  # the event carries the draft; the DB never did
+    # M8.9: the draft is written even when nothing was persisted — a send can
+    # wait at the gate for a while before it connects, and a cancel there must
+    # still hand the text back on every device.
+    assert detail["draft"] == "early"
     assert detail["generating"] is False
 
 

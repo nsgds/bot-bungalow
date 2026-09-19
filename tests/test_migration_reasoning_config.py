@@ -153,7 +153,7 @@ async def test_migration_006_maps_m1_rows(tmp_path: Path) -> None:
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert int((await cursor.fetchone())[0]) == 9  # the runner goes to the latest
+        assert int((await cursor.fetchone())[0]) == 12  # the runner goes to the latest
 
         # --- schema
         assert "reasoning_on_json" not in await _columns(db, "endpoints")

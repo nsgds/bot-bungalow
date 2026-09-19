@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync } from "svelte";
 import { createClassComponent } from "svelte/legacy";
 import Markdown from "./Markdown.svelte";
+import { mathEngine } from "./mathEngine.svelte";
 
 interface Props {
   source: string;
@@ -87,5 +88,52 @@ describe("Markdown static-mode copy buttons", () => {
     component = null;
     expect(document.querySelector(".md")).toBeNull();
     expect(document.body.innerHTML).toBe("");
+  });
+});
+
+
+/* M8.4: the render reads the math engine reactively, so a formula shown as
+ * source text becomes MathML when the engine lands, with no source change.
+ * The engine is stubbed; the real lazy load is math.test.ts's business. */
+describe("Markdown.svelte and the math engine", () => {
+  afterEach(() => {
+    mathEngine.render = null;
+  });
+
+  it("swaps source text for MathML when the engine arrives, on both paths, keeping copy buttons", () => {
+    component = mountMarkdown({ source: "see $x$ here\n\n```js\nlet x = 1;\n```" });
+    expect(document.querySelector(".md .math-src")?.textContent).toBe("$x$");
+    expect(document.querySelector(".md math")).toBeNull();
+    expect(document.querySelectorAll(".md pre .copy-code").length).toBe(1);
+    mathEngine.render = (tex) => `<math><mi>${tex}</mi></math>`;
+    flushSync();
+    expect(document.querySelector(".md .math-src")).toBeNull();
+    expect(document.querySelector(".md math")?.textContent).toBe("x");
+    /* The re-render replaced the children; the button came back with them. */
+    expect(document.querySelectorAll(".md pre .copy-code").length).toBe(1);
+    component.$destroy();
+    component = mountMarkdown({ source: "live $y$", live: true });
+    expect(document.querySelector(".md math")?.textContent).toBe("y");
+    mathEngine.render = null;
+    flushSync();
+    expect(document.querySelector(".md .math-src")?.textContent).toBe("$y$");
+  });
+
+  /* The real loader this time: a mounted source with an opener brings the
+   * engine in and the swap follows; one without leaves it alone. */
+  it("mounting a source with a math opener loads the engine; a plain source does not", async () => {
+    /* Earlier tests in this file may have loaded the engine for real; let
+     * any such load settle, then start from none. */
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    mathEngine.render = null;
+    component = mountMarkdown({ source: "no math here, (parens) [brackets]" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mathEngine.render).toBeNull();
+    component.$destroy();
+    component = mountMarkdown({ source: "see $x$ here" });
+    await vi.waitFor(() => expect(mathEngine.render).not.toBeNull(), { timeout: 5000 });
+    flushSync();
+    expect(document.querySelector(".md math")?.textContent).toBe("x");
+    expect(document.querySelector(".md .math-src")).toBeNull();
   });
 });

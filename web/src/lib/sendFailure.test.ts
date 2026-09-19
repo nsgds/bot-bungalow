@@ -113,6 +113,22 @@ describe("unavailableReasonFromStreamError", () => {
 });
 
 describe("describeStreamError", () => {
+  it("M8.10: an images_over_budget stream event reads as the refusal sentence, never 'Send failed'", () => {
+    const event = {
+      error: "images_over_budget",
+      status: null,
+      code: null,
+      detail: "the conversation's images exceed what one send can carry",
+      image_bytes: 300 * 1024 ** 2,
+      max_image_bytes: 150 * 1024 ** 2,
+    } as Parameters<typeof describeStreamError>[0];
+    expect(describeStreamError(event)).toBe(
+      "This conversation carries 300 MB of images, but one send can carry at most 150 MB.",
+    );
+    /* Without the sizes it is the generic line with the server's detail. */
+    const bare = { ...event, image_bytes: undefined, max_image_bytes: undefined };
+    expect(describeStreamError(bare)).toMatch(/^Send failed — the conversation's images/);
+  });
   it("reads 'reached but slow' for upstream_timeout and for a 504 / 502 rejection", () => {
     const slow = `Send failed — ${REACHED_BUT_SLOW}.`;
     expect(describeStreamError(streamError("upstream_timeout", null))).toBe(slow);
@@ -195,6 +211,17 @@ describe("describeSendError", () => {
     );
     /* Not prefixed "Send failed" — it is a notice with a Compact action. */
     expect(describeSendError(new ApiError(422, detail, { detail }))).not.toMatch(/^Send failed/);
+  });
+
+  it("renders the images_over_budget 422 with sizes, as a notice (M8.10)", () => {
+    const detail = { error: "images_over_budget", image_bytes: 300 * 1024 ** 2, max_image_bytes: 150 * 1024 ** 2 };
+    expect(describeSendError(new ApiError(422, detail, { detail }))).toBe(
+      "This conversation carries 300 MB of images, but one send can carry at most 150 MB.",
+    );
+    expect(describeSendError(new ApiError(422, detail, { detail }))).not.toMatch(/^Send failed/);
+    /* A malformed body keeps the generic line. */
+    const broken = { error: "images_over_budget", image_bytes: 1 };
+    expect(describeSendError(new ApiError(422, broken, { detail: broken }))).toMatch(/^Send failed/);
   });
 
   it("a malformed overflow body (a missing number) keeps the generic line, never 'NaN tokens'", () => {

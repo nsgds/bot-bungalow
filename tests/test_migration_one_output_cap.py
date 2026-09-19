@@ -81,7 +81,7 @@ async def test_migration_008_collapses_clamps_and_keeps_history(tmp_path: Path) 
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert int((await cursor.fetchone())[0]) == 9
+        assert int((await cursor.fetchone())[0]) == 12
         assert "extended_max_output_tokens" not in await _columns(db, "model_settings")
         assert "default_long_response" not in await _columns(db, "user_settings")
         assert "long_response" in await _columns(db, "messages")
@@ -94,8 +94,11 @@ async def test_migration_008_collapses_clamps_and_keeps_history(tmp_path: Path) 
         for model, context_length, *_ in ROWS:
             assert 0 < caps[model] <= context_length // 2, model
 
-        cursor = await db.execute("SELECT color_scheme, default_streaming FROM user_settings")
-        assert tuple(await cursor.fetchone()) == ("paper", 0)
+        # 010: a pre-existing row reads the new defaults, never NULL.
+        cursor = await db.execute(
+            "SELECT color_scheme, default_streaming, font, text_size FROM user_settings"
+        )
+        assert tuple(await cursor.fetchone()) == ("paper", 0, "system", "m")
         cursor = await db.execute("SELECT id, long_response FROM messages ORDER BY created_at")
         assert [tuple(row) for row in await cursor.fetchall()] == [("m0", 1), ("m1", 1), ("m2", 0)]
     finally:

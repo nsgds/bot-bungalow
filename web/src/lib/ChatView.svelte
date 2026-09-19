@@ -4,6 +4,7 @@
     api,
     ApiError,
     isContextOverflow,
+    isImagesOverBudget,
     isSendCancelled,
     reattachStream,
     saveDraft,
@@ -25,6 +26,7 @@
   import Composer from "./Composer.svelte";
   import ContextMeter from "./ContextMeter.svelte";
   import { compactConfirmText, compactDisabledReason } from "./contextMeter";
+  import { MAX_ATTACHMENTS } from "./attachments";
   import Markdown from "./Markdown.svelte";
   import Reasoning from "./Reasoning.svelte";
   import {
@@ -34,6 +36,7 @@
     staleLevelNotice,
   } from "./reasoningControl";
   import {
+    describeImagesOverBudget,
     describeSendError,
     describeStreamError,
     formatTokenCount,
@@ -100,6 +103,13 @@
     /* Per-turn advisories from the relay's `notice` events (details only),
      * shown above the reply; moved to `turnNotices` when the turn persists. */
     notices: string[];
+    /* The wait line (`queued` at the send gate, `model_pending` at the
+     * model — each its own sentence, M8.14): true only while the wait
+     * lasts, so it is its own field, cleared by the first reply event and
+     * never filed with the turn (it stayed on screen for the session
+     * before). The code drives the indicator too: while queued nothing has
+     * been sent, so it must not say "Generating…". */
+    waiting: { code: string; detail: string } | null;
     content: string;
     closed: string[];
     tail: string;
@@ -108,6 +118,10 @@
   type Outcome = "done" | "error" | "cancelled" | "closed";
 
   const CANCELLED_NOTICE = "Cancelled — your message is back in the composer.";
+  const UNDONE_NOTICE = "Undone — your message is back in the composer.";
+  const UNDO_STALE_NOTICE =
+    "The conversation changed on another device — nothing was undone.";
+  const UNDO_BUSY_NOTICE = "Undo refused — a reply is generating.";
   /* A cancelled compaction writes nothing, so there is no draft to mention. */
   const COMPACTION_CANCELLED_NOTICE = "Compaction cancelled — nothing was changed.";
   const NOTHING_TO_COMPACT_NOTICE = "Nothing to compact right now.";
@@ -191,7 +205,27 @@
   /* The quiet outcome of a Compact the server found nothing for (422). */
   let compactNotice = $state<string | null>(null);
   let scroller = $state<HTMLElement | undefined>(undefined);
+  let messagesColumn = $state<HTMLElement | undefined>(undefined);
   let atBottom = $state(true);
+  /* The reasoning strip's open state: the live reply's while it streams,
+   * handed to the persisted row's id when it lands, so landing does not
+   * close a strip the reader opened. Per message, never persisted. */
+  let liveReasoningOpen = $state(false);
+  let reasoningOpen = $state<Record<string, boolean>>({});
+
+  /* Landing, on any path (done, a missed terminal's refetch, the local
+   * fallback): the live strip's state goes to the row that replaces it,
+   * then resets so the next reply's strip starts collapsed. */
+  function carryReasoningOpen(rows: ReadonlyArray<{ id: string; role: string }>): void {
+    if (!liveReasoningOpen) return;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].role === "assistant") {
+        reasoningOpen[rows[i].id] = true;
+        break;
+      }
+    }
+    liveReasoningOpen = false;
+  }
   let live = $state<Live | null>(null);
   /* Elapsed-timer anchor (epoch ms, on the SERVER's clock):
    * the server's generating_since on open/reattach, serverNow() for a fresh
@@ -259,6 +293,7 @@
       reasoningStarted: null,
       reasoningShown: false,
       notices: [],
+      waiting: null,
       content: "",
       closed: [],
       tail: "",
@@ -338,7 +373,7 @@
       generatingSince = Number.isNaN(anchor) ? serverNow() : anchor;
       generating = true;
       try {
-        await watchLive(null);
+        await watchLive(null, generatingKind === "compaction" ? true : toggles.stream);
       } finally {
         generating = false;
         cancelling = false;
@@ -389,11 +424,94 @@
   });
 
   const composerDisabled = $derived(availability !== null && availability.available === false);
+
+  /* M8.2 Undo: the latest exchange — the last user message and its reply
+   * when there is one — offered only when nothing is in flight, the model is
+   * available, and the exchange sits after the compaction seam (removing a
+   * summarised message would make the summary stop applying; the server
+   * refuses the same way). One level, never history editing. */
+  const undoTarget = $derived.by((): { userId: string; replyId: string | null } | null => {
+    /* Not gated on the model being available: the server needs no model,
+     * and rephrasing while it is down is a fair thing to want. */
+    if (generating || live !== null || pendingUser !== null) return null;
+    if (messages.length === 0) return null;
+    const last = messages[messages.length - 1];
+    const userIndex = last.role === "assistant" ? messages.length - 2 : messages.length - 1;
+    const user = messages[userIndex];
+    if (user === undefined || user.role !== "user") return null;
+    if (summary !== null) {
+      const cutoffIndex = messages.findIndex((m) => m.id === summary.upto_message_id);
+      if (cutoffIndex >= userIndex) return null;
+    }
+    return { userId: user.id, replyId: last.role === "assistant" ? last.id : null };
+  });
+
+  async function undoLast(): Promise<void> {
+    const target = undoTarget;
+    if (target === null) return;
+    const what =
+      target.replyId === null
+        ? "Return your message to the composer?"
+        : "Remove this reply and return your message to the composer?";
+    const question =
+      draft.trim() === "" ? what : `${what} It will be placed above the draft you have typed.`;
+    if (!confirm(question)) return;
+    const user = messages.find((m) => m.id === target.userId);
+    let result: Awaited<ReturnType<typeof api.conversations.undoLast>>;
+    try {
+      result = await api.conversations.undoLast(id, { user_id: target.userId, reply_id: target.replyId });
+    } catch (cause) {
+      const code =
+        cause instanceof ApiError && typeof cause.detail === "object" && cause.detail !== null
+          ? (cause.detail as { error?: string }).error
+          : undefined;
+      if (code === "stale") {
+        /* What the dialog described is no longer the latest exchange (another
+         * device sent meanwhile): nothing was removed; show what is there. */
+        cancelNotice = UNDO_STALE_NOTICE;
+        await resyncMessages();
+        return;
+      }
+      sendError =
+        code === "already_generating"
+          ? UNDO_BUSY_NOTICE
+          : cause instanceof ApiError
+            ? `Undo failed (HTTP ${cause.status}).`
+            : "Undo failed: network error.";
+      return;
+    }
+    /* The same refill a cancel gets: the text merges above a typed draft, the
+     * attachments come back as chips in the upload's own shape (the server
+     * sends it, accounting included) — as many as the composer's cap allows;
+     * the rest stay on the server, unlinked, and the notice says so. */
+    const back = result.attachments.filter((item) => !attachments.some((kept) => kept.id === item.id));
+    const room = Math.max(0, MAX_ATTACHMENTS - attachments.length);
+    const kept = back.slice(0, room);
+    if (kept.length > 0) attachments = [...kept, ...attachments];
+    if (user !== undefined && user.content !== "") {
+      draft = draft.trim() === "" ? user.content : `${user.content}\n${draft}`;
+    }
+    sendError = null;
+    cancelNotice =
+      back.length > kept.length
+        ? `${UNDONE_NOTICE} ${back.length - kept.length} of its attachments did not fit beside the ones you had attached.`
+        : UNDONE_NOTICE;
+    await resyncMessages();
+    onupdated();
+  }
   /* The meter shows from the first reply on; before that nothing is counted. */
   const hasReply = $derived(messages.some((message) => message.role === "assistant"));
+  /* M8.10: the detail already says the conversation's images exceed what
+   * one send may carry — the send would be refused, so say so first. */
+  const imagesOverBudget = $derived(
+    context !== null && context.image_bytes > context.max_image_bytes,
+  );
   /* Why Compact is disabled right now (null = offered): the local states
    * plus the server's plan from the detail (M5.3 — the cutoff ladder is
    * sized server-side), so the menu says why before any request. */
+  /* Held at the send gate: nothing has left yet, so the indicator and the
+   * composer say "Waiting to send…" rather than "Generating…" (M8.14). */
+  const queuedAtGate = $derived(live !== null && live.waiting?.code === "queued");
   const compactBlocked = $derived(
     compactDisabledReason({
       generating,
@@ -496,6 +614,7 @@
     overflowNotice = null;
     compactNotice = null;
     pendingUser = content;
+    liveReasoningOpen = false; // a new reply's strip starts collapsed
     generatingSince = serverNow();
     generatingKind = "send";
     generating = true;
@@ -560,7 +679,7 @@
       ) {
         /* 409 that is not the availability shape = a generation is already in
          * flight (raced from another device): attach to it instead of erroring. */
-        await watchLive(null);
+        await watchLive(null, generatingKind === "compaction" ? true : toggles.stream);
         return;
       }
       if (cancelling) {
@@ -569,10 +688,11 @@
         cancelNotice = cancelledNotice();
         return;
       }
-      if (isContextOverflow(cause)) {
-        /* The fit check refused before anything persisted: the numbers as a
-         * notice with the Compact action instead of a raw error. It says
-         * nothing about availability, so no probe. */
+      if (isContextOverflow(cause) || isImagesOverBudget(cause)) {
+        /* The fit check (or, M8.10, the send budget) refused before
+         * anything persisted: the numbers as a notice with the Compact
+         * action instead of a raw error. It says nothing about
+         * availability, so no probe. */
         overflowNotice = describeSendError(cause);
         return;
       }
@@ -692,8 +812,11 @@
     if (settled.assistant_message.finish_reason !== null) {
       finishReasons[settled.assistant_message.id] = settled.assistant_message.finish_reason;
     }
-    if (settled.notices.length > 0) {
-      turnNotices[settled.assistant_message.id] = settled.notices.map((notice) => notice.detail);
+    const lasting = settled.notices.filter(
+      (notice) => notice.code !== "queued" && notice.code !== "model_pending",
+    );
+    if (lasting.length > 0) {
+      turnNotices[settled.assistant_message.id] = lasting.map((notice) => notice.detail);
     }
     pendingUser = null;
     dropPendingAttachments();
@@ -750,7 +873,7 @@
           const detail = cause.detail as { error?: string } | null;
           if (typeof detail === "object" && detail !== null && detail.error === "already_generating") {
             await anchorToInFlight();
-            await watchLive(null);
+            await watchLive(null, generatingKind === "compaction" ? true : toggles.stream);
             return;
           }
           const reason = unavailableReasonFromSendError(cause);
@@ -833,6 +956,7 @@
         if (disposed) return "closed";
         if (event.type === "reasoning") {
           if (live !== null) {
+            live.waiting = null;
             if (live.reasoningStarted === null) live.reasoningStarted = Date.now();
             live.reasoning += event.text;
             /* OFF buffers: the M1.5 strip streamed token by token here, which
@@ -844,9 +968,16 @@
             if (renderContent) live.reasoningShown = true;
           }
         } else if (event.type === "notice") {
-          if (live !== null) live.notices = [...live.notices, event.detail];
+          if (live !== null) {
+            if (event.code === "queued" || event.code === "model_pending") {
+              live.waiting = { code: event.code, detail: event.detail };
+            } else {
+              live.notices = [...live.notices, event.detail];
+            }
+          }
         } else if (event.type === "content") {
           if (live !== null) {
+            live.waiting = null;
             /* Reasoning ended: OFF now shows all of it at once, collapsed,
              * with no timer or shimmer (live=false). */
             live.reasoningLive = false;
@@ -921,6 +1052,7 @@
     try {
       const detail = await api.conversations.get(id);
       applyDetail(detail);
+      carryReasoningOpen(detail.messages);
       const rolledBack = detail.draft !== null;
       if (detail.draft !== null && draft.trim() === "") {
         draft = detail.draft;
@@ -979,6 +1111,7 @@
     try {
       const detail = await api.conversations.get(id);
       applyDetail(detail);
+      carryReasoningOpen(detail.messages);
       for (let i = detail.messages.length - 1; i >= 0; i--) {
         if (detail.messages[i].role === "assistant") {
           finishReasons[detail.messages[i].id] = event.finish_reason;
@@ -1023,6 +1156,7 @@
       });
       finishReasons[localId] = event.finish_reason;
       if (notices.length > 0) turnNotices[localId] = notices;
+      carryReasoningOpen(messages);
     }
     pendingUser = null;
     dropPendingAttachments();
@@ -1099,7 +1233,8 @@
 
   function messageMeta(message: Message): string {
     const parts = [localTimeLabel(message.created_at)];
-    const count = message.attachments.length;
+    /* A PDF's pages count with their document, not beside it (M8.6). */
+    const count = message.attachments.filter((a) => a.source_id === null).length;
     if (count > 0) parts.push(count === 1 ? "1 attachment" : `${count} attachments`);
     if (message.role === "assistant") {
       parts.push(message.streamed ? "streamed" : "non-streaming");
@@ -1161,17 +1296,111 @@
       : COPY_LABEL.idle;
   }
 
+  /* Pinned-bottom follow, the M8.1 model. "Pinned" changes only on the
+   * READER's gestures: an upward wheel or touch move detaches at once
+   * (whatever the distance — on a phone a small gesture used to lose to
+   * the next chunk, which pulled the view back within the 48 px band), and
+   * a scroll that lands within PIN_PX of the bottom re-attaches — but only
+   * when the content's height did not change in the same event, so a
+   * clamp caused by content shrinking (the live reply's node leaving at
+   * landing, thousands of px tall) never reads as the reader arriving at
+   * the bottom. Following itself happens on visible growth (the resize
+   * observer below), never on hidden state. */
+  const PIN_PX = 48;
+  let lastScrollTop = 0;
+  let lastScrollHeight = 0;
+  let lastClientHeight = 0;
+  let touchY: number | null = null;
+
+  function noteScroll(el: HTMLElement) {
+    lastScrollTop = el.scrollTop;
+    lastScrollHeight = el.scrollHeight;
+    lastClientHeight = el.clientHeight;
+  }
+
+  function gap(el: HTMLElement): number {
+    return el.scrollHeight - el.scrollTop - el.clientHeight;
+  }
+
+  /* Nothing to scroll away from: a transcript that does not overflow is
+   * "at the bottom" whatever gestures it received (a gesture on it can
+   * never produce the scroll event that would re-attach). */
+  function canScroll(el: HTMLElement): boolean {
+    return el.scrollHeight - el.clientHeight > PIN_PX;
+  }
+
   function onScroll() {
     const el = scroller;
     if (!el) return;
-    atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    /* Only a position change with the geometry otherwise unchanged is the
+     * reader's: a content shrink (the live reply's node leaving at landing)
+     * or a viewport change (a notice dismissed, the composer autosizing, a
+     * phone keyboard closing) clamps scrollTop without any gesture, so
+     * those events decide nothing. Growth of the content is fine — it never
+     * moves scrollTop. An upward move that still ends at the bottom
+     * (overscroll settling back) is not a detach either. */
+    if (el.scrollHeight >= lastScrollHeight && el.clientHeight === lastClientHeight) {
+      if (el.scrollTop < lastScrollTop - 1 && gap(el) > 1) {
+        atBottom = false;
+      } else if (gap(el) < PIN_PX) {
+        atBottom = true;
+      }
+    }
+    noteScroll(el);
+  }
+
+  function onWheel(event: WheelEvent) {
+    if (event.ctrlKey) return; // pinch/ctrl-wheel is zoom, not scrolling
+    const el = scroller;
+    if (event.deltaY < 0 && el && canScroll(el)) atBottom = false;
+  }
+
+  function onTouchStart(event: TouchEvent) {
+    touchY = event.touches.length === 1 ? (event.touches[0]?.clientY ?? null) : null;
+  }
+
+  function onTouchMove(event: TouchEvent) {
+    if (event.touches.length !== 1) {
+      touchY = null; // a second finger is a pinch, not a scroll
+      return;
+    }
+    const y = event.touches[0]?.clientY;
+    const el = scroller;
+    if (touchY !== null && y !== undefined && y > touchY + 4 && el && canScroll(el)) {
+      atBottom = false;
+    }
+    if (y !== undefined) touchY = y;
+  }
+
+  function onTouchEnd() {
+    touchY = null;
+  }
+
+  /* On every resize of the column, whether or not we follow: a short
+   * transcript re-attaches, and the geometry baseline is refreshed so a
+   * shrink that needed no clamp (hence fired no scroll event) does not
+   * make the reader's next scroll event read as one. */
+  function onColumnResize() {
+    const el = scroller;
+    if (!el) return;
+    if (!canScroll(el)) atBottom = true;
+    follow();
+    noteScroll(el);
+  }
+
+  function follow() {
+    const el = scroller;
+    if (!el || !atBottom) return;
+    el.scrollTop = el.scrollHeight;
+    noteScroll(el);
   }
 
   function jumpToLatest() {
     const el = scroller;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
     atBottom = true;
+    el.scrollTop = el.scrollHeight;
+    noteScroll(el);
   }
 
   /* Turn navigation: smooth-scroll between USER-message boundaries —
@@ -1188,11 +1417,16 @@
     let target: number | undefined;
     if (direction === -1) {
       target = tops.reverse().find((top) => top < el.scrollTop + margin - 1);
+      atBottom = false; // a deliberate leave: a chunk landing mid-animation must not yank back
       el.scrollTo({ top: Math.max(0, (target ?? 0) - margin), behavior: "smooth" });
     } else {
       target = tops.find((top) => top > el.scrollTop + margin + 1);
-      if (target === undefined) jumpToLatest();
-      else el.scrollTo({ top: target - margin, behavior: "smooth" });
+      if (target === undefined) {
+        jumpToLatest();
+      } else {
+        atBottom = false;
+        el.scrollTo({ top: target - margin, behavior: "smooth" });
+      }
     }
   }
 
@@ -1235,16 +1469,17 @@
    * back on a replacement node, which killed the gesture. */
   const tailFence = $derived(live === null ? null : openFenceTail(live.tail));
 
-  /* Pinned-bottom autoscroll: follow growth only while at the bottom; a user
-   * scroll-up detaches it (atBottom flips false) until they return or jump. */
+  /* Follow visible growth of the message column while pinned: a resize
+   * observer fires after layout, so a chunk that adds a line, a landed
+   * reply, a notice, all scroll the bottom into view — and hidden growth
+   * (reasoning buffered while Streaming is off) does nothing, since nothing
+   * on screen resized. Without ResizeObserver (jsdom) there is no follow. */
   $effect(() => {
-    void messages.length;
-    void pendingUser;
-    void generating;
-    void live?.content;
-    void live?.reasoning;
-    const el = scroller;
-    if (el && atBottom) requestAnimationFrame(() => (el.scrollTop = el.scrollHeight));
+    const column = messagesColumn;
+    if (!column || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => onColumnResize());
+    observer.observe(column);
+    return () => observer.disconnect();
   });
 </script>
 
@@ -1279,13 +1514,28 @@
       </div>
     {/if}
     <div class="scroll-wrap">
-      <div class="scroll" bind:this={scroller} onscroll={onScroll}>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="scroll"
+        bind:this={scroller}
+        onscroll={onScroll}
+        onwheel={onWheel}
+        ontouchstart={onTouchStart}
+        ontouchmove={onTouchMove}
+        ontouchend={onTouchEnd}
+        ontouchcancel={onTouchEnd}
+      >
         <!-- The click/pointerdown pair is the touch-only tap-to-reveal
              (onTranscriptClick); it adds nothing a keyboard user lacks — the
              same meta is the bubbles' title, and every control inside keeps
              its own semantics. -->
         <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-        <div class="column messages" onpointerdown={onPointerDown} onclick={onTranscriptClick}>
+        <div
+          class="column messages"
+          bind:this={messagesColumn}
+          onpointerdown={onPointerDown}
+          onclick={onTranscriptClick}
+        >
           {#each messages as message, index (message.id)}
             {#if startsNewDay(index)}
               <div class="day-sep" role="separator">
@@ -1304,13 +1554,23 @@
                   <div class="stamp">{messageMeta(message)}</div>
                 {/if}
               </div>
+              {#if undoTarget !== null && undoTarget.replyId === null && undoTarget.userId === message.id}
+                <!-- Beside the bubble, not in it: the bubble is the message. -->
+                <div class="msg-tools user-tools">
+                  <button type="button" class="tool undo" onclick={() => void undoLast()}>Undo</button>
+                </div>
+              {/if}
             {:else}
               <div class="assistant-msg" data-message-id={message.id} title={messageMeta(message)}>
                 {#each turnNotices[message.id] ?? [] as text, index (index)}
                   {@render turnNotice(text, () => dismissTurnNotice(message.id, index))}
                 {/each}
                 {#if message.reasoning != null && message.reasoning !== ""}
-                  <Reasoning text={message.reasoning} />
+                  <Reasoning
+                    text={message.reasoning}
+                    open={reasoningOpen[message.id] ?? false}
+                    ontoggle={(next) => (reasoningOpen[message.id] = next)}
+                  />
                 {/if}
                 <Markdown source={message.content} />
                 {#if finishReasons[message.id] === "length"}
@@ -1318,7 +1578,7 @@
                        was at the model's configured maximum — nothing to suggest. -->
                   <div class="truncated">Cut off at the maximum response length — ask to continue.</div>
                 {/if}
-                {#if message.content !== "" || revealedId === message.id}
+                {#if message.content !== "" || revealedId === message.id || undoTarget?.replyId === message.id}
                   <div class="msg-tools">
                     {#if message.content !== ""}
                       <button
@@ -1329,6 +1589,11 @@
                         onclick={() => void copyMessage(message)}
                       >
                         {copyLabel(message.id)}
+                      </button>
+                    {/if}
+                    {#if undoTarget?.replyId === message.id}
+                      <button type="button" class="tool undo" onclick={() => void undoLast()}>
+                        Undo
                       </button>
                     {/if}
                     {#if revealedId === message.id}
@@ -1372,8 +1637,11 @@
               {/if}
             </div>
           {/if}
-          {#if live !== null && (live.notices.length > 0 || (live.reasoningShown && live.reasoning !== "") || live.content !== "")}
+          {#if live !== null && (live.waiting !== null || live.notices.length > 0 || (live.reasoningShown && live.reasoning !== "") || live.content !== "")}
             <div class="assistant-msg">
+              {#if live.waiting !== null}
+                <div class="turn-notice waiting" role="status"><span>{live.waiting.detail}</span></div>
+              {/if}
               {#each live.notices as text, index (index)}
                 {@render turnNotice(text, () => dismissLiveNotice(index))}
               {/each}
@@ -1382,6 +1650,8 @@
                   text={live.reasoning}
                   live={live.reasoningLive}
                   startedAt={live.reasoningStarted}
+                  open={liveReasoningOpen}
+                  ontoggle={(next) => (liveReasoningOpen = next)}
                 />
               {/if}
               {#if live.closed.length > 0 || live.tail.trim() !== ""}
@@ -1418,11 +1688,15 @@
               role="status"
               aria-label={generatingKind === "compaction"
                 ? "Compacting older messages"
-                : "Generating response"}
+                : queuedAtGate
+                  ? "Waiting to send"
+                  : "Generating response"}
             >
               <span class="spinner"></span>
               {#if generatingKind === "compaction"}
                 <span class="compacting">Compacting…</span>
+              {:else if queuedAtGate}
+                <span class="compacting">Waiting to send…</span>
               {/if}
               {#if elapsedLabel !== null}
                 <span class="elapsed">{elapsedLabel}</span>
@@ -1501,6 +1775,26 @@
           </button>
           <button class="dismiss" aria-label="Dismiss" onclick={() => (overflowNotice = null)}>
             ×
+          </button>
+        </div>
+      {:else if imagesOverBudget && context !== null && !generating}
+        <!-- M8.10: over the send budget on arrival — the same notice, the
+             same remedy, standing until Compact (or a new chat) clears it. -->
+        <div class="notice overflow" role="alert">
+          <span>
+            {describeImagesOverBudget({
+              error: "images_over_budget",
+              image_bytes: context.image_bytes,
+              max_image_bytes: context.max_image_bytes,
+            })} Compact, or start a new chat.
+          </span>
+          <button
+            class="act"
+            disabled={compactBlocked !== null}
+            title={compactBlocked ?? "Compact older messages"}
+            onclick={() => void compactFromNotice()}
+          >
+            Compact
           </button>
         </div>
       {/if}
@@ -1584,7 +1878,9 @@
         placeholder={generating
           ? generatingKind === "compaction"
             ? "Compacting…"
-            : "Generating…"
+            : queuedAtGate
+              ? "Waiting to send…"
+              : "Generating…"
           : "Message"}
         onsend={send}
         oncancel={cancel}
@@ -1773,6 +2069,10 @@
 
   .user-msg .stamp {
     align-self: flex-end;
+  }
+
+  .user-tools {
+    justify-content: flex-end;
   }
 
   .msg-tools {

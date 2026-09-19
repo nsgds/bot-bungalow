@@ -86,6 +86,14 @@ const state = vi.hoisted(() => ({
   availabilityGate: null as { promise: Promise<void> } | null,
   /* POST …/compact — counted; rejects with `compactFailure` when set. */
   compactCalls: 0,
+  undoCalls: 0,
+  undoBodies: [] as unknown[],
+  undoFailure: null as Error | null,
+  undoResult: { draft: null, attachment_ids: [], attachments: [] } as {
+    draft: string | null;
+    attachment_ids: string[];
+    attachments: UploadResult[];
+  },
   compactFailure: null as unknown,
   /* M4b: the attachment viewer's GET — ids asked for, the text it gets. */
   textCalls: [] as string[],
@@ -125,6 +133,12 @@ vi.mock("./api", async (importOriginal) => {
           return structuredClone(scripted);
         },
         cancel: async () => ({ cancelled: true }),
+        undoLast: async (_id: string, expected: unknown) => {
+          state.undoCalls += 1;
+          state.undoBodies.push(structuredClone(expected));
+          if (state.undoFailure !== null) throw state.undoFailure;
+          return structuredClone(state.undoResult);
+        },
         compact: async (): Promise<{ ok: true }> => {
           state.compactCalls += 1;
           if (state.compactFailure !== null) throw state.compactFailure;
@@ -346,6 +360,10 @@ beforeEach(() => {
   state.availabilityCalls = 0;
   state.availabilityGate = null;
   state.compactCalls = 0;
+  state.undoCalls = 0;
+  state.undoBodies = [];
+  state.undoFailure = null;
+  state.undoResult = { draft: null, attachment_ids: [], attachments: [] };
   state.compactFailure = null;
   state.textCalls = [];
   state.textResult = "the file's text";
@@ -451,6 +469,415 @@ async function mountFreshSend(streaming: boolean, terminal: StreamEvent = doneEv
   await settle();
   return { afterReasoning, afterContent };
 }
+
+describe("M8.1: reattach honours the conversation's Streaming preference", () => {
+  it("stream OFF on a reattach: content is withheld until done, like a send", async () => {
+    state.details = [
+      { ...midGenerationDetail(), composer_prefs: { streaming: false } },
+      answered({ streamed: false }),
+    ];
+    const held = gate();
+    release = held.release;
+    state.script = [{ type: "content", text: "partial answer " }, held, doneEvent()];
+    mountView();
+    await until(() => userBubbles().includes(PROBE), "the in-flight user row");
+    await until(() => state.yielded === 1, "the content event consumed");
+    await settle();
+    /* Consumed, but not shown: the two-chunk contract on a reattach. */
+    expect(bodyText()).not.toContain("partial answer");
+    held.release();
+    await until(() => bodyText().includes(ANSWER), "the landed answer");
+    expect(bodyText()).not.toContain("partial answer");
+  });
+
+  it("control — stream ON on a reattach renders the content as it arrives", async () => {
+    await mountMidGeneration(doneEvent());
+    await until(() => bodyText().includes("partial answer"), "the live content");
+    release();
+  });
+});
+
+describe("M8.1: the scroll model", () => {
+  /* jsdom has no layout and no ResizeObserver: the observer is stubbed so a
+   * test can fire "the column grew", and the scroller's geometry is faked. */
+  const observers: Array<() => void> = [];
+  const hadObserver = "ResizeObserver" in globalThis;
+  const previousObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+  beforeEach(() => {
+    observers.length = 0;
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
+      private cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+      }
+      observe() {
+        observers.push(this.cb);
+      }
+      disconnect() {}
+    };
+  });
+  afterEach(() => {
+    /* Only this global, put back exactly as found — never every stub. */
+    if (hadObserver) (globalThis as { ResizeObserver?: unknown }).ResizeObserver = previousObserver;
+    else delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+  });
+
+  function eightMessages(): Message[] {
+    const rows: Message[] = [];
+    for (let i = 0; i < 8; i++) {
+      rows.push(message({ id: `u${i}`, role: "user", content: `question ${i}` }));
+      rows.push(message({ id: `a${i}`, role: "assistant", content: `answer ${i}` }));
+    }
+    return rows;
+  }
+
+  async function scrollerWithGeometry(): Promise<{
+    el: HTMLElement;
+    writes: ReturnType<typeof vi.fn>;
+    geo: { top: number; height: number; client: number };
+    grow: () => void;
+    scrollEvent: () => void;
+  }> {
+    state.details = [detail({ messages: eightMessages() })];
+    mountView();
+    await until(() => userBubbles().length === 8, "the messages");
+    await settle();
+    const el = document.querySelector<HTMLElement>(".scroll")!;
+    const geo = { top: 1400, height: 2000, client: 600 };
+    const writes = vi.fn();
+    Object.defineProperty(el, "scrollTop", {
+      configurable: true,
+      get: () => geo.top,
+      set: (value: number) => {
+        writes(value);
+        geo.top = Math.min(value, geo.height - geo.client);
+      },
+    });
+    Object.defineProperty(el, "scrollHeight", { configurable: true, get: () => geo.height });
+    Object.defineProperty(el, "clientHeight", { configurable: true, get: () => geo.client });
+    const grow = () => {
+      for (const cb of observers) cb();
+    };
+    const scrollEvent = () => el.dispatchEvent(new Event("scroll"));
+    /* Establish the baseline the model compares against. */
+    scrollEvent();
+    writes.mockClear();
+    return { el, writes, geo, grow, scrollEvent };
+  }
+
+  it("follows visible growth while pinned; a wheel up detaches BEFORE any scroll event; scrolling back re-attaches", async () => {
+    const { el, writes, geo, grow, scrollEvent } = await scrollerWithGeometry();
+    geo.height = 2100;
+    grow();
+    expect(writes).toHaveBeenLastCalledWith(2100);
+    writes.mockClear();
+    /* The race the milestone fixes: the gesture, then a chunk lands and the
+     * column grows before the browser has dispatched the scroll event. Only
+     * the wheel handler can have detached by then. */
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true }));
+    geo.top -= 10;
+    geo.height = 2200;
+    grow();
+    expect(writes).not.toHaveBeenCalled();
+    scrollEvent();
+    /* The reader scrolls back down to within the band: pinned again. */
+    geo.top = geo.height - geo.client - 20;
+    scrollEvent();
+    geo.height = 2300;
+    grow();
+    expect(writes).toHaveBeenLastCalledWith(2300);
+  });
+
+  it("a touch flick detaches BEFORE any scroll event; a shrink's clamp never re-pins; a real scroll into the band does", async () => {
+    const { el, writes, geo, grow, scrollEvent } = await scrollerWithGeometry();
+    el.dispatchEvent(new TouchEvent("touchstart", { touches: [{ clientY: 300 } as Touch], bubbles: true }));
+    el.dispatchEvent(new TouchEvent("touchmove", { touches: [{ clientY: 320 } as Touch], bubbles: true }));
+    el.dispatchEvent(new TouchEvent("touchend", { touches: [], bubbles: true }));
+    geo.top -= 200;
+    geo.height = 2100;
+    grow();
+    expect(writes).not.toHaveBeenCalled();
+    scrollEvent();
+    /* Landing: the live node leaves, the content shrinks below the reader's
+     * position and the browser clamps scrollTop to the new bottom (gap 0)
+     * in the same event. Not the reader's doing: still detached. */
+    geo.height = 1200;
+    geo.top = 600;
+    scrollEvent();
+    geo.height = 2400;
+    grow();
+    expect(writes).not.toHaveBeenCalled();
+    /* Positive control: the follow machinery was live all along — a genuine
+     * scroll into the band (geometry unchanged since the last resize) re-pins. */
+    geo.top = geo.height - geo.client - 10;
+    scrollEvent();
+    geo.height = 2500;
+    grow();
+    expect(writes).toHaveBeenLastCalledWith(2500);
+  });
+
+  it("a viewport change's clamp (composer shrinking, keyboard closing) does not detach", async () => {
+    const { writes, geo, grow, scrollEvent } = await scrollerWithGeometry();
+    geo.height = 2100;
+    grow();
+    writes.mockClear();
+    /* The scroller grew by 40 px: max scrollTop dropped and the browser
+     * clamped scrollTop down, firing a scroll event with the content height
+     * unchanged and scrollTop lower — not a gesture. */
+    geo.client = 640;
+    geo.top = geo.height - geo.client;
+    scrollEvent();
+    geo.height = 2200;
+    grow();
+    expect(writes).toHaveBeenLastCalledWith(2200);
+  });
+
+  it("a gesture on a transcript that does not overflow never detaches", async () => {
+    const { el, writes, geo, grow } = await scrollerWithGeometry();
+    geo.height = 620; // within the band of the 600 px viewport: nothing to scroll away from
+    geo.top = 0;
+    grow();
+    writes.mockClear();
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true }));
+    el.dispatchEvent(new TouchEvent("touchstart", { touches: [{ clientY: 300 } as Touch], bubbles: true }));
+    el.dispatchEvent(new TouchEvent("touchmove", { touches: [{ clientY: 340 } as Touch], bubbles: true }));
+    geo.height = 2000;
+    grow();
+    expect(writes).toHaveBeenLastCalledWith(2000);
+  });
+});
+
+describe("M8.1: the reasoning strip survives landing", () => {
+  it("opened during the stream, it is open on the persisted row after done", async () => {
+    const { afterReasoning, afterContent } = await mountFreshSend(true);
+    const head = () => document.querySelector<HTMLButtonElement>(".reasoning .head");
+    await until(() => head() !== null, "the live strip");
+    head()!.click();
+    await settle();
+    expect(document.querySelector(".reasoning .body")).not.toBeNull();
+    afterReasoning.release();
+    afterContent.release();
+    await until(() => document.querySelector('[data-message-id="m2"]') !== null, "the persisted row");
+    await settle();
+    expect(document.querySelector('[data-message-id="m2"] .reasoning .body')).not.toBeNull();
+    expect(head()?.getAttribute("aria-expanded")).toBe("true");
+    /* The next reply's strip starts collapsed; the landed one stays open. */
+    state.script = [{ type: "reasoning", text: "thinking again " }, gate()];
+    typeText("again");
+    await until(() => !document.querySelector<HTMLButtonElement>("button.send")!.disabled, "Send enabled");
+    document.querySelector<HTMLButtonElement>("button.send")!.click();
+    await until(() => state.sendCalls.length === 2, "the second send call");
+    await until(() => document.querySelectorAll(".reasoning").length === 2, "the second strip");
+    await settle();
+    const strips = [...document.querySelectorAll(".reasoning")];
+    expect(strips[0].querySelector(".body")).not.toBeNull();
+    expect(strips[1].querySelector(".body")).toBeNull();
+  });
+
+  it("control — left closed, it lands closed", async () => {
+    const { afterReasoning, afterContent } = await mountFreshSend(true);
+    await until(() => document.querySelector(".reasoning .head") !== null, "the live strip");
+    afterReasoning.release();
+    afterContent.release();
+    await until(() => document.querySelector('[data-message-id="m2"]') !== null, "the persisted row");
+    await settle();
+    expect(document.querySelector('[data-message-id="m2"] .reasoning .body')).toBeNull();
+  });
+});
+
+describe("M8.2: Undo the latest exchange", () => {
+  const undoButton = (): HTMLButtonElement | null =>
+    document.querySelector<HTMLButtonElement>("button.tool.undo");
+  let confirmAnswer = true;
+  const confirmCalls: string[] = [];
+  const realConfirm = globalThis.confirm;
+  beforeEach(() => {
+    confirmAnswer = true;
+    confirmCalls.length = 0;
+    globalThis.confirm = (message?: string) => {
+      confirmCalls.push(message ?? "");
+      return confirmAnswer;
+    };
+  });
+  afterEach(() => {
+    globalThis.confirm = realConfirm;
+  });
+
+  it("is offered on the last reply only, and under a reply-less last user message", async () => {
+    state.details = [
+      detail({
+        messages: [
+          message({ id: "m1", role: "user", content: "one" }),
+          message({ id: "m2", role: "assistant", content: "first answer" }),
+          message({ id: "m3", role: "user", content: "two" }),
+          message({ id: "m4", role: "assistant", content: "second answer" }),
+        ],
+      }),
+    ];
+    mountView();
+    await until(() => userBubbles().length === 2, "the messages");
+    await settle();
+    const buttons = [...document.querySelectorAll("button.tool.undo")];
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].closest("[data-message-id]")?.getAttribute("data-message-id")).toBe("m4");
+    /* Reply-less: the button sits beside the user message, outside its bubble. */
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+    state.details = [detail({ messages: [message({ id: "m1", role: "user", content: "alone" })] })];
+    mountView();
+    await until(() => userBubbles().length === 1, "the message");
+    await settle();
+    expect(undoButton()).not.toBeNull();
+    expect(undoButton()!.closest(".user-msg")).toBeNull();
+    expect(userBubbles()[0]).toBe("alone");
+  });
+
+  it("is hidden while generating, and behind the compaction seam", async () => {
+    state.details = [midGenerationDetail(), answered()];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held, doneEvent()];
+    mountView();
+    await until(() => userBubbles().includes(PROBE), "the in-flight user row");
+    await until(() => bodyText().includes("partial answer"), "the live content");
+    expect(undoButton()).toBeNull();
+    held.release();
+    await until(() => document.querySelector('[data-message-id="m2"]') !== null, "the landing");
+    await settle();
+    expect(undoButton()).not.toBeNull();
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+    /* The ladder's lowest rung: the seam is the last reply — nothing to undo
+     * without pulling the summary apart. */
+    const rows = [
+      message({ id: "m1", role: "user", content: "one" }),
+      message({ id: "m2", role: "assistant", content: "first answer" }),
+    ];
+    state.details = [
+      detail({
+        messages: rows,
+        summary: { text: "a summary", upto_message_id: "m2", created_at: "2026-09-17T00:00:00Z" },
+      }),
+    ];
+    mountView();
+    await until(() => userBubbles().length === 1, "the messages");
+    await settle();
+    expect(undoButton()).toBeNull();
+  });
+
+  it("asks once in a dialog, sends nothing on No; on Yes it POSTs, refills the composer with the text and chips, and says so", async () => {
+    const withAttachment = answered();
+    withAttachment.messages[0] = message({
+      id: "m1",
+      role: "user",
+      content: "hi",
+      attachments: [{ id: "att-1", kind: "text", filename: "note.txt", mime: "text/plain", size: 6, source_id: null, page: null }],
+    });
+    state.details = [withAttachment, detail({ messages: [] })];
+    state.undoResult = {
+      draft: "hi",
+      attachment_ids: ["att-1"],
+      attachments: [
+        { id: "att-1", kind: "text", filename: "note.txt", mime: "text/plain", size: 6, source_id: null, page: null, token_estimate: 2, context_length: 131072 },
+      ],
+    };
+    mountView();
+    await until(() => undoButton() !== null, "the Undo button");
+    confirmAnswer = false;
+    undoButton()!.click();
+    await settle();
+    expect(confirmCalls).toEqual(["Remove this reply and return your message to the composer?"]);
+    expect(state.undoCalls).toBe(0);
+    expect(userBubbles()).toHaveLength(1);
+    /* With a draft typed, the dialog says where the message goes. */
+    typeText("half-typed");
+    confirmAnswer = true;
+    undoButton()!.click();
+    await until(() => state.undoCalls === 1, "the undo call");
+    /* The request names the exchange the dialog described. */
+    expect(state.undoBodies).toEqual([{ user_id: "m1", reply_id: "m2" }]);
+    expect(confirmCalls[1]).toBe(
+      "Remove this reply and return your message to the composer? It will be placed above the draft you have typed.",
+    );
+    await until(() => userBubbles().length === 0, "the exchange gone");
+    await settle();
+    const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(textarea.value).toBe("hi\nhalf-typed");
+    const chip = [...document.querySelectorAll(".composer .chip, .attachments .chip")].find((c) =>
+      c.textContent?.includes("note.txt"),
+    );
+    expect(chip).not.toBeUndefined();
+    /* The upload's own shape came back: the chip keeps its token meta. */
+    expect(chip?.textContent).toContain("2");
+    expect(bodyText()).toContain("Undone — your message is back in the composer.");
+    expect(undoButton()).toBeNull();
+  });
+
+  it("a reply-less last message asks the shorter question; an attachment-only message leaves a typed draft alone", async () => {
+    state.details = [
+      detail({
+        messages: [
+          message({
+            id: "m1",
+            role: "user",
+            content: "",
+            attachments: [{ id: "att-1", kind: "image", filename: "cat.png", mime: "image/png", size: 9, source_id: null, page: null }],
+          }),
+        ],
+      }),
+      detail({ messages: [] }),
+    ];
+    state.undoResult = {
+      draft: "typing",
+      attachment_ids: ["att-1"],
+      attachments: [{ id: "att-1", kind: "image", filename: "cat.png", mime: "image/png", size: 9, source_id: null, page: null, token_estimate: 1024, context_length: 131072 }],
+    };
+    mountView();
+    await until(() => undoButton() !== null, "the Undo button");
+    typeText("typing");
+    undoButton()!.click();
+    await until(() => state.undoCalls === 1, "the undo call");
+    expect(confirmCalls).toEqual([
+      "Return your message to the composer? It will be placed above the draft you have typed.",
+    ]);
+    expect(state.undoBodies).toEqual([{ user_id: "m1", reply_id: null }]);
+    await until(() => userBubbles().length === 0, "the message gone");
+    await settle();
+    expect(document.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("typing");
+    expect([...document.querySelectorAll(".composer .chip")].some((c) => c.textContent?.includes("cat.png"))).toBe(true);
+  });
+
+  it("a stale exchange (another device sent meanwhile) undoes nothing and refreshes; other refusals say why", async () => {
+    state.details = [answered(), detail({ messages: [...answered().messages, message({ id: "m3", role: "user", content: "from the phone" }), message({ id: "m4", role: "assistant", content: "its answer" })] })];
+    state.undoFailure = new ApiError(409, { error: "stale" });
+    mountView();
+    await until(() => undoButton() !== null, "the Undo button");
+    undoButton()!.click();
+    await until(() => bodyText().includes("nothing was undone"), "the stale notice");
+    await until(() => userBubbles().length === 2, "the refreshed transcript");
+    expect(document.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("");
+    /* A generation holding the conversation reads as such, not as an HTTP code. */
+    state.undoFailure = new ApiError(409, { error: "already_generating" });
+    undoButton()!.click();
+    await until(() => bodyText().includes("Undo refused — a reply is generating."), "the busy notice");
+    /* A network failure. */
+    state.undoFailure = new TypeError("network error");
+    undoButton()!.click();
+    await until(() => bodyText().includes("Undo failed: network error."), "the network notice");
+  });
+
+  it("a refusal shows as a notice and changes nothing", async () => {
+    state.details = [answered()];
+    state.undoFailure = new ApiError(500, "boom");
+    mountView();
+    await until(() => undoButton() !== null, "the Undo button");
+    undoButton()!.click();
+    await until(() => bodyText().includes("Undo failed (HTTP 500)."), "the notice");
+    expect(userBubbles()).toHaveLength(1);
+    expect(document.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("");
+  });
+});
 
 describe("two-chunk non-streaming", () => {
   it("stream OFF: reasoning is withheld, appears whole at the first content event, text at done", async () => {
@@ -589,8 +1016,8 @@ describe("attachments", () => {
             role: "user",
             content: "what is this?",
             attachments: [
-              { id: "att-img", kind: "image", filename: "cat.png", mime: "image/png", size: 4096 },
-              { id: "att-txt", kind: "text", filename: "notes.txt", mime: "text/plain", size: 20 },
+              { id: "att-img", kind: "image", filename: "cat.png", mime: "image/png", size: 4096, source_id: null, page: null },
+              { id: "att-txt", kind: "text", filename: "notes.txt", mime: "text/plain", size: 20, source_id: null, page: null },
             ],
           }),
         ],
@@ -626,6 +1053,25 @@ describe("attachments", () => {
     await closeAttachmentViewer();
   });
 
+  it("a PDF counts once in the message tooltip, its pages with it (M8.6)", async () => {
+    const withPdf = answered();
+    withPdf.messages[0] = message({
+      id: "m1",
+      role: "user",
+      content: "read this",
+      attachments: [
+        { id: "d1", kind: "document", filename: "deck.pdf", mime: "application/pdf", size: 9, source_id: null, page: null },
+        { id: "p1", kind: "image", filename: "deck p1.png", mime: "image/png", size: 1, source_id: "d1", page: 1 },
+        { id: "p2", kind: "image", filename: "deck p2.png", mime: "image/png", size: 1, source_id: "d1", page: 2 },
+      ],
+    });
+    state.details = [withPdf];
+    mountView();
+    await until(() => userBubbles().length === 1, "the user row");
+    expect(document.querySelector(".user-msg")?.getAttribute("title")).toContain("1 attachment");
+    expect(document.querySelector(".user-msg")?.getAttribute("title")).not.toContain("3 attachments");
+  });
+
   it("a new chat's first send carries pendingAttachments ids and shows stub chips until done", async () => {
     const held = gate();
     state.details = [
@@ -637,7 +1083,7 @@ describe("attachments", () => {
             role: "user",
             content: "look",
             attachments: [
-              { id: "a1", kind: "image", filename: "pic.jpg", mime: "image/jpeg", size: 10 },
+              { id: "a1", kind: "image", filename: "pic.jpg", mime: "image/jpeg", size: 10, source_id: null, page: null },
             ],
           }),
           message({ id: "m2", role: "assistant", content: ANSWER }),
@@ -677,6 +1123,8 @@ describe("attachments", () => {
       filename: "notes.txt",
       mime: "text/plain",
       size: 3,
+      source_id: null,
+      page: null,
     };
     state.uploadResult = { ...uploaded, token_estimate: 1, context_length: 8192 };
     state.details = [
@@ -788,6 +1236,8 @@ describe("attachment rollback paths (M2 review)", () => {
       filename: "notes.txt",
       mime: "text/plain",
       size: 3,
+      source_id: null,
+      page: null,
     };
     state.uploadResult = { ...uploaded, token_estimate: 1, context_length: 8192 };
     state.details = [
@@ -873,6 +1323,78 @@ function noticeLines(): string[] {
 }
 
 describe("per-turn notices", () => {
+  it("the wait line: queued then model_pending, each its own sentence, cleared at the first reply event", async () => {
+    const held = gate();
+    state.details = [
+      detail({ composer_prefs: { streaming: true } }),
+      detail({
+        messages: [
+          message({ id: "m1", role: "user", content: "hi" }),
+          message({ id: "m2", role: "assistant", content: ANSWER }),
+        ],
+      }),
+    ];
+    const QUEUED = "Waiting to send — another large message is going out first.";
+    const PENDING = "Waiting for the model to start. This can take a while on a long conversation, or when it's handling other requests.";
+    const sent = gate();
+    const admitted = gate();
+    state.script = [
+      { type: "notice", code: "queued", detail: QUEUED },
+      sent,
+      { type: "notice", code: "model_pending", detail: PENDING },
+      held,
+      { type: "content", text: "forty" },
+      admitted,
+      doneEvent(),
+    ];
+    mountView({ pendingSend: "hi" });
+    await until(() => document.querySelector(".turn-notice.waiting") !== null, "the wait line");
+    expect(document.querySelector(".turn-notice.waiting")?.textContent).toContain(QUEUED);
+    expect(document.querySelector(".turn-notice.waiting .dismiss")).toBeNull();
+    /* Nothing has left yet: the indicator and the composer say so, not "Generating…". */
+    expect(document.querySelector(".generating")?.textContent).toContain("Waiting to send…");
+    expect((document.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe("Waiting to send…");
+    sent.release();
+    await until(() => document.querySelector(".turn-notice.waiting")?.textContent?.includes(PENDING) === true, "the model line");
+    expect(document.querySelectorAll(".turn-notice.waiting").length).toBe(1);
+    expect(document.querySelector(".generating")?.textContent).not.toContain("Waiting to send…");
+    expect((document.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe("Generating…");
+    held.release();
+    await until(() => document.querySelector(".stream-blocks") !== null, "the first content");
+    /* Admitted: the wait line is gone the moment the reply starts... */
+    expect(document.querySelector(".turn-notice.waiting")).toBeNull();
+    admitted.release();
+    await until(() => document.querySelector(".generating") === null, "done");
+    /* ...and it is never filed with the persisted turn. */
+    expect(noticeLines()).toEqual([]);
+    expect(document.querySelector(".turn-notice")).toBeNull();
+  });
+
+  it("buffered: the queued notice in the 201 body is not filed with the turn either", async () => {
+    state.details = [
+      detail({ composer_prefs: { streaming: false } }),
+      detail({
+        messages: [
+          message({ id: "m1", role: "user", content: "hi" }),
+          message({ id: "m2", role: "assistant", content: ANSWER }),
+        ],
+      }),
+    ];
+    state.sendPromise = Promise.resolve({
+      user_message: message({ id: "m1", role: "user", content: "hi" }),
+      assistant_message: message({ id: "m2", role: "assistant", content: ANSWER }),
+      notices: [
+        { code: "queued", detail: "Waiting to send — another large message is going out first." },
+        { code: "model_pending", detail: "Waiting for the model to start. This can take a while on a long conversation, or when it's handling other requests." },
+        { code: "images_omitted", detail: OMITTED },
+      ],
+    });
+    mountView({ pendingSend: "hi" });
+    await until(() => document.querySelector(".generating") === null, "done");
+    await until(() => noticeLines().length > 0, "the lasting notice on the turn");
+    expect(noticeLines()).toEqual([OMITTED]);
+  });
+
   it("streaming: the notice event shows above the live reply, survives done's refetch, dismisses", async () => {
     const held = gate();
     state.details = [
@@ -950,6 +1472,8 @@ describe("carried stubs count toward the composer cap", () => {
       filename: "notes.txt",
       mime: "text/plain",
       size: 3,
+      source_id: null,
+      page: null,
       token_estimate: 1,
       context_length: 8192,
     };
@@ -1681,6 +2205,8 @@ const CONTEXT: ContextInfo = {
   measured: 12000,
   added_estimate: 400,
   source: "usage",
+  image_bytes: 0,
+  max_image_bytes: 452 * 1024 ** 2,
 };
 
 /* u1 a1 u2 a2 u3 a3 — the cutoff rule's minimum; the cutoff is a1. */
@@ -2129,6 +2655,65 @@ describe("context overflow", () => {
     context_length: 131_072,
     reserved: 4_096,
   };
+
+  it("M8.10: a 422 images_over_budget on a send is the overflow notice with Compact", async () => {
+    const messages = threeExchanges();
+    state.details = [detail({ context: CONTEXT, messages, composer_prefs: { streaming: false } })];
+    const over = { error: "images_over_budget" as const, image_bytes: 500 * 1024 ** 2, max_image_bytes: 452 * 1024 ** 2 };
+    const rejected = Promise.reject(new ApiError(422, over, { detail: over }));
+    rejected.catch(() => {});
+    state.sendPromise = rejected;
+    mountView();
+    await until(() => filePicker() !== null, "the composer");
+    typeText("one more question");
+    await settle();
+    (document.querySelector("button.send") as HTMLButtonElement).click();
+    await until(() => document.querySelector(".notice.overflow") !== null, "the overflow notice");
+    const text = document.querySelector(".notice.overflow")?.textContent ?? "";
+    expect(text).toContain("500 MB of images");
+    expect(text).toContain("at most 452 MB");
+    expect(document.querySelector(".notice.overflow button.act")?.textContent?.trim()).toBe("Compact");
+    /* Refused before anything persisted: the draft stays in the composer. */
+    expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe("one more question");
+  });
+
+  it("M8.10: a conversation already over the send budget shows the notice on arrival", async () => {
+    const messages = threeExchanges();
+    state.details = [
+      detail({
+        context: { ...CONTEXT, image_bytes: 600 * 1024 ** 2, max_image_bytes: 452 * 1024 ** 2 },
+        messages,
+        composer_prefs: { streaming: false },
+      }),
+    ];
+    mountView();
+    await until(() => document.querySelector(".notice.overflow") !== null, "the standing notice");
+    const text = document.querySelector(".notice.overflow")?.textContent ?? "";
+    expect(text).toContain("600 MB of images");
+    expect(text).toContain("Compact, or start a new chat.");
+    expect(document.querySelector(".notice.overflow button.act")).not.toBeNull();
+    expect(document.querySelector(".notice.overflow button.dismiss")).toBeNull();
+  });
+
+  it("M8.10: the standing over-budget notice hides while a reply is generating, and returns after", async () => {
+    const held = gate();
+    state.details = [
+      detail({
+        context: { ...CONTEXT, image_bytes: 600 * 1024 ** 2, max_image_bytes: 452 * 1024 ** 2 },
+        generating: true,
+        generating_since: "2026-08-29T00:00:00Z",
+        messages: threeExchanges(),
+      }),
+    ];
+    state.script = [{ type: "content", text: "partial" }, held, doneEvent()];
+    mountView();
+    await until(() => document.querySelector(".generating") !== null, "the indicator");
+    await settle();
+    expect(document.querySelector(".notice.overflow")).toBeNull();
+    held.release();
+    await until(() => document.querySelector(".generating") === null, "done");
+    await until(() => document.querySelector(".notice.overflow") !== null, "the standing notice back");
+  });
 
   it("M5.3: the notice's Compact asks the lower rung's question too, as a native confirm", async () => {
     const messages = threeExchanges();

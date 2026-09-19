@@ -9,10 +9,10 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
-from bungalow import __version__, security
+from bungalow import __version__, limits, security
 from bungalow.attachments import run_janitor
 from bungalow.config import Settings, load_settings
-from bungalow.db import db_path, run_migrations
+from bungalow.db import connect, db_path, run_migrations
 from bungalow.log import configure_logging, logger
 
 # ``settings`` is aliased: create_app's parameter of that name would shadow
@@ -116,6 +116,35 @@ def create_app(
         # be a request-time side effect. After migrations: it reads the
         # attachments table.
         app.state.janitor = asyncio.create_task(run_janitor(resolved.data_dir))
+        # M8.10: the caps in force (primes the send gate's budget) and the
+        # envelope check — below it the fixed costs of decodes, renders and
+        # upload reads leave sends nothing, whatever the caps say.
+        conn = await connect(db_path(resolved.data_dir))
+        try:
+            report = await limits.effective(conn, resolved)
+        finally:
+            await conn.close()
+        limit = report["memory"]["limit_bytes"]
+        upload_mb = report["limits"]["max_upload_mb"]["value"]
+        if not limits.envelope_fits(limit, upload_mb):
+            logger.warning(
+                "memory limit %d MiB (%s) leaves sends %d MiB after the ~%d MiB the image"
+                " decodes, PDF renders and %d MB upload reads can need at once; expect"
+                " kills under load — 2 GiB is the minimum",
+                limit // limits.MIB,
+                report["memory"]["source"],
+                report["memory"]["send_budget_bytes"] // limits.MIB,
+                limits.fixed_envelope(upload_mb) // limits.MIB,
+                upload_mb,
+            )
+        else:
+            logger.info(
+                "memory limit %d MiB (%s): send budget %d MiB at a %d MB upload cap",
+                limit // limits.MIB,
+                report["memory"]["source"],
+                report["memory"]["send_budget_bytes"] // limits.MIB,
+                upload_mb,
+            )
         logger.info(
             "startup data_dir=%s single_user_mode=%s",
             resolved.data_dir,
@@ -162,6 +191,7 @@ def create_app(
     # the app (one app per loop, in production and under test), populated
     # lazily by the upload route.
     app.state.decode_gates = {}
+    app.state.upload_slots = {}
     # Per-step progress of the configuration wizards running RIGHT NOW,
     # keyed (endpoint_id, model), written by the wizard route and polled by
     # its GET twin. Since M4 also the in-flight registry the context probe

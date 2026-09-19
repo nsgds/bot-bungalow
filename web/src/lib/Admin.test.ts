@@ -406,6 +406,162 @@ describe("Admin", () => {
     expect(text()).toContain("Terse");
   });
 
+  it("the Uploads section shows the effective caps with their source; Save PUTs only what changed; Use default clears (M8.7)", async () => {
+    on("GET", /^\/api\/admin\/endpoints$/, () => ({ body: [] }));
+    on("GET", /^\/api\/admin\/prompts$/, () => ({ body: [] }));
+    let limits: Record<string, { value: number; saved: number | null; default: number; floor: number; ceiling: number; source: string; clamped: boolean }> = {
+      max_upload_mb: { value: 20, saved: null, default: 20, floor: 1, ceiling: 128, source: "env", clamped: false },
+      pdf_max_pages: { value: 8, saved: 8, default: 20, floor: 4, ceiling: 32, source: "admin", clamped: false },
+    };
+    const memory = { limit_bytes: 2 * 1024 ** 3, source: "cgroup", send_budget_bytes: 668 * 1024 ** 2, max_image_bytes: 111 * 1024 ** 2 };
+    on("GET", /^\/api\/admin\/settings$/, () => ({ body: { limits, memory } }));
+    on("PUT", /^\/api\/admin\/settings$/, (call) => {
+      const body = call.body as Record<string, number | null>;
+      for (const [key, value] of Object.entries(body)) {
+        const entry = limits[key];
+        limits = {
+          ...limits,
+          [key]:
+            value === null
+              ? { ...entry, value: entry.default, saved: null, source: "env", clamped: false }
+              : { ...entry, value: Math.min(value, entry.ceiling), saved: value, source: "admin", clamped: value > entry.ceiling },
+        };
+      }
+      return { body: { limits, memory } };
+    });
+    mountAdmin();
+    await until(() => document.querySelector("form.limits") !== null, "the limits form");
+    const input = (name: string) => document.querySelector<HTMLInputElement>(`form.limits input[name="${name}"]`)!;
+    expect(input("max_upload_mb").value).toBe("20");
+    expect(input("pdf_max_pages").value).toBe("8");
+    const rowText = (name: string) => input(name).closest("label")?.textContent?.replace(/\s+/g, " ").trim();
+    expect(rowText("max_upload_mb")).toContain("the default");
+    expect(rowText("max_upload_mb")).toContain("up to 128");
+    expect(rowText("pdf_max_pages")).toContain("set here · default 20");
+    expect(rowText("pdf_max_pages")).toContain("up to 32");
+    expect(rowText("pdf_max_pages")).toContain("Use default");
+    /* The ceilings are the inputs' max, and the memory they came from is shown. */
+    expect(input("max_upload_mb").getAttribute("max")).toBe("128");
+    expect(input("pdf_max_pages").getAttribute("max")).toBe("32");
+    expect(input("max_upload_mb").getAttribute("min")).toBe("1");
+    expect(input("pdf_max_pages").getAttribute("min")).toBe("4");
+    expect(text()).toContain("Container memory: 2.0 GB (the container's limit).");
+    /* M8.10: what the envelope leaves sends, as image bytes per conversation. */
+    expect(text()).toContain("Sends: up to 111 MB of images per conversation");
+    expect(document.querySelector(".field-hint.clamped")).toBeNull();
+    /* Change one field: the PUT carries that key alone. */
+    input("max_upload_mb").value = "50";
+    input("max_upload_mb").dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    (document.querySelector("form.limits button[type=submit]") as HTMLButtonElement).click();
+    await until(() => calls.some((c) => c.method === "PUT"), "the PUT");
+    expect(calls.filter((c) => c.method === "PUT")[0].body).toEqual({ max_upload_mb: 50 });
+    await until(() => text().includes("Saved"), "the saved status");
+    expect(rowText("max_upload_mb")).toContain("set here · default 20");
+    /* Use default on the page cap clears it: a null for that key. */
+    const reset = Array.from(document.querySelectorAll<HTMLButtonElement>("form.limits button.link")).find((b) =>
+      b.closest("label")?.textContent?.includes("PDF pages"),
+    )!;
+    reset.click();
+    await until(() => calls.filter((c) => c.method === "PUT").length === 2, "the second PUT");
+    expect(calls.filter((c) => c.method === "PUT")[1].body).toEqual({ pdf_max_pages: null });
+    await until(() => input("pdf_max_pages").value === "20", "the default back");
+    expect(rowText("pdf_max_pages")).toContain("the default");
+    /* A non-number never reaches the server. */
+    input("max_upload_mb").value = "lots";
+    input("max_upload_mb").dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    (document.querySelector("form.limits button[type=submit]") as HTMLButtonElement).click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls.filter((c) => c.method === "PUT").length).toBe(2);
+    expect(text()).toContain("Largest upload must be a whole number.");
+    /* Typing the old value back and saving clears the error and says so;
+     * nothing is PUT. */
+    input("max_upload_mb").value = "50";
+    input("max_upload_mb").dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    (document.querySelector("form.limits button[type=submit]") as HTMLButtonElement).click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(text()).not.toContain("must be a whole number");
+    expect(text()).toContain("Nothing changed.");
+    expect(calls.filter((c) => c.method === "PUT").length).toBe(2);
+    /* An unsaved edit to one cap survives Use default on the other; Saved
+     * retires on the next keystroke. */
+    input("max_upload_mb").value = "77";
+    input("max_upload_mb").dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(text()).not.toContain("Saved");
+    (document.querySelector("form.limits button[type=submit]") as HTMLButtonElement).click();
+    await until(() => calls.filter((c) => c.method === "PUT").length === 3, "the third PUT");
+    await until(() => text().includes("Saved"), "saved again");
+    input("pdf_max_pages").value = "9";
+    input("pdf_max_pages").dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    const resetMb = Array.from(document.querySelectorAll<HTMLButtonElement>("form.limits button.link")).find((b) =>
+      b.closest("label")?.textContent?.includes("Largest upload"),
+    )!;
+    resetMb.click();
+    await until(() => calls.filter((c) => c.method === "PUT").length === 4, "the reset PUT");
+    expect(calls.filter((c) => c.method === "PUT")[3].body).toEqual({ max_upload_mb: null });
+    await until(() => input("max_upload_mb").value === "20", "the default back");
+    expect(input("pdf_max_pages").value).toBe("9");
+    /* …and is still an edit: the next Save sends it (M8.13). */
+    (document.querySelector("form.limits button[type=submit]") as HTMLButtonElement).click();
+    await until(() => calls.filter((c) => c.method === "PUT").length === 5, "the fifth PUT");
+    expect(calls.filter((c) => c.method === "PUT")[4].body).toEqual({ pdf_max_pages: 9 });
+  });
+
+  it("a clamped value says what was saved, what is in force and the ceiling (M8.8)", async () => {
+    on("GET", /^\/api\/admin\/endpoints$/, () => ({ body: [] }));
+    on("GET", /^\/api\/admin\/prompts$/, () => ({ body: [] }));
+    on("GET", /^\/api\/admin\/settings$/, () => ({
+      body: {
+        limits: {
+          max_upload_mb: { value: 64, saved: 100, default: 20, floor: 1, ceiling: 64, source: "admin", clamped: true },
+          pdf_max_pages: { value: 16, saved: null, default: 20, floor: 4, ceiling: 16, source: "env", clamped: true },
+        },
+        memory: { limit_bytes: 1536 * 1024 ** 2, source: "host", send_budget_bytes: 64 * 1024 ** 2, max_image_bytes: 10 * 1024 ** 2 },
+      },
+    }));
+    mountAdmin();
+    await until(() => document.querySelector("form.limits") !== null, "the limits form");
+    const notes = Array.from(document.querySelectorAll(".field-hint.clamped"), (n) => n.textContent?.replace(/\s+/g, " ").trim());
+    expect(notes).toEqual([
+      "Saved 100, in force 64: the container's memory allows up to 64.",
+      "The default is 20, in force 16: the container's memory allows up to 16.",
+    ]);
+    expect(document.querySelector<HTMLInputElement>('input[name="max_upload_mb"]')?.value).toBe("64");
+    expect(document.querySelector<HTMLInputElement>('input[name="max_upload_mb"]')?.getAttribute("max")).toBe("64");
+    /* M8.13: Save with no edit writes nothing — the saved 100 stays on file
+     * to come back when the container grows — and says so, without a stale
+     * "Saved" beside it. */
+    on("PUT", /^\/api\/admin\/settings$/, (call) => ({ body: { limits: { max_upload_mb: { value: 64, saved: 64, default: 20, floor: 1, ceiling: 64, source: "admin", clamped: false }, pdf_max_pages: { value: 16, saved: null, default: 20, floor: 4, ceiling: 16, source: "env", clamped: true } }, memory: { limit_bytes: 1536 * 1024 ** 2, source: "host", send_budget_bytes: 64 * 1024 ** 2, max_image_bytes: 10 * 1024 ** 2 } } }));
+    (document.querySelector("form.limits button[type=submit]") as HTMLButtonElement).click();
+    await until(() => text().includes("Nothing changed."), "the no-op note");
+    expect(calls.filter((c) => c.method === "PUT")).toHaveLength(0);
+    expect(document.querySelectorAll(".actions .status").length).toBe(1);
+    /* Typing the in-force value is an edit: 64 goes over the stale 100. */
+    const field = document.querySelector<HTMLInputElement>('input[name="max_upload_mb"]')!;
+    field.value = "64";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    (document.querySelector("form.limits button[type=submit]") as HTMLButtonElement).click();
+    await until(() => calls.some((c) => c.method === "PUT"), "the PUT");
+    expect(calls.filter((c) => c.method === "PUT")[0].body).toEqual({ max_upload_mb: 64 });
+    /* A fallback source says so, and a fraction shows one decimal. */
+    expect(text()).toContain("Container memory: 1.5 GB (a quarter of the host, no container limit set).");
+    expect(text()).toContain("Sends: up to 10 MB of images per conversation");
+    /* The clamp note also reads "Saved 100…", so look at the status slot. */
+    const statuses = () => Array.from(document.querySelectorAll(".actions .status"), (n) => n.textContent?.trim());
+    await until(() => statuses().includes("Saved"), "saved");
+    /* A no-op Save after a real one retires "Saved": the two never show
+     * together. */
+    (document.querySelector("form.limits button[type=submit]") as HTMLButtonElement).click();
+    await until(() => text().includes("Nothing changed."), "the second no-op note");
+    expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1);
+    expect(statuses()).toEqual(["Nothing changed."]);
+  });
+
   it("renders nothing admin-only, and fetches nothing, for a non-admin", async () => {
     mountAdmin({ ...admin, is_admin: false });
     flushSync();

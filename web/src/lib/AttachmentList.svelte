@@ -6,22 +6,68 @@
    * carries over) and Composer's editable chips for not-yet-sent uploads.
    * A thumbnail links to the owner-only GET /api/attachments/{id} in a new
    * tab; a text chip opens the read-only viewer (M4 — the download link is
-   * inside it, not on the chip). `filename` is the client's display name,
-   * sanitized server-side; the stored name is the server id, so nothing
-   * here exposes a path. */
-  import { attachmentUrl, type Attachment } from "./api";
-  import { formatSize } from "./attachments";
+   * inside it, not on the chip). M8.6: a PDF is a card — name, page count,
+   * a strip of its first pages — that opens the one-page viewer; its pages
+   * are gathered under it by `groupAttachments` and not listed twice.
+   * `filename` is the client's display name, sanitized server-side; the
+   * stored name is the server id, so nothing here exposes a path. */
+  import { attachmentUrl, type Attachment, type PageRef } from "./api";
+  import { type DocumentGroup, formatSize, groupAttachments, pageCount } from "./attachments";
   import Icon from "./Icon.svelte";
+  import PdfViewer from "./PdfViewer.svelte";
   import TextAttachmentViewer from "./TextAttachmentViewer.svelte";
 
-  let { attachments }: { attachments: Attachment[] } = $props();
+  let { attachments }: { attachments: Array<Attachment & { pages?: PageRef[] }> } = $props();
+
+  const grouped = $derived(groupAttachments(attachments));
 
   /* The one text attachment open in the viewer (mounted while set). */
   let viewing = $state<Attachment | null>(null);
+  /* The one PDF open in the page viewer, and the page it opened at. */
+  let reading = $state<{ group: DocumentGroup; page: number } | null>(null);
+
+  const STRIP = 4;
 </script>
 
 <div class="attachments">
-  {#each attachments as attachment (attachment.id)}
+  {#each grouped.documents as group (group.document.id)}
+    <div class="document">
+      <button
+        type="button"
+        class="chip"
+        title={group.document.filename}
+        onclick={() => (reading = { group, page: 1 })}
+      >
+        <Icon name="file" />
+        <span class="name">{group.document.filename}</span>
+        <span class="size">· {pageCount(group.pages.length)}</span>
+      </button>
+      {#if group.pages.length > 0}
+        <div class="strip" role="group" aria-label={`Pages of ${group.document.filename}`}>
+          {#each group.pages.slice(0, STRIP) as page (page.id)}
+            <button
+              type="button"
+              class="page"
+              title={`Page ${page.page}`}
+              onclick={() => (reading = { group, page: page.page ?? 1 })}
+            >
+              <img src={attachmentUrl(page.id)} alt={`Page ${page.page}`} loading="lazy" />
+            </button>
+          {/each}
+          {#if group.pages.length > STRIP}
+            <button
+              type="button"
+              class="more"
+              onclick={() => (reading = { group, page: STRIP + 1 })}
+            >
+              +{group.pages.length - STRIP} more
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/each}
+  {#each grouped.others as attachment (attachment.id)}
     {#if attachment.kind === "image"}
       <a
         class="thumb"
@@ -52,6 +98,14 @@
     filename={viewing.filename}
     size={viewing.size}
     onclose={() => (viewing = null)}
+  />
+{/if}
+{#if reading !== null}
+  <PdfViewer
+    document={reading.group.document}
+    pages={reading.group.pages}
+    start={reading.page}
+    onclose={() => (reading = null)}
   />
 {/if}
 
@@ -114,5 +168,57 @@
   .size {
     color: var(--fg-dim);
     white-space: nowrap;
+  }
+
+  /* A PDF: the chip above a strip of small pages, the whole card one
+   * width so a long strip wraps under the chip. */
+  .document {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.35rem;
+    max-width: 100%;
+  }
+
+  .strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .page {
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-elev);
+    line-height: 0;
+    cursor: pointer;
+    overflow: hidden;
+  }
+
+  .page img {
+    display: block;
+    height: 5.5rem;
+    width: auto;
+    max-width: 5.5rem;
+    object-fit: cover;
+    object-position: top;
+  }
+
+  .page:hover,
+  .more:hover {
+    background: var(--bg-hover);
+  }
+
+  .more {
+    padding: 0.25rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-elev);
+    color: var(--fg-dim);
+    font: inherit;
+    font-size: 0.75rem;
+    cursor: pointer;
   }
 </style>

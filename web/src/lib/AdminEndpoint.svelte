@@ -1846,7 +1846,7 @@
 
   /* Fragments are JSON: monospace. */
   textarea {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 0.85rem;
     resize: vertical;
   }
@@ -1923,7 +1923,7 @@
   }
 
   .id {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 0.85rem;
     overflow-wrap: anywhere;
   }

@@ -9,16 +9,28 @@ services:
     # result + the 5s in-flight drain bound + client close. Docker's default
     # 10s would cut the drain's rollback commits off.
     stop_grace_period: 15s
-    # Hard ceiling on the image-decode envelope, sized from one deployment's
-    # measurements (yours may differ): the app idled near 100 MB RSS; one
-    # decode peaked at ~4x its raw RGBA buffer (a near-cap WebP — Pillow's
-    # WebPAnimDecoder holds two extra canvases), so ~400 MB at
-    # attachments.MAX_IMAGE_PIXELS (25 MP = 100 MB raw); routes.attachments
-    # runs at most TRANSCODE_CONCURRENCY = 2 decodes at once (~800 MB); plus
-    # in-flight upload bodies at BUNGALOW_MAX_UPLOAD_MB each. ~1 GB worst
-    # case, so 2g leaves 2x margin. Re-derive this when any of those three
-    # numbers changes.
-    mem_limit: 2g
+    # The app reads THIS number back from its cgroup (bungalow.memory) and
+    # derives its upload ceilings from it (bungalow.limits): the largest
+    # upload an admin may allow is a sixteenth of it, the PDF page cap one
+    # page per 64 MB — so raising or lowering it here is the whole knob, and
+    # a saved cap above what a smaller container allows is clamped, not
+    # broken. What the number must cover, from one deployment's measurements
+    # (yours may differ; the constants are in bungalow/limits.py): the app
+    # idles near 100 MB; an image decode peaks at ~4x its raw RGBA buffer
+    # (~400 MB at attachments.MAX_IMAGE_PIXELS), at most TRANSCODE_CONCURRENCY
+    # = 2 at once; up to pdf.RENDER_CONCURRENCY = 2 render children, each
+    # under pdf.RENDER_MEMORY_BYTES (512 MB of address space, ~130 MB RSS
+    # measured); up to limits.UPLOAD_CONCURRENCY = 4 upload bodies at ~2x
+    # their size while read, at the upload cap in force. What is left is
+    # the send budget: a send holds ~1.7x its conversation's stored image
+    # bytes while its request is built and sent, and a conversation whose
+    # images exceed the budget is refused. 4g is the shipped value; 2g works
+    # at the shipped defaults with less headroom.
+    mem_limit: 4g
+    # Equal to mem_limit = no swap: Docker otherwise grants the same amount
+    # again as swap, so the app would page (slowly) past the number it read
+    # and sized its budgets by, and the OOM kill would come later, not never.
+    memswap_limit: 4g
     # An OOM kill under that limit must not leave users without the app; a
     # deliberate `docker compose stop` still sticks.
     restart: unless-stopped
@@ -38,6 +50,7 @@ services:
       - BUNGALOW_UPSTREAM_TIMEOUT_S
       - BUNGALOW_MAX_UPLOAD_MB
       - BUNGALOW_MAX_IMAGE_DIM
+      - BUNGALOW_PDF_MAX_PAGES
       - BUNGALOW_MAX_BODY_KB
       - BUNGALOW_PROXY_SECRET
       - BUNGALOW_PROXY_SECRET_HEADER

@@ -155,10 +155,13 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "prompts",
         "user_settings",
         "wizard_runs",
+        "app_settings",
     } <= tables
-    # A fresh DB lands at the newest migration (009: the context_probes
+    # A fresh DB lands at the newest migration (012: app_settings; 011 PDF pages;
+    # 010 the text settings;
+    # 009 the context_probes
     # table); 008 is the one migration that drops columns.
-    assert version == 9
+    assert version == 12
     # 005 drops the M2 partial index the janitor's query never used; the
     # message_id index it does use stays.
     assert "idx_attachments_message" in attachment_indexes
@@ -191,10 +194,13 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "created_at",
         "updated_at",
     }
-    # No user-level reasoning default (shape-dependent).
+    # No user-level reasoning default (shape-dependent); 010 added the
+    # body face and text size beside the scheme.
     assert await _columns(db_file, "user_settings") == {
         "uid",
         "color_scheme",
+        "font",
+        "text_size",
         "default_streaming",
         "updated_at",
     }

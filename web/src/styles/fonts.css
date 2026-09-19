@@ -1,0 +1,167 @@
+/* Body face and text size (src/lib/text.ts). Every font-size in the app is
+ * in rem, so the root size scales all text and nothing else; the pixel
+ * breakpoints and widths stay put. `--font-body` is set per data-font on
+ * <html> AND per `.font-<id>` class, so a Settings sample can show a face
+ * without an inline style (the CSP forbids those). A @font-face downloads
+ * only once an element uses the family — the chosen face on a chat page,
+ * every face on the Settings page. Files and licences: public/fonts/.
+ * The two scripts run small; size-adjust brings their body size level
+ * with the sans faces at the same setting. The variable files declare
+ * their full weight range — a narrower one would clamp the weight-300
+ * requests bw.css uses for de-emphasis up to regular. */
+
+:root {
+  --font-body:
+    system-ui,
+    -apple-system,
+    sans-serif;
+  --font-mono:
+    "JetBrains Mono",
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+}
+
+html[data-size="s"] {
+  font-size: 87.5%;
+}
+
+html[data-size="l"] {
+  font-size: 112.5%;
+}
+
+html[data-size="xl"] {
+  font-size: 125%;
+}
+
+code,
+kbd,
+samp,
+pre {
+  font-family: var(--font-mono);
+}
+
+@font-face {
+  font-family: "Inter";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Lexend";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/lexend.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Source Serif 4";
+  font-weight: 200 900;
+  font-display: swap;
+  src: url("/fonts/source-serif-4.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Mali";
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/mali-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Mali";
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/mali-700.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Delius";
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/delius-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Playwrite US Modern";
+  font-weight: 400;
+  font-display: swap;
+  size-adjust: 112%;
+  src: url("/fonts/playwrite-us-modern-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Marck Script";
+  font-weight: 400;
+  font-display: swap;
+  size-adjust: 122%;
+  src: url("/fonts/marck-script-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-weight: 400 800;
+  font-display: swap;
+  src: url("/fonts/jetbrains-mono.woff2") format("woff2");
+}
+
+/* The default face has no data-font rule (its stack is :root's) but does
+ * need the sample class: under another face, the "System" sample would
+ * otherwise inherit that face from <html>. */
+.font-system {
+  --font-body:
+    system-ui,
+    -apple-system,
+    sans-serif;
+}
+
+html[data-font="system-serif"],
+.font-system-serif {
+  --font-body: ui-serif, Georgia, "Times New Roman", serif;
+}
+
+html[data-font="inter"],
+.font-inter {
+  --font-body: "Inter", system-ui, sans-serif;
+}
+
+html[data-font="lexend"],
+.font-lexend {
+  --font-body: "Lexend", system-ui, sans-serif;
+}
+
+html[data-font="source-serif"],
+.font-source-serif {
+  --font-body: "Source Serif 4", Georgia, serif;
+}
+
+html[data-font="mali"],
+.font-mali {
+  --font-body: "Mali", system-ui, sans-serif;
+}
+
+html[data-font="delius"],
+.font-delius {
+  --font-body: "Delius", system-ui, sans-serif;
+}
+
+html[data-font="playwrite"],
+.font-playwrite {
+  --font-body: "Playwrite US Modern", cursive;
+}
+
+html[data-font="marck-script"],
+.font-marck-script {
+  --font-body: "Marck Script", cursive;
+}
+
+html[data-font="jetbrains-mono"],
+.font-jetbrains-mono {
+  --font-body:
+    "JetBrains Mono",
+    ui-monospace,
+    monospace;
+}

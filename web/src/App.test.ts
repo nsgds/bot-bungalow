@@ -91,6 +91,8 @@ vi.mock("./lib/api", async (importOriginal) => {
       measured: null,
       added_estimate: 0,
       source: "estimate",
+      image_bytes: 0,
+      max_image_bytes: 452 * 1024 ** 2,
     },
     summary: null,
     compact: { kept_exchanges: null, cutoff_id: null, blocked: "too_short" },
@@ -138,6 +140,8 @@ vi.mock("./lib/api", async (importOriginal) => {
             filename: "f.txt",
             mime: "text/plain",
             size: 1,
+            source_id: null,
+            page: null,
             token_estimate: 1,
             context_length: 8192,
           };

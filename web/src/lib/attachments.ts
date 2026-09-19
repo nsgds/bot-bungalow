@@ -3,7 +3,7 @@
  * file-extraction / model-switch partitioning the components share. No DOM,
  * no fetch — everything here is unit-testable in isolation. */
 
-import { ApiError, type UploadResult } from "./api";
+import { ApiError, type Attachment, type PageRef, type UploadResult } from "./api";
 
 /* The model an upload is validated against (endpoint_id + model name an
  * enabled model_settings row). */
@@ -23,6 +23,20 @@ export const MAX_ATTACHMENTS = 8;
 export function slotsLeft(ready: number, inFlight: number, reserved: number): number {
   return Math.max(0, MAX_ATTACHMENTS - ready - inFlight - reserved);
 }
+
+/* Whether a text attachment's display name marks it as markdown — what
+ * the viewer's Rendered/Source switch keys on. A display decision only:
+ * the server stores every text attachment as text/plain and the model gets
+ * the bytes either way. */
+export function isMarkdownName(filename: string | null | undefined): boolean {
+  return /\.(md|markdown)$/i.test((filename ?? "").trim());
+}
+
+/* Above this many characters a markdown attachment opens as Source: the
+ * render (parse, sanitize, thousands of nodes laid out) runs on every open
+ * and every switch, and the upload cap alone admits files of hundreds of
+ * KB. Rendered stays one press away. */
+export const MARKDOWN_RENDER_MAX_CHARS = 200_000;
 
 /* Whether a drag carries files. During dragover browsers expose only
  * `types` ("Files"); `files` fills in at drop — so both are consulted. A
@@ -78,9 +92,11 @@ const TEXT_ACCEPT = [
   ".php",
 ].join(",");
 const IMAGE_ACCEPT = "image/*";
+/* PDFs render to page images (M8.6), so they need vision like images do. */
+const PDF_ACCEPT = "application/pdf,.pdf";
 
 export function acceptList(vision: boolean): string {
-  return vision ? `${IMAGE_ACCEPT},${TEXT_ACCEPT}` : TEXT_ACCEPT;
+  return vision ? `${IMAGE_ACCEPT},${PDF_ACCEPT},${TEXT_ACCEPT}` : TEXT_ACCEPT;
 }
 
 function trimZero(text: string): string {
@@ -127,6 +143,8 @@ export function describeUploadError(cause: unknown): string {
         return "File is too large.";
       case 415:
         return "Unsupported file type.";
+      case 408:
+        return "Upload stalled — nothing arrived for a while. Try again.";
       case 422:
         return "The server rejected this file.";
       case 404:
@@ -169,7 +187,53 @@ export function partitionForModel(
   const kept: UploadResult[] = [];
   const dropped: UploadResult[] = [];
   for (const attachment of attachments) {
-    (vision || attachment.kind !== "image" ? kept : dropped).push(attachment);
+    (vision || attachment.kind === "text" ? kept : dropped).push(attachment);
   }
   return { kept, dropped };
+}
+
+/* A PDF in the transcript: its document row and its pages, in order. The
+ * pages come from the message's rows (`source_id`) or, for a not-yet-
+ * refetched upload, from the upload shape's `pages` list. */
+export interface DocumentGroup {
+  document: Attachment;
+  pages: Attachment[];
+}
+
+/* Split one message's attachments for display: documents with their pages
+ * gathered, then everything else (a page whose document row is gone stays
+ * a plain image; a page listed under a document is not repeated). */
+export function groupAttachments(rows: Array<Attachment & { pages?: PageRef[] }>): {
+  documents: DocumentGroup[];
+  others: Attachment[];
+} {
+  const documents: DocumentGroup[] = [];
+  const claimed = new Set<string>();
+  for (const row of rows) {
+    if (row.kind !== "document") continue;
+    let pages: Attachment[] = rows
+      .filter((candidate) => candidate.source_id === row.id)
+      .sort((a, b) => (a.page ?? 0) - (b.page ?? 0));
+    if (pages.length === 0 && row.pages !== undefined) {
+      pages = row.pages.map((ref) => ({
+        id: ref.id,
+        kind: "image",
+        filename: `${row.filename} p${ref.page}`,
+        mime: "image/png",
+        size: 0,
+        source_id: row.id,
+        page: ref.page,
+      }));
+    }
+    for (const page of pages) claimed.add(page.id);
+    claimed.add(row.id);
+    documents.push({ document: row, pages });
+  }
+  const others = rows.filter((row) => !claimed.has(row.id));
+  return { documents, others };
+}
+
+/* "12 pages" / "1 page", for chips and cards. */
+export function pageCount(n: number): string {
+  return n === 1 ? "1 page" : `${n} pages`;
 }

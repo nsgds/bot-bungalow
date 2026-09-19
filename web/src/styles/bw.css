@@ -134,6 +134,8 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"])
     .badge.verified,
     .chip[aria-pressed="true"],
     .swatch.selected,
+    .font.selected,
+    .size-step.selected,
     .user-msg,
     .sys-prompt,
     .retry,
@@ -149,8 +151,16 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"])
   outline-offset: -2px;
 }
 
-html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.row.active, .swatch.selected, .chip[aria-pressed="true"]) {
+html:is([data-scheme="bw"], [data-scheme="bw-dark"])
+  :is(.row.active, .swatch.selected, .font.selected .font-name, .size-step.selected, .chip[aria-pressed="true"]) {
   font-weight: 700;
+}
+
+/* The Text cards carry prose, not a swatch: the selected one inverts, so
+ * the choice reads at a glance without a colour. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.font.selected, .size-step.selected) {
+  background: var(--fg);
+  color: var(--bg);
 }
 
 /* The danger tint on hover: an outline is enough; the label already says. */

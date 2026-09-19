@@ -1,6 +1,8 @@
 <script lang="ts">
   import { attachCodeCopyButtons } from "./copy";
-  import { renderMarkdown } from "./markdown";
+  import { plainHtml, renderMarkdown } from "./markdown";
+  import { ensureMath } from "./math";
+  import { mathEngine } from "./mathEngine.svelte";
   import { morph } from "./morph";
 
   /* `live` (M2, nested-fence fix): the streaming tail's render path. {@html}
@@ -15,19 +17,46 @@
    * tail gets none — it is re-rendered on done as a static block anyway. */
   let { source, live = false }: { source: string; live?: boolean } = $props();
 
+  const LIVE_RENDER_MAX_CHARS = 16_000;
+  /* A live render slower than this marks the tail: it is shown as text
+   * from then on until it closes (the length cap alone does not bound
+   * marked's quadratic shapes — M8.12 review). */
+  const LIVE_RENDER_BUDGET_MS = 80;
+  let slowTailFrom: number | null = null;
+
   let el = $state<HTMLElement | undefined>(undefined);
+
+  /* The first source with a math opener (a dollar counts) starts the lazy
+   * chunk; the render reads the engine reactively, so nothing waits. */
+  $effect(() => {
+    ensureMath(source);
+  });
 
   $effect(() => {
     const target = el;
     if (!target) return;
     if (live) {
-      morph(target, renderMarkdown(source));
+      /* M8.12: the tail is re-parsed on every delta, so one block that
+       * never closes costs O(n²) — 30 KB of open math froze the tab for
+       * eleven seconds. Past the cap the tail shows as text until it
+       * closes and renders once, in a static segment. */
+      if (slowTailFrom !== null && source.length < slowTailFrom) slowTailFrom = null;
+      if (source.length > LIVE_RENDER_MAX_CHARS || slowTailFrom !== null) {
+        morph(target, plainHtml(source));
+        return;
+      }
+      const started = performance.now();
+      const html = renderMarkdown(source);
+      if (performance.now() - started > LIVE_RENDER_BUDGET_MS) slowTailFrom = source.length;
+      morph(target, html);
       return;
     }
     /* Static path: by the time a user effect runs, {@html} has replaced the
      * children for this `source` (render effects flush first), so the <pre>s
-     * found here are the fresh ones. Reading `source` is what re-runs this. */
+     * found here are the fresh ones. Reading `source` — and the math engine,
+     * whose landing re-renders the same source — is what re-runs this. */
     void source;
+    void mathEngine.render;
     attachCodeCopyButtons(target);
   });
 </script>
@@ -39,10 +68,14 @@
 {/if}
 
 <style>
+  /* overflow-x (M8.12): a wide inline formula — raw MathML or a long
+   * $…$ — scrolls inside the message like a display block or a code
+   * block does, instead of widening the transcript. */
   .md {
     line-height: 1.55;
     overflow-wrap: break-word;
     min-width: 0;
+    overflow-x: auto;
   }
 
   .md :global(> :first-child) {
@@ -84,6 +117,14 @@
   .md :global(pre > code) {
     display: block;
     overflow-x: auto;
+  }
+
+  .md :global(pre.plain-text) {
+    white-space: pre-wrap;
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
   }
 
   /* The label is generated content: the button holds no text node, so the

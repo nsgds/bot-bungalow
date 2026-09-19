@@ -288,7 +288,9 @@ class FakeOpenAI:
 
     async def _respond(self, request: httpx.Request) -> httpx.Response:
         # Async wrapper so ``delay_s`` can park a request; ``_handle`` stays
-        # synchronous because suites subclass and override it.
+        # synchronous because suites subclass and override it. M8.10: the
+        # body arrives as a stream; read it so ``.content`` works below.
+        await request.aread()
         if self.delay_s > 0 and request.url.path.endswith("/v1/chat/completions"):
             await asyncio.sleep(self.delay_s)
         if self.models_delay_s > 0 and request.url.path.endswith("/v1/models"):

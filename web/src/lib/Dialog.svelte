@@ -66,12 +66,14 @@
   <div class="sheet">
     <header>
       <h2 id="{name}-title">{title}</h2>
-      {#if actions !== undefined}
-        {@render actions()}
-      {/if}
-      <button type="button" class="close" aria-label="Close" onclick={close}>
-        <Icon name="close" />
-      </button>
+      <div class="tools">
+        {#if actions !== undefined}
+          {@render actions()}
+        {/if}
+        <button type="button" class="close" aria-label="Close" onclick={close}>
+          <Icon name="close" />
+        </button>
+      </div>
     </header>
     {@render children()}
   </div>
@@ -104,15 +106,19 @@
     box-sizing: border-box;
   }
 
+  /* The actions and Close wrap under the title as one group (M8.13): at
+   * 320 px and the largest text size, "Download PDF" and Close left the
+   * title "p2…", and wrapping them singly stranded Close on its own row. */
   header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.6rem;
     min-width: 0;
   }
 
   h2 {
-    flex: 1;
+    flex: 1 1 12ch;
     min-width: 0;
     margin: 0;
     font-size: 1rem;
@@ -120,6 +126,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-left: auto;
+    flex-shrink: 0;
   }
 
   .close {

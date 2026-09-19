@@ -25,9 +25,9 @@ from typing import Any, Literal
 import aiosqlite
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
-from bungalow import reasoning, upstream
+from bungalow import limits, memory, reasoning, upstream
 from bungalow.contextprobe import PROGRESS_KEY_SUFFIX, measure_context
 from bungalow.db import DbConnection, connect, db_path
 from bungalow.identity import AdminUser
@@ -832,6 +832,57 @@ async def model_context_probe(
         if stored is not None:
             result = json.loads(stored["result"])
     return {**state, "progress": progress, "result": result}
+
+
+class LimitsIn(BaseModel):
+    """``PUT /api/admin/settings``. A key OMITTED is left alone; a key sent
+    as ``null`` clears its override (the env default applies again) — the
+    route tells the two apart with ``exclude_unset``. A value outside
+    ``limits.BOUNDS`` (the floor and the hard cap) is 422 here; above the
+    container's current ceiling it is 422 in the route; an unknown key is
+    422."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_upload_mb: StrictInt | None = Field(default=None)
+    pdf_max_pages: StrictInt | None = Field(default=None)
+
+    @model_validator(mode="after")
+    def _within_bounds(self) -> "LimitsIn":
+        for key, (_, low, high) in limits.BOUNDS.items():
+            value = getattr(self, key)
+            if value is not None and not low <= value <= high:
+                raise ValueError(f"{key} must be between {low} and {high}")
+        return self
+
+
+@router.get("/settings")
+async def get_limits(request: Request, identity: AdminUser, db: DbConnection) -> dict[str, Any]:
+    """M8.7/M8.8: ``{limits: {max_upload_mb: {value, saved, default, floor,
+    ceiling, source, clamped}, pdf_max_pages: {…}}, memory: {limit_bytes, source}}``
+    — the caps in force, what was saved, the env defaults, the ceilings the
+    container's memory allows, and that memory."""
+    return await limits.effective(db, request.app.state.settings)
+
+
+@router.put("/settings")
+async def put_limits(
+    body: LimitsIn, request: Request, identity: AdminUser, db: DbConnection
+) -> dict[str, Any]:
+    """Set or clear (null) the given overrides; returns the effective set.
+    Applies to the next upload — nothing restarts. A value above the
+    container's current ceiling is 422 naming it."""
+    changes = body.model_dump(exclude_unset=True)
+    tops = limits.ceilings(memory.limit_bytes()[0])
+    for key, value in changes.items():
+        if value is not None and value > tops[key]:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{key} may be at most {tops[key]} at this container's memory",
+            )
+    await limits.write(db, changes)
+    logger.info("admin limits updated by %s: %s", identity.uid, changes)
+    return await limits.effective(db, request.app.state.settings)
 
 
 @router.get("/reasoning-presets")

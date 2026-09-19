@@ -12,6 +12,8 @@ import type { Prompt, UserSettings } from "./api";
 const state = vi.hoisted(() => ({
   settings: {
     color_scheme: "lavender-light",
+    font: "system",
+    text_size: "m",
     default_streaming: true,
   } as UserSettings,
   putCalls: [] as UserSettings[],
@@ -20,6 +22,7 @@ const state = vi.hoisted(() => ({
   updateCalls: [] as Array<[string, string, string]>,
   removeCalls: [] as string[],
   createFails: false,
+  getFails: false,
 }));
 
 vi.mock("./api", async (importOriginal) => {
@@ -30,7 +33,10 @@ vi.mock("./api", async (importOriginal) => {
       ...actual.api,
       me: async () => ({ uid: "u1", username: "u1", is_admin: true }),
       settings: {
-        get: async () => ({ ...state.settings }),
+        get: async () => {
+          if (state.getFails) throw new actual.ApiError(502, "down", null);
+          return { ...state.settings };
+        },
         put: async (next: UserSettings) => {
           state.putCalls.push({ ...next });
           state.settings = { ...next };
@@ -136,6 +142,8 @@ beforeEach(() => {
   delete document.documentElement.dataset.scheme;
   state.settings = {
     color_scheme: "lavender-light",
+    font: "system",
+    text_size: "m",
     default_streaming: true,
   };
   state.putCalls = [];
@@ -160,7 +168,7 @@ describe("Appearance", () => {
     await mountSettings();
     /* Grouped: Light, Dark, High contrast — each its own radiogroup named by
      * its heading; registry order within a group. */
-    const groups = Array.from(document.querySelectorAll('[role="radiogroup"]')).map((group) => ({
+    const groups = Array.from(document.querySelectorAll('.swatches[role="radiogroup"]')).map((group) => ({
       label: document.getElementById(group.getAttribute("aria-labelledby") ?? "")?.textContent?.trim(),
       swatches: Array.from(group.querySelectorAll("button.swatch")).map((node) => node.textContent?.trim()),
     }));
@@ -185,6 +193,8 @@ describe("Appearance", () => {
     await until(() => state.putCalls.length === 1, "the PUT");
     expect(state.putCalls[0]).toEqual({
       color_scheme: "slate",
+      font: "system",
+      text_size: "m",
       default_streaming: true,
     });
     await until(
@@ -197,6 +207,124 @@ describe("Appearance", () => {
     expect(document.documentElement.hasAttribute("data-scheme")).toBe(false);
     await until(() => state.putCalls.length === 2, "the second PUT");
     expect(state.putCalls[1].color_scheme).toBe("lavender-light");
+  });
+});
+
+describe("Text (M8.5)", () => {
+  function radio(group: string, label: string): HTMLButtonElement {
+    const button = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(`[aria-labelledby="${group}"] button`),
+    ).find((node) =>
+      Array.from(node.querySelectorAll("span")).some((span) => span.textContent?.trim() === label),
+    );
+    if (button === undefined) throw new Error(`no ${group} ${label}`);
+    return button;
+  }
+
+  it("renders the four sizes and the ten faces, the server's choice checked and applied", async () => {
+    state.settings.font = "lexend";
+    state.settings.text_size = "l";
+    await mountSettings();
+    const sizes = Array.from(document.querySelectorAll('[aria-labelledby="size-group"] button')).map(
+      (node) => node.textContent?.replace(/\s+/g, " ").trim(),
+    );
+    expect(sizes).toEqual(["Aa Small", "Aa Medium", "Aa Large", "Aa Extra large"]);
+    const fonts = Array.from(document.querySelectorAll('[aria-labelledby="font-group"] button'));
+    expect(fonts.map((node) => node.querySelector(".font-name")?.textContent)).toEqual([
+      "System",
+      "System serif",
+      "Inter",
+      "Lexend",
+      "Source Serif",
+      "Mali",
+      "Delius",
+      "Playwrite",
+      "Marck Script",
+      "JetBrains Mono",
+    ]);
+    /* Each sample is drawn in its own face through the class fonts.css
+     * pairs with data-font; no inline style anywhere. */
+    expect(fonts.every((node) => /(^| )font-[a-z-]+( |$)/.test(node.className))).toBe(true);
+    expect(document.querySelector('[aria-labelledby="font-group"] [style]')).toBeNull();
+    expect(radio("size-group", "Large").getAttribute("aria-checked")).toBe("true");
+    expect(radio("size-group", "Medium").getAttribute("aria-checked")).toBe("false");
+    expect(radio("font-group", "Lexend").getAttribute("aria-checked")).toBe("true");
+    /* The boot sync applied the server's choice. */
+    expect(document.documentElement.dataset.font).toBe("lexend");
+    expect(document.documentElement.dataset.size).toBe("l");
+  });
+
+  it("a face or size click applies at once, writes its hint and PUTs the full row; the default removes the attribute", async () => {
+    await mountSettings();
+    radio("font-group", "Mali").click();
+    flushSync();
+    expect(document.documentElement.dataset.font).toBe("mali");
+    expect(localStorage.getItem("bungalow.font")).toBe("mali");
+    expect(radio("font-group", "Mali").getAttribute("aria-checked")).toBe("true");
+    await until(() => state.putCalls.length === 1, "the PUT");
+    expect(state.putCalls[0]).toEqual({
+      color_scheme: "lavender-light",
+      font: "mali",
+      text_size: "m",
+      default_streaming: true,
+    });
+    radio("size-group", "Extra large").click();
+    flushSync();
+    expect(document.documentElement.dataset.size).toBe("xl");
+    expect(localStorage.getItem("bungalow.size")).toBe("xl");
+    await until(() => state.putCalls.length === 2, "the second PUT");
+    expect(state.putCalls[1]).toEqual({
+      color_scheme: "lavender-light",
+      font: "mali",
+      text_size: "xl",
+      default_streaming: true,
+    });
+    radio("font-group", "System").click();
+    radio("size-group", "Medium").click();
+    flushSync();
+    expect(document.documentElement.hasAttribute("data-font")).toBe(false);
+    expect(document.documentElement.hasAttribute("data-size")).toBe(false);
+    await until(() => state.putCalls.length === 4, "the last PUTs");
+    expect(state.putCalls[3]).toEqual({
+      color_scheme: "lavender-light",
+      font: "system",
+      text_size: "m",
+      default_streaming: true,
+    });
+  });
+});
+
+describe("a retired id (M8.5)", () => {
+  it("a stored face or size this build no longer ships shows the default checked", async () => {
+    state.settings.font = "no-such-face";
+    state.settings.text_size = "xxl";
+    await mountSettings();
+    expect(document.documentElement.hasAttribute("data-font")).toBe(false);
+    expect(document.querySelector('[aria-labelledby="font-group"] [aria-checked="true"] .font-name')?.textContent).toBe("System");
+    expect(document.querySelector('[aria-labelledby="size-group"] [aria-checked="true"]')?.textContent?.replace(/\s+/g, " ").trim()).toBe("Aa Medium");
+  });
+});
+
+describe("offline seed (M8.5)", () => {
+  it("with the server unreachable, the page shows what is on <html>: scheme, face and size", async () => {
+    state.getFails = true;
+    try {
+      document.documentElement.dataset.scheme = "paper";
+      document.documentElement.dataset.font = "lexend";
+      document.documentElement.dataset.size = "s";
+      await mountSettings();
+      await until(() => document.querySelector(".notice, .error, [role=\"alert\"]") !== null, "the notice");
+      expect(swatch("Paper").getAttribute("aria-checked")).toBe("true");
+      const checked = (group: string) =>
+        document.querySelector(`[aria-labelledby="${group}"] [aria-checked="true"] .font-name, [aria-labelledby="${group}"] [aria-checked="true"] span:last-child`)?.textContent;
+      expect(checked("font-group")).toBe("Lexend");
+      expect(checked("size-group")).toBe("Small");
+    } finally {
+      state.getFails = false;
+      delete document.documentElement.dataset.scheme;
+      delete document.documentElement.dataset.font;
+      delete document.documentElement.dataset.size;
+    }
   });
 });
 
@@ -220,6 +348,8 @@ describe("Defaults", () => {
     await until(() => state.putCalls.length >= 1, "the PUT");
     expect(state.putCalls[0]).toEqual({
       color_scheme: "slate",
+      font: "system",
+      text_size: "m",
       default_streaming: false,
     });
     await new Promise((resolve) => setTimeout(resolve, 600));
@@ -237,6 +367,8 @@ describe("Defaults", () => {
     await until(() => state.putCalls.length === 1, "the PUT");
     expect(state.putCalls[0]).toEqual({
       color_scheme: "lavender-light",
+      font: "system",
+      text_size: "m",
       default_streaming: false,
     });
     /* The mirror the composer seeds from followed. */
@@ -259,10 +391,12 @@ describe("Defaults", () => {
     swatch("Slate").click();
     flushSync();
     await until(() => state.putCalls.length === 1, "the PUT");
-    /* Exactly the two keys: one more would be a 422. */
+    /* Exactly the four keys: one more would be a 422. */
     expect(Object.keys(state.putCalls[0]).sort()).toEqual([
       "color_scheme",
       "default_streaming",
+      "font",
+      "text_size",
     ]);
   });
 });

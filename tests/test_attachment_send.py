@@ -137,6 +137,8 @@ async def test_text_attachment_is_inlined_as_a_fenced_block(
             "filename": "notes.md",
             "mime": "text/plain",
             "size": len(text.encode()),
+            "source_id": None,
+            "page": None,
         }
     ]
     assert result["assistant_message"]["attachments"] == []
@@ -752,6 +754,8 @@ async def test_detail_messages_carry_attachments_and_vision(
             "filename": "a.txt",
             "mime": "text/plain",
             "size": 3,
+            "source_id": None,
+            "page": None,
         },
         {
             "id": image_upload["id"],
@@ -759,6 +763,8 @@ async def test_detail_messages_carry_attachments_and_vision(
             "filename": "b.png",
             "mime": "image/png",
             "size": image_upload["size"],
+            "source_id": None,
+            "page": None,
         },
     ]
 

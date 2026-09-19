@@ -1,9 +1,12 @@
 import {
   ApiError,
   isContextOverflow,
+  isImagesOverBudget,
   type AvailabilityReason,
   type ContextOverflowDetail,
+  type ImagesOverBudgetDetail,
 } from "./api";
+import { formatSize } from "./attachments";
 import { formatK } from "./contextMeter";
 
 /* The send route's upstream-failure shape — the 502 body and the stream's
@@ -90,8 +93,23 @@ export function unavailableReasonFromStreamError(
   return reasonFromUpstreamFailure(event);
 }
 
-export function describeStreamError(event: UpstreamFailure & { detail: string }): string {
+export function describeStreamError(
+  event: UpstreamFailure & { detail: string; image_bytes?: number; max_image_bytes?: number },
+): string {
   if (reachedButSlow(event)) return `Send failed — ${REACHED_BUT_SLOW}.`;
+  /* M8.10: the budget shrank under a queued send — the route's refusal as
+   * a stream event, with the sizes. */
+  if (
+    event.error === "images_over_budget" &&
+    typeof event.image_bytes === "number" &&
+    typeof event.max_image_bytes === "number"
+  ) {
+    return describeImagesOverBudget({
+      error: "images_over_budget",
+      image_bytes: event.image_bytes,
+      max_image_bytes: event.max_image_bytes,
+    });
+  }
   /* detail is a generic server-side reason; upstream bodies are never relayed. */
   return `Send failed — ${event.detail}.`;
 }
@@ -99,6 +117,16 @@ export function describeStreamError(event: UpstreamFailure & { detail: string })
 /* Token counts as the meter writes them ("8.2k", "12.4k", "128k", "1.5M"):
  * the meter's own formatter, so the notice and the bar cannot disagree. */
 export const formatTokenCount = formatK;
+
+/* The send budget's 422 (see ImagesOverBudgetDetail, M8.10) in words: the
+ * conversation's stored image bytes against the most one send may carry.
+ * Paired with the Compact action like the overflow; never a raw error. */
+export function describeImagesOverBudget(detail: ImagesOverBudgetDetail): string {
+  return (
+    `This conversation carries ${formatSize(detail.image_bytes)} of images, ` +
+    `but one send can carry at most ${formatSize(detail.max_image_bytes)}.`
+  );
+}
 
 /* The fit-check 422 (see ContextOverflowDetail) in words: the would-be
  * prompt against what is left of the window after the output reserve. The
@@ -130,6 +158,7 @@ export function isReasoningLevelRejection(cause: unknown): boolean {
 export function describeSendError(cause: unknown): string {
   if (cause instanceof ApiError) {
     if (isContextOverflow(cause)) return describeContextOverflow(cause.detail);
+    if (isImagesOverBudget(cause)) return describeImagesOverBudget(cause.detail);
     const detail = cause.detail as
       | { error?: string; reason?: AvailabilityReason }
       | string

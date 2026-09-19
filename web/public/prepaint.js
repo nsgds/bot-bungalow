@@ -1,4 +1,5 @@
-/* Pre-paint colour scheme and sidebar width. A blocking classic script in
+/* Pre-paint colour scheme, body face, text size and sidebar width. A
+ * blocking classic script in
  * <head>: it must run
  * before the body paints, and the CSP is script-src 'self' with no inline
  * allowance, so it is an external file rather than an inline block. It
@@ -17,6 +18,21 @@
     }
   } catch (error) {
     /* storage unavailable: paint the default */
+  }
+  /* The body face and text size (src/lib/text.ts): the same shape rule
+   * and the same "default is no attribute" convention; fonts.css maps
+   * data-font / data-size to the face and the root size. */
+  try {
+    var font = localStorage.getItem("bungalow.font");
+    if (font && font !== "system" && /^[a-z][a-z0-9-]{0,31}$/.test(font)) {
+      document.documentElement.setAttribute("data-font", font);
+    }
+    var size = localStorage.getItem("bungalow.size");
+    if (size && size !== "m" && /^[a-z][a-z0-9-]{0,31}$/.test(size)) {
+      document.documentElement.setAttribute("data-size", size);
+    }
+  } catch (error) {
+    /* storage unavailable: paint the defaults */
   }
   /* The desktop sidebar's collapsed state, the same kind of unscoped
    * hint (src/lib/sidebarState.ts, SIDEBAR_HINT_KEY): data-sidebar="collapsed"

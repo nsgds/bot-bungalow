@@ -62,10 +62,14 @@ vi.mock("./api", async (importOriginal) => {
 
 const ROW: UserSettings = {
   color_scheme: "slate",
+  font: "mali",
+  text_size: "l",
   default_streaming: false,
 };
 const SHIPPED: UserSettings = {
   color_scheme: "lavender-light",
+  font: "system",
+  text_size: "m",
   default_streaming: true,
 };
 const MIRROR_KEY = "bungalow.toggleDefaults.u1";
@@ -165,6 +169,8 @@ describe("a composer flip", () => {
     await until(() => state.putCalls.length === 1, "the debounced PUT");
     expect(state.putCalls[0]).toEqual({
       color_scheme: "slate",
+      font: "mali",
+      text_size: "l",
       default_streaming: true,
     });
     expect(await toggles.loadStoredToggles()).toEqual({ stream: true });
@@ -191,6 +197,8 @@ describe("a composer flip", () => {
     expect(state.putCalls[0]).toEqual({
       ...SHIPPED,
       color_scheme: "paper",
+      font: "system",
+      text_size: "m",
       default_streaming: false,
     });
     /* The debounced flush that follows carries the same row, never a revert. */
@@ -259,6 +267,8 @@ describe("a composer flip", () => {
     await until(() => state.putCalls.length === 1, "the PUT once the GET succeeds");
     expect(state.putCalls[0]).toEqual({
       color_scheme: "slate",
+      font: "mali",
+      text_size: "l",
       default_streaming: true,
     });
   });
@@ -323,6 +333,25 @@ describe("pre-M3 mirror promotion", () => {
   });
 });
 
+describe("a row from an older server (M8.5)", () => {
+  it("fills a missing font/text_size with the defaults and applies them", async () => {
+    state.settings = { color_scheme: "slate", default_streaming: true } as UserSettings;
+    document.documentElement.dataset.font = "mali";
+    document.documentElement.dataset.size = "xl";
+    const toggles = await load();
+    const row = await toggles.loadSettings();
+    expect(row).toEqual({
+      color_scheme: "slate",
+      font: "system",
+      text_size: "m",
+      default_streaming: true,
+    });
+    expect(document.documentElement.hasAttribute("data-font")).toBe(false);
+    expect(document.documentElement.hasAttribute("data-size")).toBe(false);
+    expect(document.documentElement.dataset.scheme).toBe("slate");
+  });
+});
+
 describe("a pre-M3.5 mirror (M3.5: reasoning is no longer a toggle)", () => {
   it("its reasoning field is ignored on read and dropped by the next write", async () => {
     localStorage.setItem(
@@ -372,6 +401,8 @@ describe("a pre-M3.5 mirror (M3.5: reasoning is no longer a toggle)", () => {
       expect(Object.keys(put).sort()).toEqual([
         "color_scheme",
         "default_streaming",
+        "font",
+        "text_size",
       ]);
     }
   });

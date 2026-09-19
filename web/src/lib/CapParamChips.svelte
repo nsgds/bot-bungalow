@@ -30,7 +30,7 @@
   }
 
   .chip {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 0.75rem;
     padding: 0.1rem 0.55rem;
     border-radius: 999px;

@@ -180,6 +180,19 @@ class StreamHub:
         # Strong refs: a detached asyncio task with no reference can be GC'd
         # mid-flight.
         self._tasks: set[asyncio.Task[None]] = set()
+        # M8.2: per-conversation change counters. Undo bumps one; a send
+        # captures it at its pre-flight check and refuses to insert its row
+        # if it moved meanwhile — the send's history was assembled against
+        # turns Undo has since removed, and its commit would wipe the draft
+        # Undo returned. In-process, like the registry.
+        self._epochs: dict[str, int] = {}
+
+    def epoch(self, conversation_id: str) -> int:
+        return self._epochs.get(conversation_id, 0)
+
+    def bump(self, conversation_id: str) -> int:
+        self._epochs[conversation_id] = self.epoch(conversation_id) + 1
+        return self._epochs[conversation_id]
 
     def start(
         self,

@@ -84,7 +84,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
-from bungalow import attachments, compaction, reasoning, upstream
+from bungalow import attachments, compaction, reasoning, sendgate, upstream
 from bungalow.availability import check_availability
 from bungalow.db import DbConnection, connect, db_path
 from bungalow.identity import CurrentUser, Identity
@@ -111,6 +111,7 @@ SSE_HEADERS = {"Cache-Control": "no-store"}
 # History assembly under a model row without ``vision``: what replaces each
 # image part inside its turn's text, and the once-per-send notice.
 IMAGE_OMITTED_NOTE = "[image omitted: this model can't see images]"
+PDF_OMITTED_NOTE = "[PDF omitted: this model can't see images, and a PDF is sent as page images]"
 IMAGES_OMITTED_NOTICE = {
     "code": "images_omitted",
     "detail": "images in this conversation are no longer sent: the model can't see images",
@@ -243,7 +244,8 @@ async def _conversation_attachments(
     (``_history_message`` under ``estimate_only``)."""
     cursor = await conn.execute(
         "SELECT a.id, a.message_id, a.kind, a.filename, a.mime, a.size, a.stored_path,"
-        " a.token_estimate FROM attachments a JOIN messages m ON m.id = a.message_id"
+        " a.token_estimate, a.source_id, a.page FROM attachments a"
+        " JOIN messages m ON m.id = a.message_id"
         " WHERE m.conversation_id = ? ORDER BY a.created_at, a.rowid",
         (conversation_id,),
     )
@@ -259,8 +261,11 @@ async def _claimable_attachments(
     """The requester's UNLINKED uploads for ``attachment_ids`` (deduplicated
     by the caller), in upload order — or 404. An id that is missing, another
     user's, or already linked to a message gets the same answer: not-found
-    and not-yours must be indistinguishable (isolation rule). Read-only: the
-    claim itself is ``_link_attachments``, inside the send transaction."""
+    and not-yours must be indistinguishable (isolation rule). M8.6: a
+    document id brings its unlinked pages along (``source_id``), so a send
+    names the PDF once and the pages ride with it — the caller links every
+    row returned here. Read-only: the claim itself is ``_link_attachments``,
+    inside the send transaction."""
     if not attachment_ids:
         return []
     placeholders = ",".join("?" * len(attachment_ids))
@@ -269,9 +274,32 @@ async def _claimable_attachments(
         f" AND id IN ({placeholders}) ORDER BY created_at, rowid",
         (uid, *attachment_ids),
     )
-    rows = await cursor.fetchall()
+    rows = list(await cursor.fetchall())
     if len(rows) != len(attachment_ids):
         raise HTTPException(status_code=404, detail="attachment not found")
+    documents = [row["id"] for row in rows if row["kind"] == "document"]
+    # M8.13: a page is claimed through its document, never alone — a lone
+    # page would leave the document unlinked for the janitor and an Undo
+    # with nothing to return.
+    if any(
+        row["kind"] == "image"
+        and _row_field(row, "source_id") is not None
+        and row["source_id"] not in documents
+        for row in rows
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "page_without_document", "detail": "name the PDF, not its pages"},
+        )
+    if documents:
+        placeholders = ",".join("?" * len(documents))
+        cursor = await db.execute(
+            "SELECT * FROM attachments WHERE user_uid = ? AND message_id IS NULL"
+            f" AND source_id IN ({placeholders}) ORDER BY source_id, page",
+            (uid, *documents),
+        )
+        seen = {row["id"] for row in rows}
+        rows.extend(row for row in await cursor.fetchall() if row["id"] not in seen)
     return rows
 
 
@@ -336,8 +364,15 @@ async def _history_message(
     trace = _row_field(row, "reasoning") if replaying else None
     replay = {"reasoning_content": trace} if trace else {}
     for att in attachment_rows:
+        if att["kind"] == "document":
+            # The PDF itself is never sent; its pages are the images. Without
+            # vision, one note for the document stands in for all its pages.
+            if not vision:
+                text += "\n\n" + PDF_OMITTED_NOTE
+            continue
         if att["kind"] == "image" and not vision:
-            text += "\n\n" + IMAGE_OMITTED_NOTE
+            if _row_field(att, "source_id") is None:
+                text += "\n\n" + IMAGE_OMITTED_NOTE
             continue
         try:
             path = attachments.stored_file(data_dir, att["stored_path"])
@@ -397,7 +432,7 @@ async def _assemble_history(
     summary: tuple[str, str] | None = None,
     until_message_id: str | None = None,
     estimate_only: bool = False,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, int]:
     """The upstream ``messages`` for a send — a leading ``system`` message
     when ``system_prompt`` is not None (M3: the conversation's snapshot, so
     the fit check charges it), every stored turn (content only unless
@@ -453,6 +488,11 @@ async def _assemble_history(
     if system is not None:
         history.append({"role": "system", "content": system})
     omitted = 0
+    # M8.9: the stored bytes of every image that goes on the wire (none when
+    # vision is off: those become notes) — what the send gate weighs (times
+    # sendgate.WEIGHT_FACTOR) before the files are read; known from the rows,
+    # so the estimate-only pass reports it too.
+    image_bytes = 0
     for row, attachment_rows in turns:
         history.append(
             await _history_message(
@@ -466,7 +506,11 @@ async def _assemble_history(
         )
         if not vision:
             omitted += sum(1 for att in attachment_rows if att["kind"] == "image")
-    return history, omitted
+        else:
+            image_bytes += sum(
+                int(att["size"]) for att in attachment_rows if att["kind"] == "image"
+            )
+    return history, omitted, image_bytes
 
 
 async def _insert_message(
@@ -489,6 +533,91 @@ async def _insert_message(
             message["created_at"],
         ),
     )
+
+
+def _pending_noter(generation: Generation) -> asyncio.Task[None]:
+    """M8.14: the wait line for a request that is out but has no first event
+    after ``MODEL_PENDING_AFTER_S`` — the model is prefilling or busy with
+    other requests, Bungalow's or another client's. Cancelled by the caller
+    at the first event (and in its finally)."""
+
+    async def note() -> None:
+        await asyncio.sleep(sendgate.MODEL_PENDING_AFTER_S)
+        if generation.settling:
+            return  # a failure already landed; its rollback is not a wait
+        await generation.append({"type": "notice", **sendgate.MODEL_PENDING_NOTICE})
+
+    return asyncio.create_task(note())
+
+
+async def _admit(
+    generation: Generation, weight: int, notices: list[dict[str, str]] | None = None
+) -> int:
+    """Take ``weight`` from the send gate for this generation, appending
+    ``QUEUED_NOTICE`` when the wait passes ``NOTICE_AFTER_S`` (the reader
+    sees why nothing is arriving) — to the stream, and to ``notices`` so the
+    buffered response carries it too. Returns what is held — the caller's
+    to release once the response is open, or in its finally."""
+    if weight <= 0:
+        return 0
+
+    async def note() -> None:
+        await asyncio.sleep(sendgate.NOTICE_AFTER_S)
+        if notices is not None:
+            notices.append(dict(sendgate.QUEUED_NOTICE))
+        await generation.append({"type": "notice", **sendgate.QUEUED_NOTICE})
+
+    noter = asyncio.create_task(note())
+    try:
+        await sendgate.gate.acquire(weight)
+    finally:
+        noter.cancel()
+    return weight
+
+
+async def _return_to_draft(
+    conn: aiosqlite.Connection,
+    conversation_id: str,
+    user_message_id: str | None,
+    content: str,
+) -> None:
+    """Take a user message back out of the conversation and hand its text to
+    the server-synced draft, in the caller's transaction (committed here).
+    The row's DELETE SET NULLs its attachment links (migration 004), which is
+    what makes the uploads re-sendable. The draft merge: a send committed
+    draft = NULL, so a non-NULL stored draft proves a NEWER concurrent save
+    (another device typing mid-flight) — prepend instead of overwriting it,
+    the same merge the client applies locally; equal content (a pre-commit
+    failure with the autosave still stored) plain-writes, never duplicates;
+    empty content (an attachment-only send) leaves the stored draft as it is.
+    The unlinked uploads get a fresh ``created_at``: the orphan janitor's 24 h
+    count from the upload otherwise — an exchange undone a week later would
+    lose its files at the next sweep with the chips still in the composer.
+    Shared by the send's rollback and by Undo (M8.2). M8.9: ``user_message_id``
+    is None when nothing was persisted — a send cancelled while queued at the
+    gate — and only the draft is written."""
+    returned: list[str] = []
+    if user_message_id is not None:
+        cursor = await conn.execute(
+            "SELECT id FROM attachments WHERE message_id = ?", (user_message_id,)
+        )
+        returned = [row["id"] for row in await cursor.fetchall()]
+        await conn.execute("DELETE FROM messages WHERE id = ?", (user_message_id,))
+    if returned:
+        placeholders = ",".join("?" * len(returned))
+        await conn.execute(
+            f"UPDATE attachments SET created_at = ? WHERE id IN ({placeholders})",
+            (_now(), *returned),
+        )
+    await conn.execute(
+        "UPDATE conversations SET draft = CASE"
+        " WHEN :content = '' THEN draft"
+        " WHEN draft IS NULL OR draft = :content THEN :content"
+        " ELSE :content || char(10) || draft END"
+        " WHERE id = :id",
+        {"content": content, "id": conversation_id},
+    )
+    await conn.commit()
 
 
 def _in_flight(conversation_id: str) -> bool:
@@ -560,7 +689,7 @@ async def _context_out(
     # The would-be payload, reckoned exactly as the send gate reckons it
     # (upstream.prompt_size, M5.2): the measured prefix plus the estimate of
     # the latest reply and anything after it, or the whole-payload estimate.
-    payload, _ = await _assemble_history(
+    payload, _, image_bytes = await _assemble_history(
         conn,
         conversation["id"],
         data_dir,
@@ -578,6 +707,10 @@ async def _context_out(
         "measured": measured,
         "added_estimate": added,
         "source": "usage" if measured is not None else "estimate",
+        # M8.10: the stored bytes of the images a send would carry, against
+        # the most the send gate admits — the composer warns past it.
+        "image_bytes": image_bytes,
+        "max_image_bytes": sendgate.gate.max_image_bytes(),
     }
 
 
@@ -619,9 +752,12 @@ async def _compaction_plan(
     data_dir: Path,
     *,
     build_request: bool = False,
-) -> tuple[compaction.Plan, list[dict[str, Any]]]:
+) -> tuple[compaction.Plan, dict[str, Any] | None, int]:
     """What Compact would do now (M5.3, ``compaction.plan``) and, with
-    ``build_request``, the summarization request for the chosen rung. Sizes every
+    ``build_request``, the kwargs the compact task assembles the chosen
+    rung's summarization request with (M8.9: assembled there, under the send
+    gate, not here — the real assembly reads every image) plus the stored
+    image bytes that request will carry. Sizes every
     available rung's request and kept tail by the estimate (the measured
     prefix covers the tail these requests exclude, so it cannot be used
     here); ``fits_now`` — whether the conversation could still send — is
@@ -639,7 +775,7 @@ async def _compaction_plan(
         "summary": summary,
         "estimate_only": True,
     }
-    whole, _ = await _assemble_history(conn, conversation["id"], data_dir, **common)
+    whole, _, _ = await _assemble_history(conn, conversation["id"], data_dir, **common)
     measured = _measured_prompt_tokens(conversation, message_rows, summary)
     # "Fits" with a normal next turn's allowance — the same allowance the
     # plan's result ceiling holds back, so the two agree on what "still
@@ -664,7 +800,7 @@ async def _compaction_plan(
         cutoff_id = compaction.cutoff_for(message_rows, kept, current_cutoff)
         if cutoff_id is None:
             continue
-        request_messages, _ = await _assemble_history(
+        request_messages, _, _ = await _assemble_history(
             conn,
             conversation["id"],
             data_dir,
@@ -695,20 +831,22 @@ async def _compaction_plan(
         has_summary=summary is not None,
     )
     if chosen.cutoff_id is None or not build_request:
-        return chosen, []
+        return chosen, None, 0
     # The request that goes upstream is the REAL assembly — attachments read,
     # image data included — sized above by its estimate-only twin, which must
     # never be the list that goes on the wire: it carries filler in place of
-    # text attachments and empty image URLs.
-    request_messages, _ = await _assemble_history(
-        conn,
-        conversation["id"],
-        data_dir,
-        new_turn={"role": "user", "content": compaction.SUMMARY_INSTRUCTION},
-        until_message_id=chosen.cutoff_id,
-        **{**common, "estimate_only": False},
+    # text attachments and empty image URLs. The task assembles it under the
+    # send gate; here only its kwargs and its weight (from the rows).
+    request_kwargs: dict[str, Any] = {
+        "new_turn": {"role": "user", "content": compaction.SUMMARY_INSTRUCTION},
+        "until_message_id": chosen.cutoff_id,
+        **common,
+        "estimate_only": False,
+    }
+    _, _, image_bytes = await _assemble_history(
+        conn, conversation["id"], data_dir, **{**request_kwargs, "estimate_only": True}
     )
-    return chosen, request_messages
+    return chosen, request_kwargs, image_bytes
 
 
 def _kept_rows(
@@ -897,6 +1035,12 @@ async def get_conversation(
     cutoff; else ``too_short`` / ``unchanged`` / ``no_room``; null without a
     settings row.
     """
+    # The hub is read BEFORE the rows: a generation that finishes between
+    # the two must show as finished with its writes visible, never as
+    # "not generating" beside a row read from before its commit (a poll that
+    # trusts `generating: false` would otherwise miss a fresh summary).
+    generation = hub.get(conversation_id)
+    in_flight = generation is not None and not generation.done
     conversation = await owned_conversation(conversation_id, identity, db)
     cursor = await db.execute(
         "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid",
@@ -953,7 +1097,7 @@ async def get_conversation(
     # What Compact would do — the menu's state and the confirmation's
     # wording come from here, never from a client-side mirror of the rule.
     if settings_row is not None:
-        chosen, _ = await _compaction_plan(
+        chosen, _, _ = await _compaction_plan(
             db,
             conversation,
             settings_row,
@@ -964,8 +1108,6 @@ async def get_conversation(
         out["compact"] = chosen.wire()
     else:
         out["compact"] = None
-    generation = hub.get(conversation_id)
-    in_flight = generation is not None and not generation.done
     out["generating"] = in_flight
     out["generating_kind"] = generation.kind if generation is not None and in_flight else None
     if generation is not None and in_flight:
@@ -1165,6 +1307,140 @@ async def cancel_generation(
     return {"cancelled": True}
 
 
+class UndoIn(BaseModel):
+    """What the client believes the latest exchange is. When given, the
+    route refuses (409 ``stale``) if the conversation has moved on — another
+    device's send, a refetch that failed — so the dialog the reader confirmed
+    always describes what is removed. Headless callers may omit both."""
+
+    user_id: str | None = None
+    reply_id: str | None = None
+
+
+@router.post("/conversations/{conversation_id}/undo")
+async def undo_last_exchange(
+    conversation_id: str,
+    identity: CurrentUser,
+    db: DbConnection,
+    body: UndoIn | None = None,
+) -> dict[str, Any]:
+    """M8.2: take the latest exchange back — the last user message and its
+    reply, when there is one — and return the message to the composer as the
+    server-synced draft, exactly as a cancelled send does (``_return_to_draft``:
+    the attachments are unlinked, never deleted, and re-link on the next send;
+    the draft merges with a newer one). 200 ``{draft, attachment_ids}``, the
+    ids being the returned uploads, for the client to show as chips.
+
+    One level only, and never history editing: the exchange must be the last
+    thing in the conversation. 409 ``{"error": "already_generating"}`` while a
+    generation or compaction holds the conversation; 422
+    ``{"error": "nothing_to_undo"}`` on an empty conversation or when the
+    last message is not a user message or a reply to one; 422
+    ``{"error": "behind_summary"}`` when the exchange is at or before the
+    compaction cutoff (the ladder's lowest rung only) — removing a summarised
+    message would make the summary stop applying (its seam FK goes NULL);
+    409 ``{"error": "stale"}`` when the body names an exchange that is no
+    longer the latest. Owner-scoped like every conversation route (404
+    otherwise). Against a concurrent send: the hub's epoch is bumped before
+    the rows are read, and a send that passed its own check before that
+    refuses to insert (``conversation_changed``) — see ``send_message``. The
+    returned ``attachments`` carry the upload's shape (``token_estimate``,
+    ``context_length``) so the composer's chips keep their accounting; a
+    conversation left empty gets ``NEW_CONVERSATION_TITLE`` back so the next
+    send titles it."""
+    conversation = await owned_conversation(conversation_id, identity, db)
+    if _in_flight(conversation_id):
+        raise HTTPException(status_code=409, detail={"error": "already_generating"})
+    hub.bump(conversation_id)
+    cursor = await db.execute(
+        "SELECT id, role, content FROM messages WHERE conversation_id = ?"
+        " ORDER BY created_at, rowid",
+        (conversation_id,),
+    )
+    rows = await cursor.fetchall()
+    reply: aiosqlite.Row | None = None
+    user: aiosqlite.Row | None = None
+    if rows and rows[-1]["role"] == "assistant":
+        reply = rows[-1]
+        if len(rows) >= 2 and rows[-2]["role"] == "user":
+            user = rows[-2]
+    elif rows and rows[-1]["role"] == "user":
+        user = rows[-1]
+    if user is None:
+        raise HTTPException(status_code=422, detail={"error": "nothing_to_undo"})
+    if body is not None and (
+        (body.user_id is not None and body.user_id != user["id"])
+        or (body.reply_id is not None and (reply is None or body.reply_id != reply["id"]))
+        or (body.reply_id is None and body.user_id is not None and reply is not None)
+    ):
+        raise HTTPException(status_code=409, detail={"error": "stale"})
+    active = _active_summary(conversation, rows)
+    if active is not None:
+        cutoff_index = next(i for i, row in enumerate(rows) if row["id"] == active[1])
+        user_index = next(i for i, row in enumerate(rows) if row["id"] == user["id"])
+        if cutoff_index >= user_index:
+            raise HTTPException(status_code=422, detail={"error": "behind_summary"})
+    cursor = await db.execute(
+        "SELECT a.id, a.kind, a.filename, a.mime, a.size, a.token_estimate, a.source_id,"
+        " a.page FROM attachments a"
+        " WHERE a.message_id = ? AND a.user_uid = ? ORDER BY a.created_at, a.rowid",
+        (user["id"], identity.uid),
+    )
+    returned = [dict(row) for row in await cursor.fetchall()]
+    cursor = await db.execute(
+        "SELECT context_length FROM model_settings WHERE endpoint_id = ? AND model = ?",
+        (conversation["endpoint_id"], conversation["model"]),
+    )
+    settings_row = await cursor.fetchone()
+    context_length = int(settings_row["context_length"]) if settings_row is not None else 0
+    if reply is not None:
+        await db.execute("DELETE FROM messages WHERE id = ?", (reply["id"],))
+    if len(rows) == (2 if reply is not None else 1):
+        # Nothing left: the next send is the first message again and must
+        # title the conversation, which the success path does only from
+        # NEW_CONVERSATION_TITLE.
+        await db.execute(
+            "UPDATE conversations SET title = ? WHERE id = ?",
+            (NEW_CONVERSATION_TITLE, conversation_id),
+        )
+    await _return_to_draft(db, conversation_id, user["id"], user["content"])
+    cursor = await db.execute("SELECT draft FROM conversations WHERE id = ?", (conversation_id,))
+    row = await cursor.fetchone()
+    logger.info(
+        "undo conversation=%s uid=%s reply_removed=%s attachments=%d",
+        conversation_id,
+        identity.uid,
+        reply is not None,
+        len(returned),
+    )
+    # A page rides with its document (M8.6): the ids a re-send names are the
+    # top-level ones, and the document's shape carries its pages.
+    top_level = [a for a in returned if a["source_id"] is None]
+    return {
+        "draft": row["draft"] if row is not None else None,
+        "attachment_ids": [a["id"] for a in top_level],
+        "attachments": [
+            {
+                **attachments.rows_out([a])[0],
+                "token_estimate": a["token_estimate"],
+                "context_length": context_length,
+                **(
+                    {
+                        "pages": [
+                            {"id": p["id"], "page": p["page"]}
+                            for p in returned
+                            if p["source_id"] == a["id"]
+                        ]
+                    }
+                    if a["kind"] == "document"
+                    else {}
+                ),
+            }
+            for a in top_level
+        ],
+    }
+
+
 @router.post("/conversations/{conversation_id}/messages", status_code=201)
 async def send_message(
     conversation_id: str,
@@ -1283,10 +1559,16 @@ async def send_message(
 
     if _in_flight(conversation_id):
         raise HTTPException(status_code=409, detail={"error": "already_generating"})
+    # M8.2: what the conversation looked like when this send was checked. An
+    # Undo landing inside the pre-flight window below (a network round trip)
+    # moves it; the task then refuses to insert (see there).
+    epoch = hub.epoch(conversation_id)
 
     # Ownership before the availability probe (a network round trip): a
     # foreign or already-spent id is refused without touching upstream.
     attachment_rows = await _claimable_attachments(db, identity.uid, attachment_ids)
+    # The pages a document brought along are linked with it (M8.6).
+    attachment_ids = [row["id"] for row in attachment_rows]
 
     available, reason, endpoint, settings_row = await check_availability(request, db, conversation)
     if available is False or endpoint is None or settings_row is None:
@@ -1326,22 +1608,45 @@ async def send_message(
     )
     message_rows = await cursor.fetchall()
     summary = _active_summary(conversation, message_rows)
-    history, omitted_images = await _assemble_history(
-        db,
-        conversation_id,
-        data_dir,
-        vision=bool(settings_row["vision"]),
-        new_turn={"role": "user", "content": content},
-        new_attachment_rows=attachment_rows,
-        system_prompt=conversation["system_prompt"],
-        resend_reasoning=config.resend_reasoning,
-        summary=summary,
+    # M8.9: the pre-flight assembly is the ESTIMATE-ONLY twin — no image is
+    # read before the send gate admits the task; the real assembly happens
+    # there. Same shape for the fit check (image parts count the same, a text
+    # attachment is charged its stored estimate).
+    assembly: dict[str, Any] = {
+        "vision": bool(settings_row["vision"]),
+        "new_turn": {"role": "user", "content": content},
+        "new_attachment_rows": attachment_rows,
+        "system_prompt": conversation["system_prompt"],
+        "resend_reasoning": config.resend_reasoning,
+        "summary": summary,
+    }
+    history_estimate, omitted_images, image_bytes = await _assemble_history(
+        db, conversation_id, data_dir, estimate_only=True, **assembly
     )
+    weight = sendgate.weight_of(image_bytes)
+    # M8.10: heavier than the whole budget is refused here, never admitted
+    # "alone" — one conversation could otherwise take the container down
+    # while still inside the model's window. Compaction (which sends the
+    # images as notes when over budget) or a new chat is the way out.
+    max_image_bytes = sendgate.gate.max_image_bytes()
+    if image_bytes > max_image_bytes:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "images_over_budget",
+                "image_bytes": image_bytes,
+                "max_image_bytes": max_image_bytes,
+            },
+        )
     notices: list[dict[str, str]] = [IMAGES_OMITTED_NOTICE] if omitted_images else []
+    # M8.9: the queued notice, when it fires, goes to the stream at once (the
+    # wait is when it matters) and to the buffered body through this list —
+    # not through ``notices``, whose loop below would emit it a second time.
+    late_notices: list[dict[str, str]] = []
     # The meter's reckoning (measured prefix + estimate of the rest)
     # and the meter's reservation (cap + margin) — one number, one line.
     estimate = upstream.prompt_size(
-        history, _measured_prompt_tokens(conversation, message_rows, summary)
+        history_estimate, _measured_prompt_tokens(conversation, message_rows, summary)
     )
     reserved = _reserved(settings_row)
     room = int(settings_row["context_length"]) - reserved
@@ -1387,6 +1692,8 @@ async def send_message(
         # ends, and this task must outlive any client. Opened INSIDE the try
         # so a cancel landing during connect still yields the terminal event.
         conn: aiosqlite.Connection | None = None
+        held = 0
+        pending: asyncio.Task[None] | None = None
         try:
             user_message = _message("user", content)
             user_message["attachments"] = attachments.rows_out(attachment_rows)
@@ -1395,30 +1702,19 @@ async def send_message(
                 # The user message vanishes; the content returns as the
                 # server-synced draft. Best effort: a dead DB cannot be
                 # rolled back either way.
-                if conn is None:
-                    return  # cancelled during connect: nothing persisted
                 try:
+                    if conn is None:
+                        # Cancelled while queued at the gate or during
+                        # connect: nothing persisted, but the text still
+                        # returns as the draft (M8.9 — the wait can be long).
+                        brief = await connect(db_path(data_dir))
+                        try:
+                            await _return_to_draft(brief, conversation_id, None, content)
+                        finally:
+                            await brief.close()
+                        return
                     await conn.rollback()
-                    await conn.execute("DELETE FROM messages WHERE id = ?", (user_message["id"],))
-                    # The send committed draft = NULL, so a non-NULL stored
-                    # draft proves a NEWER concurrent save (another device
-                    # typing mid-flight): prepend instead of overwriting it —
-                    # the same merge the client applies locally. Equal content
-                    # (a pre-commit failure with the autosave still stored)
-                    # plain-writes, never duplicates. An attachment-only send
-                    # has no text to hand back: the stored draft is left as it
-                    # is — the message DELETE above already SET NULLed the
-                    # attachment links (migration 004), which is what makes
-                    # the uploads re-sendable.
-                    await conn.execute(
-                        "UPDATE conversations SET draft = CASE"
-                        " WHEN :content = '' THEN draft"
-                        " WHEN draft IS NULL OR draft = :content THEN :content"
-                        " ELSE :content || char(10) || draft END"
-                        " WHERE id = :id",
-                        {"content": content, "id": conversation_id},
-                    )
-                    await conn.commit()
+                    await _return_to_draft(conn, conversation_id, user_message["id"], content)
                 except Exception as cleanup_err:  # noqa: BLE001 — must not mask the outcome
                     logger.warning(
                         "rollback cleanup failed for conversation %s: %s",
@@ -1448,7 +1744,29 @@ async def send_message(
                 )
 
             try:
+                # M8.9: admission by the conversation's image bytes, before
+                # anything is persisted (a cancel while queued has nothing to
+                # roll back) and before any image is read. A wait past
+                # NOTICE_AFTER_S tells the reader why the reply is slow.
+                # M8.10: released at the first event (see below), or in the
+                # finally when the request never opened.
+                held = await _admit(generation, weight, late_notices)
                 conn = await connect(db_path(data_dir))
+                if hub.epoch(conversation_id) != epoch:
+                    # An Undo landed between this send's check and here: the
+                    # history above was assembled against turns that are gone,
+                    # and the commit below would wipe the draft Undo returned.
+                    # Nothing persisted; the message goes back to the composer.
+                    await generation.append(
+                        {
+                            "type": "error",
+                            "error": "conversation_changed",
+                            "status": None,
+                            "detail": "the conversation changed while sending",
+                            "draft": content,
+                        }
+                    )
+                    return
                 cursor = await conn.execute(
                     "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?",
                     (conversation_id,),
@@ -1471,8 +1789,17 @@ async def send_message(
 
                 # Always-stream: stream=false is presentation-only, so
                 # deltas are appended for reattaching subscribers either way.
-                # ``history`` is the route's assembly: attachments on every
-                # turn, stored reasoning stripped unless the row replays it.
+                # The REAL assembly (attachments on every turn, stored
+                # reasoning stripped unless the row replays it) is built here,
+                # under the gate, held until the response is open (below).
+                # The user turn is a stored row by now, its uploads linked:
+                # the assembly reads it back rather than taking it again.
+                history, _, _ = await _assemble_history(
+                    conn,
+                    conversation_id,
+                    data_dir,
+                    **{**assembly, "new_turn": None, "new_attachment_rows": ()},
+                )
                 done_event: dict[str, Any] | None = None
                 events = upstream.chat_completion_stream(
                     endpoint_row,
@@ -1482,7 +1809,22 @@ async def send_message(
                     reasoning_level=reasoning_level,
                     size=estimate,
                 )
+                # M8.10: the generator owns the history now; this frame's
+                # reference would otherwise keep every image alive for the
+                # whole reply.
+                del history
+                pending = _pending_noter(generation)
                 async for event in events:
+                    pending.cancel()
+                    if held:
+                        # The first event means the response is open: the
+                        # body is sent and the encoder has dropped the
+                        # images (measured: resident memory is back at idle
+                        # within two seconds of the request going out and
+                        # stays there for the whole reply), so the weight is
+                        # returned here, not when the reply ends.
+                        sendgate.gate.release(held)
+                        held = 0
                     if event.get("type") == "done":
                         done_event = event
                         break
@@ -1569,6 +1911,28 @@ async def send_message(
                     )
                 else:
                     await internal_failure(exc)
+            except sendgate.OverBudget as err:
+                generation.settle()  # same cancel window as the upstream handler
+                # M8.10: the route's pre-check passed, then the budget shrank
+                # under this send while it waited (an admin raised the upload
+                # cap, or the container was resized). Nothing persisted; the
+                # same refusal the route gives, as a terminal event.
+                logger.info(
+                    "generation for conversation %s stopped: images over the send budget",
+                    conversation_id,
+                )
+                await rollback_to_draft()
+                await generation.append(
+                    {
+                        "type": "error",
+                        "error": "images_over_budget",
+                        "status": None,
+                        "detail": "the conversation's images exceed what one send can carry",
+                        "image_bytes": err.weight // sendgate.WEIGHT_FACTOR,
+                        "max_image_bytes": err.budget // sendgate.WEIGHT_FACTOR,
+                        "draft": content,
+                    }
+                )
             except AttachmentUnavailable:
                 generation.settle()  # same cancel window as the upstream handler
                 # The route's claim check passed on another connection; a
@@ -1593,6 +1957,10 @@ async def send_message(
                 generation.settle()  # same cancel window as the upstream handler
                 await internal_failure(exc)
         finally:
+            if pending is not None:
+                pending.cancel()
+            if held:
+                sendgate.gate.release(held)
             if conn is not None:
                 await conn.close()
 
@@ -1613,7 +1981,7 @@ async def send_message(
         return {
             "user_message": holder["user_message"],
             "assistant_message": holder["assistant_message"],
-            "notices": notices,
+            "notices": notices + late_notices,
         }
     if generation.cancelled or (outcome is not None and outcome.get("type") == "cancelled"):
         # The buffered twin of the "cancelled" event; the flag alone also
@@ -1630,10 +1998,31 @@ async def send_message(
         # what any other route says about a conversation that no longer
         # exists — a 404, not a 500.
         raise HTTPException(status_code=404, detail="conversation not found")
+    if outcome is not None and outcome.get("error") == "conversation_changed":
+        # M8.2: an Undo moved the conversation under this send; the message
+        # is the caller's again, nothing was persisted.
+        return JSONResponse(
+            status_code=409,
+            content={"error": "conversation_changed", "draft": content},
+        )
     if outcome is not None and outcome.get("error") == "attachment_unavailable":
         # The in-task claim re-check lost a race: the same 404 the route's
         # own check answers, not a 500.
         raise HTTPException(status_code=404, detail="attachment not found")
+    if outcome is not None and outcome.get("error") == "images_over_budget":
+        # M8.10: the budget shrank under a queued send — the route's own 422
+        # shape, with the draft the task returned.
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "error": "images_over_budget",
+                    "image_bytes": outcome.get("image_bytes"),
+                    "max_image_bytes": outcome.get("max_image_bytes"),
+                },
+                "draft": outcome.get("draft", content),
+            },
+        )
     if outcome is not None and outcome.get("error") in (
         "upstream_unreachable",
         "upstream_timeout",
@@ -1734,7 +2123,7 @@ async def compact_conversation(
     )
     planned_row = await cursor.fetchone()
     if planned_row is not None:
-        chosen, _ = await _compaction_plan(
+        chosen, _, _ = await _compaction_plan(
             db, conversation, planned_row, message_rows, summary, data_dir
         )
         if chosen.blocked == "no_room":
@@ -1767,7 +2156,7 @@ async def compact_conversation(
     http_client = request.app.state.http
     # Planned again against the row the probe returned: the request sent
     # must be the one the plan sized.
-    chosen, request_messages = await _compaction_plan(
+    chosen, request_kwargs, image_bytes = await _compaction_plan(
         db, conversation, settings_row, message_rows, summary, data_dir, build_request=True
     )
     if chosen.blocked == "no_room":
@@ -1793,27 +2182,58 @@ async def compact_conversation(
     # room for (compaction.plan's third ceiling), and >= SUMMARY_MIN_TOKENS.
     summary_level = reasoning.lowest_level(config)
 
+    weight = sendgate.weight_of(image_bytes)
+    if image_bytes > sendgate.gate.max_image_bytes():
+        # M8.10: a conversation whose images exceed one send's budget can
+        # still be compacted — it is the way out — with its images as notes
+        # (the non-vision shape), so the summary is written from the text.
+        assert request_kwargs is not None  # build_request=True above
+        request_kwargs = {**request_kwargs, "vision": False}
+        weight = 0
+        logger.warning(
+            "compaction of %s sends %d image bytes as notes: over the send budget",
+            conversation_id, image_bytes,
+        )
+
     async def compact(generation: Generation) -> None:
         conn: aiosqlite.Connection | None = None
+        held = 0
         try:
             try:
-                result = await upstream.chat_completion(
-                    endpoint_row,
-                    model_settings,
-                    request_messages,
-                    client=http_client,
-                    reasoning_level=summary_level,
-                    output_cap=budget,
+                assert request_kwargs is not None  # build_request=True above
+                # M8.9: the gate (with the queued notice), then the REAL
+                # assembly on this task's own connection (it reads every
+                # image the request carries); held until the task ends.
+                held = await _admit(generation, weight)
+                conn = await connect(db_path(data_dir))
+                request_messages, _, _ = await _assemble_history(
+                    conn, conversation_id, data_dir, **request_kwargs
                 )
+                # M8.10: handed over, not shared — the client drops the
+                # images once the body is sent, and this frame must not be
+                # what keeps them for the whole summary generation.
+                handover = [request_messages]
+                del request_messages
+                pending = _pending_noter(generation)
+                try:
+                    result = await upstream.chat_completion(
+                        endpoint_row,
+                        model_settings,
+                        handover.pop(),
+                        client=http_client,
+                        reasoning_level=summary_level,
+                        output_cap=budget,
+                    )
+                finally:
+                    pending.cancel()
                 text = (result.get("content") or "").strip()
                 if not text:
                     raise compaction.EmptySummary
                 if result.get("finish_reason") == "length":
                     raise compaction.TruncatedSummary
                 # Persistence barrier: from here hub.cancel refuses, so the
-                # connect and the write below cannot be torn apart.
+                # write below cannot be torn apart.
                 generation.begin_persist()
-                conn = await connect(db_path(data_dir))
                 created_at = _now()
                 cursor = await conn.execute(
                     "UPDATE conversations SET summary = ?, summary_upto_message_id = ?,"
@@ -1879,6 +2299,18 @@ async def compact_conversation(
                         ),
                     }
                 )
+            except sendgate.OverBudget:
+                generation.settle()
+                # M8.10: the budget shrank under a queued compaction; a retry
+                # takes the notes path the pre-check now chooses.
+                await generation.append(
+                    {
+                        "type": "error",
+                        "error": "images_over_budget",
+                        "status": None,
+                        "detail": "the conversation's images exceed the send budget; compact again",
+                    }
+                )
             except Exception as exc:  # noqa: BLE001 — the task must end with a terminal event
                 generation.settle()
                 logger.error(
@@ -1896,6 +2328,8 @@ async def compact_conversation(
                     }
                 )
         finally:
+            if held:
+                sendgate.gate.release(held)
             if conn is not None:
                 await conn.close()
 

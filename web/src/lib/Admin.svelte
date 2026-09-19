@@ -1,6 +1,14 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type AdminEndpoint, type AdminEndpointDetail, type Me, type Prompt } from "./api";
+  import {
+    api,
+    type AdminEndpoint,
+    type AdminEndpointDetail,
+    type AdminLimits,
+    type LimitKey,
+    type Me,
+    type Prompt,
+  } from "./api";
   import {
     emptyEndpointForm,
     endpointPayload,
@@ -11,6 +19,7 @@
     type FieldErrors,
   } from "./adminModels";
   import CapParamChips from "./CapParamChips.svelte";
+  import { formatSize } from "./attachments";
   import { describeApiError, promptExcerpt, sortByName } from "./format";
   import PromptEditor from "./PromptEditor.svelte";
   import { build, plainLeftClick } from "./router";
@@ -45,11 +54,137 @@
   );
   let presetError = $state<string | null>(null);
 
+  /* M8.7: the upload caps (see the section's hint for the semantics). */
+  let limits = $state<AdminLimits | null>(null);
+  let limitsError = $state<string | null>(null);
+  /* A number input binds a number (or "" while empty); parsed on Save. */
+  let limitDraft = $state<Record<LimitKey, string | number>>({ max_upload_mb: "", pdf_max_pages: "" });
+  let limitsSaving = $state(false);
+  let limitsSaved = $state(false);
+
+  /* Each field's most is the server's ceiling for this container (the
+   * input's `max` comes from the response); the server's 422 is the rule. */
+  const LIMIT_FIELDS: ReadonlyArray<{ key: LimitKey; label: string; unit: string; hint: string }> = [
+    {
+      key: "max_upload_mb",
+      label: "Largest upload",
+      unit: "MB",
+      hint: "Per file, any kind. An upload takes about twice its size in memory while it is checked, several at once; the most allowed follows the container's memory.",
+    },
+    {
+      key: "pdf_max_pages",
+      label: "PDF pages",
+      unit: "pages",
+      hint: "Each page is sent as an image on every later turn of its conversation; the cap bounds how slow a chat can get, not one upload. The most allowed follows the container's memory.",
+    },
+  ];
+
+  /* "2.0 GB (the container's limit)" — what the ceilings were derived
+   * from, and whether that was a real limit or a fallback. */
+  /* limits.UPLOAD_CONCURRENCY on the server: how many upload bodies the
+   * envelope reserves room for at the cap. */
+  const UPLOAD_READERS = 4;
+
+  function memoryLabel(limits: AdminLimits): string {
+    const gib = limits.memory.limit_bytes / 1024 ** 3;
+    const figure =
+      gib < 1
+        ? `${Math.round(limits.memory.limit_bytes / 1024 ** 2)} MB`
+        : `${gib >= 10 ? gib.toFixed(0) : gib.toFixed(1)} GB`;
+    const source =
+      limits.memory.source === "cgroup"
+        ? "the container's limit"
+        : limits.memory.source === "host"
+          ? "a quarter of the host, no container limit set"
+          : "assumed, no limit readable";
+    return `${figure} (${source})`;
+  }
+  let limitsNote = $state<string | null>(null);
+  /* The keys the admin typed into since the last save. */
+  let limitDirty = $state(new Set<LimitKey>());
+
   onMount(() => {
     if (!me.is_admin) return;
     void loadEndpoints();
     void loadPresets();
+    void loadLimits();
   });
+
+  async function loadLimits() {
+    try {
+      const fetched = await api.admin.limits.get();
+      limits = fetched;
+      limitDraft = {
+        max_upload_mb: String(fetched.limits.max_upload_mb.value),
+        pdf_max_pages: String(fetched.limits.pdf_max_pages.value),
+      };
+    } catch (cause) {
+      limitsError = describeApiError(cause, "Could not load the upload limits");
+    }
+  }
+
+  async function saveLimits(event: SubmitEvent) {
+    event.preventDefault();
+    if (limits === null) return;
+    limitsError = null;
+    limitsNote = null;
+    const changes: Partial<Record<LimitKey, number>> = {};
+    for (const field of LIMIT_FIELDS) {
+      const raw = String(limitDraft[field.key] ?? "").trim();
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isFinite(parsed) || String(parsed) !== raw) {
+        limitsError = `${field.label} must be a whole number.`;
+        return;
+      }
+      /* Only a key the admin edited to a new value goes (M8.13): a clamped
+       * 100 shown as 64 stays a saved 100 — and comes back when the
+       * container grows — unless the admin types 64 themselves. */
+      const limit = limits.limits[field.key];
+      const edited = limitDirty.has(field.key) && parsed !== (limit.saved ?? limit.default);
+      if (edited) changes[field.key] = parsed;
+    }
+    if (Object.keys(changes).length === 0) {
+      limitsSaved = false;
+      limitsNote = "Nothing changed.";
+      return;
+    }
+    await pushLimits(changes);
+  }
+
+  async function resetLimit(key: LimitKey) {
+    await pushLimits({ [key]: null });
+  }
+
+  /* Any edit retires the last outcome, so "Saved" never sits beside a
+   * dirty field. */
+  function onLimitInput(key: LimitKey) {
+    limitsSaved = false;
+    limitsNote = null;
+    limitDirty = new Set([...limitDirty, key]);
+  }
+
+  /* Only the keys sent come back into the draft, and only they leave the
+   * dirty set: "Use default" on one cap must not discard an unsaved edit to
+   * the other, nor make the next Save skip it. */
+  async function pushLimits(changes: Partial<Record<LimitKey, number | null>>) {
+    limitsSaving = true;
+    limitsError = null;
+    limitsNote = null;
+    limitsSaved = false;
+    try {
+      const fetched = await api.admin.limits.put(changes);
+      limits = fetched;
+      for (const key of Object.keys(changes) as LimitKey[]) {
+        limitDraft[key] = String(fetched.limits[key].value);
+      }
+      limitDirty = new Set([...limitDirty].filter((key) => !(key in changes)));
+      limitsSaved = true;
+    } catch (cause) {
+      limitsError = describeApiError(cause, "Save failed");
+    } finally {
+      limitsSaving = false;
+    }
+  }
 
   async function loadEndpoints() {
     try {
@@ -266,6 +401,80 @@
 
       <section>
         <div class="section-head">
+          <h2>Uploads</h2>
+        </div>
+        <p class="hint">
+          Limits on what users may attach. The environment sets the defaults; a value saved here
+          overrides it for the next upload, no restart needed.
+        </p>
+        {#if limitsError !== null && limits === null}
+          <p class="error" role="alert">{limitsError}</p>
+        {:else if limits === null}
+          <p class="hint">Loading…</p>
+        {:else}
+          <p class="hint memory">Container memory: {memoryLabel(limits)}.</p>
+          <p class="hint memory">
+            Sends: up to {formatSize(limits.memory.max_image_bytes)} of images per conversation,
+            after room for {UPLOAD_READERS} uploads at the file cap in force — a higher cap leaves
+            sends less.
+          </p>
+          <form class="fields limits" onsubmit={saveLimits}>
+            {#each LIMIT_FIELDS as field (field.key)}
+              {@const limit = limits.limits[field.key]}
+              <label>
+                {field.label}
+                <span class="limit-row">
+                  <input
+                    name={field.key}
+                    type="number"
+                    inputmode="numeric"
+                    min={limit.floor}
+                    max={limit.ceiling}
+                    step="1"
+                    bind:value={limitDraft[field.key]}
+                    oninput={() => onLimitInput(field.key)}
+                    disabled={limitsSaving}
+                  />
+                  <span class="unit">{field.unit}</span>
+                  <span class="source">
+                    {#if limit.source === "admin"}
+                      set here · default {limit.default}
+                      <button
+                        type="button"
+                        class="link"
+                        disabled={limitsSaving}
+                        onclick={() => resetLimit(field.key)}>Use default</button
+                      >
+                    {:else}
+                      the default
+                    {/if}
+                    · up to {limit.ceiling}
+                  </span>
+                </span>
+              </label>
+              {#if limit.clamped}
+                <p class="field-hint clamped" role="status">
+                  {limit.source === "admin" ? "Saved" : "The default is"}
+                  {limit.saved ?? limit.default}, in force {limit.value}: the container's memory
+                  allows up to {limit.ceiling}.
+                </p>
+              {/if}
+              <p class="field-hint">{field.hint}</p>
+            {/each}
+            {#if limitsError !== null}<p class="error" role="alert">{limitsError}</p>{/if}
+            <div class="actions">
+              <button type="submit" class="primary" disabled={limitsSaving}>
+                {limitsSaving ? "Saving…" : "Save limits"}
+              </button>
+              {#if limitsSaved}<span class="status" role="status">Saved</span>{/if}
+              {#if limitsNote !== null}<span class="status note" role="status">{limitsNote}</span>{/if}
+            </div>
+          </form>
+        {/if}
+      </section>
+
+      <section>
+        <div class="section-head">
           <h2>Shared prompt presets</h2>
           {#if editing === null}
             <button class="secondary" onclick={() => openEditor(null)}>+ New preset</button>
@@ -371,6 +580,57 @@
 
   section {
     margin-bottom: 2rem;
+  }
+
+  .limits input[type="number"] {
+    width: 6rem;
+  }
+
+  .limit-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .unit,
+  .source {
+    font-size: 0.8rem;
+    color: var(--fg-dim);
+  }
+
+  .link {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--accent-text);
+    font: inherit;
+    font-size: 0.8rem;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
+  .field-hint {
+    margin: -0.2rem 0 0.6rem;
+    font-size: 0.8rem;
+    color: var(--fg-dim);
+  }
+
+  .field-hint.clamped {
+    color: var(--accent-text);
+  }
+
+  .memory {
+    margin-top: -0.3rem;
+  }
+
+  .status {
+    font-size: 0.85rem;
+    color: var(--accent-text);
+  }
+
+  .status.note {
+    color: var(--fg-dim);
   }
 
   .section-head {

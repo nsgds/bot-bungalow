@@ -24,6 +24,8 @@ from bungalow.upstream import (
     UpstreamRejected,
     UpstreamTimeout,
     UpstreamUnreachable,
+    _BodyStream,
+    _SSEChunks,
     chat_completion,
     chat_completion_stream,
     est_prompt_tokens,
@@ -733,6 +735,23 @@ async def test_detail_dropped_when_body_echoes_a_text_part() -> None:
     assert "bad request" not in exc.value.detail  # dropped entirely
 
 
+async def test_the_streamed_path_scrubs_an_echoed_text_part_too() -> None:
+    """M8.10: both callers drop the real messages behind the encoder and keep
+    only ``_scrub_shape`` — text fragments, no image parts — so an engine
+    echoing the caption in a 400 is still blanked on the streamed path."""
+    secret = "the caption of my private photo"
+    body = f'{{"error": "bad request: {secret}"}}'
+    messages = [{"role": "user", "content": [{"type": "text", "text": secret}, image_part()]}]
+    async with client_for(responding_transport(400, body)) as client:
+        with pytest.raises(UpstreamRejected) as exc:
+            async for _ in chat_completion_stream(
+                endpoint_row(), model_row(), messages, client=client
+            ):
+                pass
+    assert secret not in exc.value.detail
+    assert "bad request" not in exc.value.detail
+
+
 async def test_detail_dropped_when_body_echoes_the_api_key() -> None:
     """M3: the probe relays the scrubbed line to an admin's browser, and some
     proxies echo the Authorization header in a 401 body — so the stored key
@@ -882,3 +901,132 @@ async def test_unknown_level_is_a_programming_error(client: httpx.AsyncClient) -
         await chat_completion(
             endpoint_row(), model_row(), MESSAGES, client=client, reasoning_level="max"
         )
+
+
+async def test_the_request_body_goes_out_in_pieces_with_a_content_length(
+    fake: FakeOpenAI,
+) -> None:
+    """M8.10: the body is streamed message by message under an explicit
+    Content-Length (an ordinary body on the wire, never chunked transfer),
+    decodes to exactly what ``json=`` would have sent, and the messages are
+    dropped by the stream once the status is in."""
+    fake.script_stream(["ok"])
+    messages = [
+        {"role": "system", "content": "be brief"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+            ],
+        },
+    ]
+    async with client_for(fake.transport) as client:
+        events = [
+            e
+            async for e in chat_completion_stream(
+                endpoint_row(), model_row(), messages, client=client
+            )
+        ]
+    assert events[-1]["content"] == "ok"
+    request = fake.requests[-1]
+    assert request.headers["content-type"] == "application/json"
+    assert "transfer-encoding" not in request.headers
+    assert int(request.headers["content-length"]) == len(request.content)
+    body = json.loads(request.content)
+    assert body["messages"] == messages
+    assert body["model"] == model_row()["model"] and body["stream"] is True
+    # The non-streamed path shares the encoder.
+    fake.script("fine")
+    async with client_for(fake.transport) as client:
+        await chat_completion(endpoint_row(), model_row(), messages, client=client)
+    request = fake.requests[-1]
+    assert int(request.headers["content-length"]) == len(request.content)
+    assert json.loads(request.content)["messages"] == messages
+
+
+def test_the_body_stream_chunks_a_multipart_message_part_by_part() -> None:
+    """M8.10: one chunk per part (never a whole multipart message at once),
+    the joined chunks are the ``json=`` body byte for byte — non-ASCII text
+    included — ``length`` is exactly what goes out, and the messages are
+    dropped once the last chunk has been yielded."""
+    messages = [
+        {"role": "system", "content": "be brief — sois bref"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "café ✓ 日本語"},
+                image_part(8),
+                {"type": "text", "text": 'a "quoted" line\nand another'},
+            ],
+            "reasoning_content": "thought — 思考",
+        },
+        {"role": "assistant", "content": "ok"},
+    ]
+    body = {"model": "m", "stream": True, "messages": messages}
+    stream = _BodyStream(body)
+    chunks = list(stream._chunks())
+    # head, system, ", ", user head, three parts, "]}", ", ", assistant, close.
+    assert len(chunks) == 11
+    assert chunks[4:7] == [
+        json.dumps(messages[1]["content"][0]).encode(),
+        b", " + json.dumps(messages[1]["content"][1]).encode(),
+        b", " + json.dumps(messages[1]["content"][2]).encode(),
+    ]
+    joined = b"".join(chunks)
+    assert stream.length == len(joined)
+    assert json.loads(joined) == {"model": "m", "stream": True, "messages": messages}
+    assert stream.headers(endpoint_row(api_key="k"))["Content-Length"] == str(len(joined))
+    assert stream.headers(endpoint_row(api_key="k"))["Authorization"] == "Bearer k"
+
+    async def drain() -> bytes:
+        return b"".join([chunk async for chunk in stream])
+
+    assert asyncio.run(drain()) == joined
+    assert stream._messages is None  # dropped behind the last chunk
+
+
+async def test_the_wire_carries_non_ascii_parts_intact(fake: FakeOpenAI) -> None:
+    fake.script("fine")
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "café ✓ 日本語"},
+                image_part(),
+                {"type": "text", "text": "and — more"},
+            ],
+        }
+    ]
+    async with client_for(fake.transport) as client:
+        await chat_completion(endpoint_row(), model_row(), messages, client=client)
+    request = fake.requests[-1]
+    assert int(request.headers["content-length"]) == len(request.content)
+    assert "transfer-encoding" not in request.headers
+    assert json.loads(request.content)["messages"] == messages
+
+
+async def test_sse_chunks_drop_the_messages_once_the_status_is_in(fake: FakeOpenAI) -> None:
+    """The scrub shape is kept only for an error status; on a success it is
+    let go before the first frame, not at the stream's end."""
+    fake.script_stream(["ok"])
+    scrub = [{"content": ["hello"], "reasoning_content": None}]
+    url = "http://llm.internal/v1/chat/completions"
+    body = {"model": "m", "messages": MESSAGES, "stream": True}
+    opened = client_for(fake.transport)
+    async with opened as client, client.stream("POST", url, json=body) as response:
+        chunks = _SSEChunks(response, scrub, endpoint_row())
+        iterator = chunks.__aiter__()
+        await iterator.__anext__()
+        assert chunks._messages == ()
+        async for _ in iterator:
+            pass
+    # Control: an error status still has the messages to scrub with.
+    rejecting = client_for(responding_transport(400, "bad: hello"))
+    async with rejecting as client, client.stream("POST", url, json=body) as response:
+        chunks = _SSEChunks(response, scrub, endpoint_row())
+        with pytest.raises(UpstreamRejected) as exc:
+            async for _ in chunks:
+                pass
+        assert "hello" not in exc.value.detail
+        assert chunks._messages == scrub

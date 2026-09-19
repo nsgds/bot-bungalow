@@ -1,0 +1,48 @@
+/* Loaded with the math chunk (math.ts), after Temml's own stylesheet. The
+ * font is declared here and used by <math> alone, so the file downloads on
+ * the first formula painted and never on a page without one. Display
+ * blocks scroll sideways rather than widen the transcript. */
+@font-face {
+  font-family: "Noto Sans Math";
+  src: url("/fonts/NotoSansMath-Regular.woff2") format("woff2");
+  font-display: swap;
+}
+
+/* position: relative bounds any absolutely positioned descendant to its
+ * own formula — Temml's .tml-cancel is one, and raw MathML in a reply may
+ * carry the class too — so nothing can paint over the transcript. */
+math {
+  position: relative;
+  font-family:
+    "Noto Sans Math",
+    "Cambria Math",
+    "STIX Two Math",
+    math;
+}
+
+math.tml-display {
+  margin: 0.6em 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.math-src {
+  white-space: pre-wrap;
+}
+
+/* \boxed: Temml's inline border, remapped to a class in math.ts. In a
+ * display block the box hugs its content instead of the line, and the auto
+ * margins keep it centred where the full-width frame was (M8.13). */
+.tml-boxed {
+  padding: 3pt;
+  border: 1px solid;
+  width: fit-content;
+  margin-inline: auto;
+}
+
+/* Equation numbers restart per rendered block, not per page (Temml's
+ * stylesheet resets the counter on body). */
+.md {
+  counter-reset: tmlEqnNo;
+}

@@ -35,6 +35,7 @@ EMPTY_MEANS_DEFAULT: list[tuple[str, str, object, str, object]] = [
     ("BUNGALOW_UPSTREAM_TIMEOUT_S", "upstream_timeout_s", 0.0, "30", 30.0),
     ("BUNGALOW_MAX_UPLOAD_MB", "max_upload_mb", 20, "5", 5),
     ("BUNGALOW_MAX_IMAGE_DIM", "max_image_dim", 2048, "1024", 1024),
+    ("BUNGALOW_PDF_MAX_PAGES", "pdf_max_pages", 20, "7", 7),
     ("BUNGALOW_MAX_BODY_KB", "max_body_kb", 256, "64", 64),
     # The header NAME defaults; the secret itself is off when empty
     # (test_auth pins that beside the other meaningful empties).

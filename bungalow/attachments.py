@@ -117,11 +117,19 @@ class ImageTooLarge(Exception):
 class Processed:
     """Result of ``sniff_and_process``: what to store and how to describe it."""
 
-    kind: Literal["image", "text"]
+    kind: Literal["image", "text", "document"]
     mime: str
     data: bytes
     extension: str
     token_estimate: int  # text: ceil(chars / 4); image: IMAGE_TOKEN_ESTIMATE
+
+
+@dataclass(frozen=True)
+class PendingPdf:
+    """``sniff``'s answer for a PDF: nothing decoded — the route renders it
+    through ``bungalow.pdf`` (a child process) into page images."""
+
+    data: bytes
 
 
 def now_iso() -> str:
@@ -179,7 +187,9 @@ def inline_text_block(filename: str, text: str, *, preceding: str = "") -> str:
 
 
 def rows_out(rows: Iterable[Mapping[str, Any] | aiosqlite.Row]) -> list[dict[str, Any]]:
-    """The ``attachments`` array carried by every message object."""
+    """The ``attachments`` array carried by every message object. A page of a
+    PDF carries ``source_id`` (its document row) and ``page`` (1-based);
+    everything else has both null."""
     return [
         {
             "id": row["id"],
@@ -187,9 +197,18 @@ def rows_out(rows: Iterable[Mapping[str, Any] | aiosqlite.Row]) -> list[dict[str
             "filename": row["filename"],
             "mime": row["mime"],
             "size": row["size"],
+            "source_id": _row_get(row, "source_id"),
+            "page": _row_get(row, "page"),
         }
         for row in rows
     ]
+
+
+def _row_get(row: Mapping[str, Any] | aiosqlite.Row, key: str) -> Any:
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
 
 
 def content_disposition(disposition: Literal["inline", "attachment"], filename: str) -> str:
@@ -225,13 +244,11 @@ def _looks_utf16(data: bytes) -> bool:
 
 def _unsupported_message(data: bytes) -> str:
     """The 415 detail for bytes that are neither an image nor UTF-8 text:
-    names the type the head identifies (a PDF header; a ZIP local-file
+    names the type the head identifies (a ZIP local-file
     header, split into the Office packages by the entry paths a ZIP stores
     uncompressed; UTF-16) and what to attach instead. Prefix and substring
     checks over the bytes; no decoder or parser runs on them. "word/" is
     checked first: a Word package embedding a workbook holds both."""
-    if data.startswith(b"%PDF-"):
-        return "PDF files aren't supported — paste the text, or export it as .txt or .md"
     if data.startswith(b"PK\x03\x04"):
         if b"word/" in data:
             return "Word documents aren't supported — save as .txt or .md, or paste the text"
@@ -312,7 +329,7 @@ def _process_image(image: Image.Image, max_dim: int) -> Processed:
     )
 
 
-def sniff(data: bytes) -> Image.Image | Processed:
+def sniff(data: bytes) -> Image.Image | Processed | PendingPdf:
     """Classification, phase one — cheap enough for the default thread pool:
     Pillow's header parse over ``IMAGE_FORMATS`` alone (nothing decoded), or
     the UTF-8 check. An image comes back as the open ``Image`` for
@@ -337,10 +354,10 @@ def sniff(data: bytes) -> Image.Image | Processed:
             "HEIC/HEIF images can't be decoded here — convert to JPEG or PNG first"
         )
     # A PDF header is unambiguous even when the whole file happens to be
-    # ASCII (a hand-written minimal PDF): inlining PDF syntax as "text" would
-    # give the model page-description code, not the document.
+    # ASCII (a hand-written minimal PDF) must never inline as text: it is
+    # page-description code, not the document. M8.6: it renders instead.
     if data.startswith(b"%PDF-"):
-        raise UnsupportedType(_unsupported_message(data))
+        return PendingPdf(data)
     if b"\x00" in data:
         raise UnsupportedType(_unsupported_message(data))
     try:
@@ -364,7 +381,7 @@ def decode_image(image: Image.Image, *, max_dim: int) -> Processed:
         return _process_image(image, max_dim)
 
 
-def sniff_and_process(data: bytes, *, max_dim: int) -> Processed:
+def sniff_and_process(data: bytes, *, max_dim: int) -> Processed | PendingPdf:
     """Classify ``data`` by its bytes — never by extension or Content-Type —
     and produce what gets stored: ``sniff`` then, for an image,
     ``decode_image``, in one call.
@@ -381,7 +398,7 @@ def sniff_and_process(data: bytes, *, max_dim: int) -> Processed:
     ZIP or UTF-16 file and what to attach instead.
     """
     sniffed = sniff(data)
-    if isinstance(sniffed, Processed):
+    if isinstance(sniffed, Processed | PendingPdf):
         return sniffed
     return decode_image(sniffed, max_dim=max_dim)
 

@@ -7,6 +7,7 @@
     filesFrom,
     formatSize,
     formatTokens,
+    pageCount,
     isLargeForContext,
     MAX_ATTACHMENTS,
     slotsLeft,
@@ -208,6 +209,13 @@
     }
   }
 
+  /* A PDF's chip says its page count where a file says its size. */
+  function sizeLabel(attachment: UploadResult): string {
+    return attachment.kind === "document"
+      ? pageCount(attachment.pages?.length ?? 0)
+      : formatSize(attachment.size);
+  }
+
   /* Removing a ready chip only forgets the id client-side; the unlinked
    * upload is the server janitor's to delete (24h). */
   function remove(id: string) {
@@ -267,11 +275,15 @@
         <li class="chip">
           {#if attachment.kind === "image"}
             <img class="thumb" src={attachmentUrl(attachment.id)} alt="" />
+          {:else if attachment.kind === "document" && attachment.pages?.[0] !== undefined}
+            <!-- M8.6: a PDF's first page stands for it; the chip is the whole document. -->
+            <img class="thumb" src={attachmentUrl(attachment.pages[0].id)} alt="" />
           {/if}
           <span class="name" title={attachment.filename}>{attachment.filename}</span>
           <span class="meta">
-            {formatSize(attachment.size)}{#if attachment.token_estimate !== null}
-              · {formatTokens(attachment.token_estimate)}{/if}
+            {sizeLabel(attachment)}{#if attachment.token_estimate !== null}{" · "}{formatTokens(
+                attachment.token_estimate,
+              )}{/if}
           </span>
           <button
             type="button"

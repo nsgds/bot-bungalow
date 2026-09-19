@@ -358,7 +358,15 @@ def test_rows_out_shape() -> None:
         }
     ]
     assert attachments.rows_out(rows) == [
-        {"id": "a", "kind": "text", "filename": "f.txt", "mime": "text/plain", "size": 3}
+        {
+            "id": "a",
+            "kind": "text",
+            "filename": "f.txt",
+            "mime": "text/plain",
+            "size": 3,
+            "source_id": None,
+            "page": None,
+        }
     ]
 
 
@@ -417,6 +425,8 @@ async def test_migration_004_attachments_schema(tmp_path: Path) -> None:
             "stored_path",
             "token_estimate",
             "created_at",
+            "source_id",  # 011 rebuilds the table with the two PDF-page columns
+            "page",
         }
         cursor = await db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'attachments'"
@@ -740,7 +750,6 @@ PDF = (
 # Non-Latin text: no NUL interleave, so the BOM alone has to identify it.
 CJK = "\u4f60\u597d, \u4e16\u754c \u2014 hello\n"
 TYPED_415S = {
-    "pdf": (PDF, "PDF files aren't supported — paste the text, or export it as .txt or .md"),
     "docx": (
         zip_bytes("[Content_Types].xml", "word/document.xml"),
         "Word documents aren't supported — save as .txt or .md, or paste the text",
@@ -832,7 +841,9 @@ async def test_markers_inside_utf8_text_leave_it_text(
         b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
     )
     response = await upload(client, ascii_pdf, filename="minimal.pdf")
-    assert response.status_code == 415, response.text
+    # M8.6: a PDF renders instead (test_pdf.py); on this vision-less model
+    # that is the 422 below, and never a 201 text row.
+    assert response.status_code == 422, response.text
     assert "PDF" in response.json()["detail"]
 
 

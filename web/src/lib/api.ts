@@ -71,10 +71,20 @@ export interface SystemPromptSnapshot {
  * stored file is named by the server id. */
 export interface Attachment {
   id: string;
-  kind: "image" | "text";
+  kind: "image" | "text" | "document";
   filename: string;
   mime: string;
   size: number;
+  /* M8.6: a PDF's page is an image row pointing at its document row
+   * (`source_id`) with its 1-based `page`; both null otherwise. */
+  source_id: string | null;
+  page: number | null;
+}
+
+/* A page's id and number as the document's upload shape lists them. */
+export interface PageRef {
+  id: string;
+  page: number;
 }
 
 /* POST /api/attachments 201 body. `token_estimate` is a ROUGH ceil(chars/4)
@@ -84,6 +94,9 @@ export interface Attachment {
 export interface UploadResult extends Attachment {
   token_estimate: number | null;
   context_length: number;
+  /* A document's pages (M8.6); absent for an image or text upload. A send
+   * names the document id alone — the server links the pages with it. */
+  pages?: PageRef[];
 }
 
 export interface Message {
@@ -148,6 +161,11 @@ export interface ContextInfo {
   measured: number | null;
   added_estimate: number;
   source: "usage" | "estimate";
+  /* M8.10: the stored bytes of the images a send would carry (0 without
+   * vision) and the most the server admits into one send; past it the
+   * send is refused (`images_over_budget`) and Compact is the way out. */
+  image_bytes: number;
+  max_image_bytes: number;
 }
 
 /* The stored compaction summary. `upto_message_id` is the cutoff — the
@@ -233,16 +251,46 @@ export interface PromptList {
   mine: Prompt[];
 }
 
-/* GET/PUT /api/settings. PUT takes the FULL shape (strict bools;
- * color_scheme must match ^[a-z][a-z0-9-]{0,31}$ → 422). Whether a scheme
+/* GET/PUT /api/settings. PUT takes the FULL shape (strict bools; each id
+ * must match ^[a-z][a-z0-9-]{0,31}$ → 422). Whether a scheme, font or size
  * id is one the client ships is the client's business: an unknown id falls
- * back to the default scheme client-side. GET returns defaults when no row
+ * back to the default client-side. GET returns defaults when no row
  * exists and does not create one. Since M3.5 there is no reasoning default
  * here (a default cannot mean the same thing across shapes): the PUT body
- * is exactly these two keys (M5.2 retired default_long_response), and one more is a 422 like any unknown key. */
+ * is exactly these four keys (M5.2 retired default_long_response), and one
+ * more is a 422 like any unknown key. */
 export interface UserSettings {
   color_scheme: string;
+  font: string;
+  text_size: string;
   default_streaming: boolean;
+}
+
+/* GET/PUT /api/admin/settings (M8.7, M8.8). `value` is what applies: the
+ * saved override or the env default, clamped to `ceiling` — what the
+ * container's memory allows (`clamped` says when). `memory` is that limit. */
+export type LimitKey = "max_upload_mb" | "pdf_max_pages";
+
+export interface AdminLimit {
+  value: number;
+  saved: number | null;
+  default: number;
+  floor: number;
+  ceiling: number;
+  source: "env" | "admin";
+  clamped: boolean;
+}
+
+export interface AdminLimits {
+  limits: Record<LimitKey, AdminLimit>;
+  memory: {
+    limit_bytes: number;
+    source: "cgroup" | "host" | "unknown";
+    /* M8.10: what sends may hold at once after the fixed envelope at the
+     * upload cap in force, and the most image bytes one send may carry. */
+    send_budget_bytes: number;
+    max_image_bytes: number;
+  };
 }
 
 /* Endpoint row as the admin API returns it: api_key is MASKED (last four
@@ -589,6 +637,29 @@ export interface ContextOverflowDetail {
   reserved: number;
 }
 
+/* The 422 body when a conversation's images exceed what one send may
+ * carry (M8.10): refused before anything is written, like the overflow. */
+export interface ImagesOverBudgetDetail {
+  error: "images_over_budget";
+  image_bytes: number;
+  max_image_bytes: number;
+}
+
+export function isImagesOverBudget(
+  cause: unknown,
+): cause is ApiError & { detail: ImagesOverBudgetDetail } {
+  if (!(cause instanceof ApiError) || cause.status !== 422) return false;
+  const detail = cause.detail;
+  if (typeof detail !== "object" || detail === null) return false;
+  const candidate = detail as Record<string, unknown>;
+  return (
+    candidate.error === "images_over_budget" &&
+    ["image_bytes", "max_image_bytes"].every(
+      (key) => typeof candidate[key] === "number" && Number.isFinite(candidate[key]),
+    )
+  );
+}
+
 /* A per-turn advisory from the send route (M3 audit fix set): something the
  * server changed about THIS turn without refusing it. `images_omitted`: the
  * pinned model lost vision, so the history's images were not sent. Shown as
@@ -745,6 +816,23 @@ export const api = {
      * unchanged, no_room — see CompactPlan); 422 {error: "context_overflow",
      * …} when even the summarization request would not fit. Nothing is
      * written on failure or cancel. */
+    /* M8.2 Undo: take the latest exchange back — the last user message and
+     * its reply — and get the message back as the server-synced draft, with
+     * its attachments (unlinked, re-sendable) in the upload's shape so the
+     * chips keep their accounting. The body names the exchange the reader
+     * confirmed; 409 {error: "stale"} when it is no longer the latest
+     * (another device sent meanwhile), 409 {error: "already_generating"}
+     * while a generation holds the conversation; 422 {error:
+     * "nothing_to_undo" | "behind_summary"}. */
+    undoLast: (
+      id: string,
+      expected: { user_id: string; reply_id: string | null },
+    ): Promise<{ draft: string | null; attachment_ids: string[]; attachments: UploadResult[] }> =>
+      request(`/api/conversations/${encodeURIComponent(id)}/undo`, {
+        method: "POST",
+        body: JSON.stringify(expected),
+      }),
+
     compact: (id: string): Promise<{ ok: true }> =>
       request(`/api/conversations/${encodeURIComponent(id)}/compact`, { method: "POST" }),
   },
@@ -800,6 +888,9 @@ export const api = {
       const type = response.headers?.get("content-type") ?? "";
       if (type.startsWith("image/")) {
         throw new ApiError(415, "This attachment is an image.", null);
+      }
+      if (type.startsWith("application/pdf")) {
+        throw new ApiError(415, "This attachment is a PDF.", null);
       }
       return await response.text();
     },
@@ -903,6 +994,16 @@ export const api = {
      * that overwrote every row's Custom edits and un-badged them all was the
      * wrong tool for a per-model verification page. */
     reasoningPresets: (): Promise<ReasoningPreset[]> => request("/api/admin/reasoning-presets"),
+
+    /* M8.7: the upload caps an admin may change at runtime. GET → the
+     * effective value, the env default and which is in force, per key; PUT
+     * takes any subset, null clearing an override (422 outside the bounds,
+     * which the server owns), and answers the same shape. */
+    limits: {
+      get: (): Promise<AdminLimits> => request("/api/admin/settings"),
+      put: (changes: Partial<Record<LimitKey, number | null>>): Promise<AdminLimits> =>
+        request("/api/admin/settings", { method: "PUT", body: JSON.stringify(changes) }),
+    },
 
     /* The configuration wizard (see WizardReport): runs on ANY listed model,
      * row or not (404 only for an unknown endpoint), on click only, and

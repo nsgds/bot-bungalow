@@ -21,6 +21,9 @@ class Settings:
     # tooling) still constructs; load_settings always passes both.
     max_upload_mb: int = 20
     max_image_dim: int = 2048
+    # M8.6/M8.7: the PDF page cap's default; bungalow.limits lets an admin
+    # override it (and max_upload_mb) at runtime.
+    pdf_max_pages: int = 20
     # Cap on every non-upload request body (security.BodyCapMiddleware).
     max_body_kb: int = 256
     # The opt-in proxy shared secret. None = off (today's header-mode
@@ -84,6 +87,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         # Per-attachment byte cap and the image downscale bound (max(w, h)).
         max_upload_mb=int(_value(source, "BUNGALOW_MAX_UPLOAD_MB", "20")),
         max_image_dim=int(_value(source, "BUNGALOW_MAX_IMAGE_DIM", "2048")),
+        pdf_max_pages=int(_value(source, "BUNGALOW_PDF_MAX_PAGES", "20")),
         max_body_kb=int(_value(source, "BUNGALOW_MAX_BODY_KB", "256")),
         # Set-but-empty is OFF, not "require an empty secret": compose's bare
         # pass-through hands the container "" whenever the host has none, and

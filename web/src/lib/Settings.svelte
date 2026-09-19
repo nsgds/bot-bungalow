@@ -12,7 +12,8 @@
   import { describeApiError, promptExcerpt, sortByName } from "./format";
   import PromptEditor from "./PromptEditor.svelte";
   import { plainLeftClick } from "./router";
-  import { currentScheme, SCHEME_GROUPS, SCHEMES } from "./theme";
+  import { currentFont, currentTextSize, FONTS, resolveFont, resolveTextSize, TEXT_SIZES } from "./text";
+  import { currentScheme, resolveScheme, SCHEME_GROUPS, SCHEMES } from "./theme";
   import { parseTimestamp } from "./time";
   import {
     currentSettings,
@@ -54,7 +55,11 @@
     }
     /* The server could not be asked: show what this device knows (the
      * scheme on screen, the toggle mirror). A save still tries. */
-    settings = togglesToSettings(loadToggles(), currentScheme());
+    settings = togglesToSettings(loadToggles(), {
+      color_scheme: currentScheme(),
+      font: currentFont(),
+      text_size: currentTextSize(),
+    });
     notice = "Could not load your settings from the server — showing this device's copy.";
   }
 
@@ -79,12 +84,28 @@
     }, 1500);
   }
 
-  const activeScheme = $derived(settings?.color_scheme ?? currentScheme());
+  /* A stored id this build no longer ships reads as the default it paints. */
+  const activeScheme = $derived(resolveScheme(settings?.color_scheme ?? currentScheme()));
 
   function pickScheme(id: string) {
     if (settings === null || settings.color_scheme === id) return;
     settings.color_scheme = id;
     void persist({ color_scheme: id });
+  }
+
+  const activeFont = $derived(resolveFont(settings?.font ?? currentFont()));
+  const activeSize = $derived(resolveTextSize(settings?.text_size ?? currentTextSize()));
+
+  function pickFont(id: string) {
+    if (settings === null || settings.font === id) return;
+    settings.font = id;
+    void persist({ font: id });
+  }
+
+  function pickSize(id: string) {
+    if (settings === null || settings.text_size === id) return;
+    settings.text_size = id;
+    void persist({ text_size: id });
   }
 
   /* Streaming only: reasoning has no user default since M3.5 — its level
@@ -198,6 +219,48 @@
             {/each}
         </div>
       {/each}
+    </section>
+
+    <section aria-labelledby="text-h">
+      <h2 id="text-h">Text</h2>
+      <!-- M8.5: the root font size scales every rem in the app; the body
+           face is a custom property. Each font sample is drawn in its own
+           face through the `.font-<id>` class fonts.css pairs with the
+           data-font rule — no inline style (the CSP forbids those). -->
+      <h3 class="group" id="size-group">Size</h3>
+      <div class="sizes" role="radiogroup" aria-labelledby="size-group">
+        {#each TEXT_SIZES as size (size.id)}
+          <button
+            type="button"
+            class="size-step"
+            class:selected={size.id === activeSize}
+            role="radio"
+            aria-checked={size.id === activeSize}
+            disabled={settings === null}
+            onclick={() => pickSize(size.id)}
+          >
+            <span class="size-sample size-{size.id}" aria-hidden="true">Aa</span>
+            <span>{size.label}</span>
+          </button>
+        {/each}
+      </div>
+      <h3 class="group" id="font-group">Font</h3>
+      <div class="fonts" role="radiogroup" aria-labelledby="font-group">
+        {#each FONTS as font (font.id)}
+          <button
+            type="button"
+            class="font font-{font.id}"
+            class:selected={font.id === activeFont}
+            role="radio"
+            aria-checked={font.id === activeFont}
+            disabled={settings === null}
+            onclick={() => pickFont(font.id)}
+          >
+            <span class="font-name">{font.label}</span>
+            <span class="font-sample" aria-hidden="true">The quick brown fox jumps over the lazy dog.</span>
+          </button>
+        {/each}
+      </div>
     </section>
 
     <section aria-labelledby="prompts-h">
@@ -373,6 +436,106 @@
     font: inherit;
     font-size: 0.8rem;
     cursor: pointer;
+  }
+
+  .sizes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+  }
+
+  /* `size-step`, not `size`: bw.css de-emphasises `.size` (a file-size
+   * label elsewhere). */
+  .size-step {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.25rem;
+    min-width: 5.2rem;
+    padding: 0.5rem 0.6rem;
+    background: var(--bg-elev);
+    color: var(--fg);
+    border: 2px solid var(--border);
+    border-radius: 10px;
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+  }
+
+  /* The sample shows the step itself: the same ratios fonts.css applies to
+   * the root. */
+  .size-sample {
+    font-size: 1.4rem;
+    line-height: 1;
+  }
+
+  .size-sample.size-s {
+    font-size: 1.225rem;
+  }
+
+  .size-sample.size-l {
+    font-size: 1.575rem;
+  }
+
+  .size-sample.size-xl {
+    font-size: 1.75rem;
+  }
+
+  .fonts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+    gap: 0.6rem;
+  }
+
+  .font {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.2rem;
+    padding: 0.5rem 0.7rem;
+    background: var(--bg-elev);
+    color: var(--fg);
+    border: 2px solid var(--border);
+    border-radius: 10px;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  /* The name in its own face too, like the sample. */
+  .font-name {
+    font-family: var(--font-body);
+    font-size: 0.8rem;
+    font-weight: 600;
+  }
+
+  .font-sample {
+    font-family: var(--font-body);
+    font-size: 1rem;
+    line-height: 1.35;
+  }
+
+  .size-step.selected,
+  .font.selected {
+    border-color: var(--accent);
+    background: var(--accent-tint);
+    color: var(--accent-text);
+  }
+
+  .size-step.selected,
+  .font.selected .font-name {
+    font-weight: 600;
+  }
+
+  .size-step:hover:not(:disabled),
+  .font:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .size-step:disabled,
+  .font:disabled {
+    cursor: default;
   }
 
   .swatch svg {

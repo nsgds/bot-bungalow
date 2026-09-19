@@ -4,6 +4,150 @@ Notable changes to Bot Bungalow. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] — 2026-09-19
+
+### Added
+
+- Sends are admitted against a memory budget — the container's memory
+  less what uploads, image decodes and PDF renders can need at once — each
+  weighed by the images and PDF pages its conversation carries. A send that
+  fits goes at once; a heavier one waits for earlier heavy sends to open
+  their responses, a matter of seconds, with a "Waiting to send" line
+  when the wait is noticeable; a lighter send may pass a waiting heavier
+  one, which becomes next after ten seconds. A conversation whose images
+  exceed what one send may carry is refused before anything is written,
+  with the sizes and a Compact action (compaction sends the images as notes
+  then, so it is always the way out), and shows the same notice on arrival.
+  Text-only conversations never wait. Compaction takes the same gate. A
+  cancel while waiting returns the text to the composer as a draft, on
+  every device. Headless: `422 images_over_budget {image_bytes,
+  max_image_bytes}`; the conversation detail's `context` carries the same
+  two numbers; the admin settings' `memory` carries `send_budget_bytes`
+  and `max_image_bytes`, and the Uploads section shows the figure.
+- Uploads are read one per user at a time within the app-wide four, and a
+  body that sends nothing for 30 seconds is dropped with a 408, so a
+  stalled upload cannot hold a read slot, and one user's uploads hold at
+  most one. The PDF renderer's CPU budget follows the page cap — 0.3
+  seconds per allowed page, at least 20, twice that on the clock — instead
+  of a flat minute: a 64-page document renders in under ten, and a file
+  built to burn CPU no longer pins a render slot for everyone.
+- A database written by a newer build is refused at startup, naming both
+  versions, instead of being read by code that misunderstands its rows.
+- While a reply has not started, the transcript says why. A send held at
+  the app's own gate shows "Waiting to send — another large message is
+  going out first." and the indicator reads "Waiting to send…" rather than
+  "Generating…". A request out for a few seconds with no first token shows
+  "Waiting for the model to start. This can take a while on a long
+  conversation, or when it's handling other requests." Either clears the
+  moment the reply begins. Headless: a `notice` event with code
+  `model_pending` beside the gate's `queued`, each with its own sentence.
+- The request body goes to the model piece by piece, and nothing keeps the
+  encoded images once it is sent: a send's memory cost is now about 1.7
+  times its stored image bytes for a few seconds, instead of several times
+  for the whole reply, and the process returns that memory to the system
+  afterwards.
+- **Uploads** on the admin page: the largest-file cap and the PDF page cap
+  are settings now. The environment still supplies the defaults; a saved
+  value applies to the next upload with no restart, and "Use default"
+  clears it. Headless: `GET`/`PUT /api/admin/settings` with
+  `max_upload_mb` and `pdf_max_pages`, null clearing an override; a new
+  `BUNGALOW_PDF_MAX_PAGES` variable (default 20) for the page cap's default.
+  How high each cap may go follows the container's memory, read from the
+  cgroup (with no limit of its own, a quarter of the host and never more
+  than 2 GB): a sixteenth of it for the largest upload, one page per 64 MB for
+  the page cap. A saved value above what a smaller container allows is
+  clamped in force and kept, so enlarging the container restores it; the
+  admin page shows the memory it read, each field's most, and any clamp.
+  The shipped compose memory limit is now 4 GB, with the swap limit set
+  equal to it. At most four upload bodies are read at once, and a container
+  whose memory leaves sends under 64 MB after the fixed costs logs a
+  warning at startup.
+- **PDF attachments** for vision-capable models: each page is rendered to
+  an image and sent as one, up to the page cap (20 by default), the fit
+  check charging each page as an image; the original is kept for download and never sent. In
+  the transcript a PDF is a card with a strip of its first pages that opens
+  a one-page viewer with arrows and a page readout; a click on the page
+  opens its image in a new tab. Rendering runs in a separate process under
+  memory and time limits. Headless: an upload answers the document with
+  `pages: [{id, page}]`, a send names the document id alone, and every
+  attachment row now carries `source_id` and `page`.
+- Settings gains a **Text** section: four text sizes that scale the whole
+  interface, and ten faces — the system sans and serif plus eight bundled
+  Open Font License families (Inter, Lexend, Source Serif, Mali, Delius,
+  Playwrite, Marck Script, JetBrains Mono). Code always uses JetBrains
+  Mono. A chat page downloads only the face in use (the Settings page
+  fetches all, for its samples); a reload paints the choice before the app
+  runs. Headless: `PUT /api/settings` now takes `font` and
+  `text_size` beside `color_scheme` and `default_streaming` (all four
+  required).
+- TeX math renders as native MathML: `$…$` and `\(…\)` inline, `$$…$$`
+  and `\[…\]` as display blocks, in replies, reasoning traces and
+  rendered markdown attachments. A single dollar counts as math only under
+  pandoc's rule — and never when the closer is glued to a letter — so
+  prices and `$HOME/$PATH` stay prose. The renderer loads the first time a
+  message holds a possible opener and the math font when the first formula
+  is drawn; a page without either loads neither; if the renderer fails to
+  load, formulas stay as written with a reload hint.
+- A `.md` or `.markdown` attachment opens rendered in the viewer, with a
+  Rendered/Source switch above the text. Other text files show as plain
+  text as before.
+- **Undo**, beside Copy on the latest reply: removes the reply and returns
+  your message to the composer with its attachments, so it can be rephrased
+  or re-sent under different settings. Asks first; the latest exchange only,
+  and never one already folded into a compaction summary. Headless:
+  `POST /api/conversations/{id}/undo` → `{draft, attachment_ids, attachments}`.
+
+### Security
+
+- The markdown sanitiser keeps `class` only inside MathML and on the
+  renderer's own markers, caps MathML sizes at 20 em as actually rendered
+  — lengths, `mathsize` and script levels compound through nesting, and
+  the cap follows the compounding — and every formula bounds its own
+  positioned descendants, so model HTML cannot use the math stylesheet to
+  paint over the transcript, draw a rule taller than the page, or grow a
+  box to thousands of pixels. A wide inline formula scrolls inside its
+  message instead of widening the transcript.
+- While a reply streams, a block that has not closed yet is re-rendered
+  on every delta; past 16,000 characters, or once a render takes longer
+  than a frame or two, it is shown as text until it closes; and text with
+  thousands of emphasis or link markers outside code is shown as written
+  on every path, since the markdown parser is quadratic in them.
+- The markdown sanitiser now drops `<details>` and `<summary>` (their text
+  stays and renders): a collapsed block inside a code fence could put text
+  on the clipboard that the fence never showed, the same channel the
+  `hidden` attribute was removed for.
+
+### Fixed
+
+- The wait line shown while a send is held clears the moment the reply
+  starts, instead of staying on the turn for the rest of the session.
+- The PDF viewer keeps its size on a wide screen when a landscape page
+  follows a portrait one, so the arrows stay where they were and a second
+  click no longer lands on the backdrop and closes it.
+- At 320 px with the largest text size, a dialog's title no longer
+  collapses to a few letters: the actions wrap under it.
+- A boxed formula in a display block draws its frame around the formula,
+  not across the whole line.
+- On the admin Uploads section, Save writes only the values you edited: a
+  cap the container's memory has clamped keeps its saved value on file (and
+  comes back when the container grows) unless you type a new one, and a
+  Save with nothing edited says so without a stale "Saved" beside it.
+- A PDF page sent without its document is refused instead of leaving the
+  document behind for the cleanup and an Undo with nothing to return.
+- A conversation fetched at the exact moment a compaction finished could
+  report it as not running while still showing the summary as missing;
+  the detail now checks the running state before reading the rows.
+- When a reply lands, the view no longer jumps to the bottom if you had
+  scrolled up, and a Reasoning section you opened stays open. The pinned
+  follow now changes only on your own scrolling: a wheel tick or a short
+  flick detaches it the moment it happens (a phone's flick used to lose the
+  race to the next chunk, which pulled the view back), and scrolling back to
+  the bottom re-attaches it; the follow itself reacts to visible growth
+  only, and a layout change such as the composer shrinking no longer counts
+  as you scrolling.
+- With Streaming off, coming back to a conversation while its reply is still
+  generating keeps the two-chunk presentation instead of streaming the text.
+
 ## [0.2.1] — 2026-09-12
 
 The context-length measurement reworked around the standard API alone,

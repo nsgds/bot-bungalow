@@ -410,10 +410,7 @@
     background: var(--bg);
     color: var(--fg);
     color-scheme: var(--scheme);
-    font-family:
-      system-ui,
-      -apple-system,
-      sans-serif;
+    font-family: var(--font-body);
   }
 
   .app {

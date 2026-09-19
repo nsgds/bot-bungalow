@@ -121,5 +121,20 @@ async def _apply_migrations(path: Path, migrations_dir: Path) -> None:
             except BaseException:
                 await db.rollback()
                 raise
+        # M8.11: a file stamped by a NEWER build is refused, not opened —
+        # older code reading newer rows does the wrong thing silently (a
+        # document row became a text block once). Run the build that wrote
+        # it, or restore the snapshot taken before it migrated.
+        cursor = await db.execute("PRAGMA user_version")
+        row = await cursor.fetchone()
+        version = int(row[0]) if row else 0
+        newest = max(
+            (int(f.name.split("_", 1)[0]) for f in migrations_dir.glob("[0-9]*.sql")), default=0
+        )
+        if version > newest:
+            raise RuntimeError(
+                f"database schema {version} is newer than this build's {newest}:"
+                " run the build that wrote it, or restore the snapshot taken before it migrated"
+            )
     finally:
         await db.close()
