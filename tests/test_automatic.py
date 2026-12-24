@@ -34,7 +34,7 @@ from automatic_fixtures import (
     running_in,
     turn_rows,
 )
-from conftest import app_with, as_admin, as_user
+from conftest import app_with, as_admin, as_user, seed_model
 from fastapi import FastAPI
 from test_answering import ask
 from test_files_upload import execute, new_project, query
@@ -1480,3 +1480,52 @@ async def test_a_nested_question_dismissed_still_lets_the_outer_one_be_answered(
     assert found[outer["id"]]["state"] == "answered"
     reply = next(p for p in found.values() if p["kind"] == "answer")
     assert (reply["text"], reply["state"]) == ("Without Critic: yes.", "read")
+
+
+async def test_a_question_to_a_chat_whose_endpoint_was_removed(
+    automatic: App, fake_openai: RoutedFake
+) -> None:
+    """M16: asking a chat whose endpoint was removed is refused like a
+    disabled model; a question already waiting when it is removed fails as
+    unavailable when it falls due, with no request in its name."""
+    app, client = automatic
+    (planner,) = await garden(app, client, "Planner")
+    fake_openai.models.append("far-model")
+    await seed_model(app, endpoint_id="ep-far", model="far-model", context_length=65536)
+    rows = await query(app, "SELECT project_id FROM conversations WHERE id = ?", planner)
+    project_id = rows[0][0]
+    created = await client.post(
+        "/api/conversations",
+        json={
+            "endpoint_id": "ep-far",
+            "model": "far-model",
+            "project_id": project_id,
+            "title": "Far",
+        },
+        headers=ALICE,
+    )
+    assert created.status_code == 201, created.text
+    far = created.json()["id"]
+    stopped = await client.post(f"/api/projects/{project_id}/automatic/stop", headers=ALICE)
+    assert stopped.status_code == 200, stopped.text
+    asked = await ask(client, fake_openai, planner, "#2", "Up?")
+    removed = await client.delete(
+        "/api/admin/endpoints/ep-far", headers=as_admin() | {"Content-Type": "application/json"}
+    )
+    assert removed.status_code == 204
+    fake_openai.route(FAILED, ["Without Far, then."])
+    resumed = await client.post(f"/api/projects/{project_id}/automatic/resume", headers=ALICE)
+    assert resumed.status_code == 200, resumed.text
+    await quiet(app)
+    request, notice = await pieces(app)
+    assert (request["id"], request["hold"]) == (asked["id"], "failed:model_unavailable")
+    assert notice["reason"] == "failed:model_unavailable"
+    assert not any(b.get("model") == "far-model" for b in bodies(fake_openai))
+    assert await turn_rows(app, far) == []
+
+    response = await pass_note(
+        client, fake_openai, planner, "#2", "Again?", content="ask again", wants_reply=True
+    )
+    tool = next(m for m in response.json()["step_messages"] if m["role"] == "tool")
+    assert tool["sent"] is None
+    assert tool["tool_summary"] == "Not sent: Far's model isn't available"

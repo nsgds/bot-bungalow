@@ -112,8 +112,10 @@ Taking a turn back (Stop, every early end but the change limit's, Undo,
 the sweeps, a chat's delete of an unfinished turn) takes its file changes
 back with it
 (``filestore.revert_turn``); the terminals and Undo say what that did
-(``files``). Later requests replay a committed write's content as a short
-stand-in (``toolloop.replayed_call``); the stored row keeps it whole.
+(``files``). Later requests of the same reply replay a committed write's
+content as sent, up to ``toolloop.WRITE_REPLAY_CAP`` characters; later
+replies, and a longer one, as a short stand-in (``toolloop.replayed_call``);
+the stored row keeps it whole.
 
 Mail (``bungalow.mail``): where the writes are offered, so are
 ``list_chats`` and ``send_message``. A send is stored ``pending`` in its
@@ -150,25 +152,32 @@ whether automatic work waits for it (``automatic``).
 
 
 import asyncio
+import contextlib
+import dataclasses
 import functools
 import hashlib
 import json
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
 
 import aiosqlite
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
 from bungalow import (
     attachments,
+    codec,
     compaction,
     copies,
     deletion,
+    diskfull,
     filestore,
+    fork,
+    keyring,
+    limits,
     mail,
     modes,
     reasoning,
@@ -182,7 +191,7 @@ from bungalow import (
 from bungalow import scheduler as scheduler_module
 from bungalow.availability import check_availability
 from bungalow.db import DbConnection, connect, db_path
-from bungalow.feed import feed
+from bungalow.feed import PING_S, feed, holder_for
 from bungalow.identity import CurrentUser, Identity
 from bungalow.log import logger
 from bungalow.routes.prompts import PromptIn
@@ -243,6 +252,14 @@ class ConversationCreate(BaseModel):
     title: str | None = None
     # The owner's project the chat is created in; None = a Simple chat.
     project_id: str | None = None
+    # The first message, kept as the draft until its send takes it, so a page
+    # lost in between loses nothing. One too long for a draft is left out.
+    draft: str | None = None
+
+    @field_validator("draft")
+    @classmethod
+    def _draft_bounds(cls, value: str | None) -> str | None:
+        return value if value and len(value) <= DRAFT_MAX_CHARS else None
 
     @field_validator("title")
     @classmethod
@@ -288,6 +305,9 @@ class MessageSend(BaseModel):
     # The client's last-saved draft: a stored draft equal to it is this
     # send's own autosave and clears (``turns.unclaimed_draft``).
     draft_seen: StrictStr | None = Field(default=None, max_length=DRAFT_MAX_CHARS)
+    # Answer and Send now: what is typed in the composer stays there, so the
+    # stored draft is never this send's own.
+    keep_draft: StrictBool = False
 
 
 class CompactIn(BaseModel):
@@ -319,6 +339,9 @@ class ComposerPrefs(BaseModel):
 class DraftUpdate(BaseModel):
     draft: str | None = None
     composer_prefs: ComposerPrefs | None = None
+    # The client's last-saved draft ("" = none): a stored draft that is
+    # neither this nor the new one is another device's, and is not written over.
+    seen: StrictStr | None = Field(default=None, max_length=DRAFT_MAX_CHARS)
 
     @field_validator("draft")
     @classmethod
@@ -364,7 +387,7 @@ def _message_out(
     and ``proposal_duplicate``, true on a write answered as proposed already
     (its proposal null). Every row carries ``turn_end`` (how a kept turn
     ended, on its last row; else null); an assistant row ``finish_reason``
-    (``length`` or ``content_filter``; null for a normal end)."""
+    (``length``, ``content_filter`` or ``cut``; null for a normal end)."""
     out = {
         "id": row["id"],
         "role": row["role"],
@@ -384,7 +407,10 @@ def _message_out(
         "tool_status": _row_field(row, "tool_status"),
         "tool_summary": _row_field(row, "tool_summary"),
         "turn_end": _row_field(row, "turn_end"),
+        "copied": bool(_row_field(row, "copied_from")),
     }
+    if _row_field(row, "copied_model") is not None:
+        out["copied_model"] = row["copied_model"]
     if row["role"] == "assistant":
         out["finish_reason"] = _row_field(row, "finish_reason")
     if row["role"] == "tool":
@@ -411,10 +437,13 @@ def _message_out(
 
 def _dropped_of(outcome: Mapping[str, Any] | None) -> dict[str, Any]:
     """A terminal's rollback fields, for the buffered response: the
-    ``dropped_attachments``, and what taking the reply back did to its files
-    (``files``) or that it couldn't (``files_pending``)."""
+    ``attachments`` handed back, the ``dropped_attachments``, and what taking
+    the reply back did to its files (``files``) or that it couldn't
+    (``files_pending``)."""
     outcome = outcome or {}
     out: dict[str, Any] = {}
+    if outcome.get("attachments"):
+        out["attachments"] = outcome["attachments"]
     if outcome.get("dropped_attachments"):
         out["dropped_attachments"] = outcome["dropped_attachments"]
     if outcome.get("files"):
@@ -429,14 +458,11 @@ def _in_flight(conversation_id: str) -> bool:
     return generation is not None and not generation.done
 
 
-def _holder_for(holder: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Whom an automatic reply is for, as the detail, the feed and the
-    refusals name it: ``{id, number, title, kind}`` (``kind``: its work,
-    ``answering`` | ``continuing``), or None."""
-    holder = holder or {}
-    if holder.get("for") is None:
-        return None
-    return {**holder["for"], "kind": holder.get("kind")}
+def _holder_for(generation: Generation) -> dict[str, Any] | None:
+    """``feed.holder_for``, titled only where this request may read titles."""
+    project_id = generation.project_id
+    titled = not codec.is_encrypted(project_id) or keyring.has_key(project_id or "")
+    return holder_for(generation.holder, titled=titled)
 
 
 def _held_by(generation: Generation) -> HTTPException:
@@ -450,11 +476,20 @@ def _held_by(generation: Generation) -> HTTPException:
             detail={
                 "error": "automatic_busy",
                 "generation_id": generation.id,
-                "for": _holder_for(generation.holder),
+                "for": _holder_for(generation),
                 "work": (generation.holder or {}).get("kind"),
             },
         )
     return HTTPException(status_code=409, detail={"error": "already_generating"})
+
+
+def _already_sent(conversation_id: str, send_id: str | None) -> None:
+    """409 ``already_sent`` for a send this process has seen: a browser
+    repeats a POST whose connection dropped, and a person's own retry has an
+    id of its own."""
+    state = hub.send_state(conversation_id, send_id)
+    if state is not None:
+        raise HTTPException(status_code=409, detail={"error": "already_sent", "state": state})
 
 
 async def _claim_preflight(conversation_id: str, send_id: str | None = None) -> Preflight:
@@ -465,6 +500,7 @@ async def _claim_preflight(conversation_id: str, send_id: str | None = None) -> 
     step, after the last await, and the registration stops every automatic
     pre-flight here (``hub.begin_user_preflight``), so no automatic turn can
     start between this check and the person's own ``hub.start``."""
+    _already_sent(conversation_id, send_id)
     if _in_flight(conversation_id):
         await hub.preempt(conversation_id)
     generation = hub.get(conversation_id)
@@ -517,7 +553,7 @@ async def _compaction_plan(
     picture_tokens = attachments.picture_cost(settings_row)
     common: dict[str, Any] = {
         "vision": bool(settings_row["vision"]),
-        "system_prompt": conversation["system_prompt"],
+        "system_prompt": fork.system_prompt(conversation),
         "resend_reasoning": config.resend_reasoning,
         "summary": summary,
         "estimate_only": True,
@@ -563,7 +599,7 @@ async def _compaction_plan(
     # The result ceiling's system part is the PROMPT alone: the new summary
     # REPLACES the old block, so counting the old one would understate every
     # recompaction's budget.
-    prompt_only = compaction.system_content(conversation["system_prompt"], None)
+    prompt_only = compaction.system_content(fork.system_prompt(conversation), None)
     system_tokens = reckoned + (
         upstream.est_prompt_tokens([{"role": "system", "content": prompt_only}])
         if prompt_only is not None
@@ -656,12 +692,68 @@ def _kept_rows(
     return kept
 
 
-async def _sse_frames(generation: Generation) -> AsyncIterator[str]:
+def _stream_guard(project_id: str | None) -> Callable[[], bool] | None:
+    """An encrypted project's stream: 423 now without this browser's unlock,
+    and a check that ends the stream once that unlock is gone (Lock, expiry);
+    the reply itself goes on."""
+    if not codec.is_encrypted(project_id):
+        return None
+    assert project_id is not None
+    keyring.key_for(project_id)
+    return keyring.still_unlocked(project_id)
+
+
+async def _sse_frames(
+    generation: Generation, start: int = 0, unlocked: Callable[[], bool] | None = None
+) -> AsyncIterator[str]:
     # data: is the payload the client parses; event: mirrors its type for
-    # anything speaking native EventSource. json.dumps never emits newlines,
-    # so one data: line per frame holds.
-    async for event in generation.subscribe():
-        yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+    # anything speaking native EventSource; id: is the generation and the
+    # event's index, which a reattach names to resume after it. json.dumps
+    # never emits newlines, so one data: line per frame holds.
+    # A quiet stream says so every PING_S: a page that hears nothing for longer
+    # knows its connection is gone, which a phone or a proxy never tells it.
+    # The first ping, at once, says that this server does.
+    index = start
+    events = generation.subscribe(start)
+
+    async def upcoming() -> dict[str, Any] | None:
+        return await anext(events, None)
+
+    waiting = asyncio.create_task(upcoming())
+    try:
+        yield ": ping\n\n"
+        while True:
+            quiet = not (await asyncio.wait({waiting}, timeout=PING_S))[0]
+            if unlocked is not None and not unlocked():
+                return
+            if quiet:
+                yield ": ping\n\n"
+                continue
+            event = waiting.result()
+            if event is None:
+                return
+            frame = f"id: {generation.id}:{index}\nevent: {event['type']}\n"
+            yield f"{frame}data: {json.dumps(event)}\n\n"
+            index += 1
+            waiting = asyncio.create_task(upcoming())
+    finally:
+        waiting.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await waiting
+        await events.aclose()
+
+
+def resume_start(generation: Generation, after: str | None) -> int:
+    """Where a reattach naming ``after`` (an SSE id, ``<generation>:<index>``)
+    picks up: the event after it, when it names this generation and an event
+    it has buffered; otherwise the start, as for a client that names none."""
+    if after is None:
+        return 0
+    generation_id, _, index = after.partition(":")
+    if generation_id != generation.id or not (index.isascii() and index.isdecimal()):
+        return 0
+    following = int(index) + 1
+    return following if following <= len(generation.events) else 0
 
 
 async def _sse_single(event: dict[str, Any]) -> AsyncIterator[str]:
@@ -691,6 +783,8 @@ async def usable_conversation(
     conversation_id: str,
     identity: Identity,
     db: aiosqlite.Connection,
+    *,
+    keyless: bool = False,
 ) -> aiosqlite.Row:
     """``owned_conversation``, then Project Mode: a project chat is 403
     ``project_mode_off`` while it is off. Ownership first, so another user's
@@ -698,6 +792,8 @@ async def usable_conversation(
     row = await owned_conversation(conversation_id, identity, db)
     if row["project_id"] is not None and not await modes.project_on(db):
         raise modes.refusal()
+    if not keyless and codec.is_encrypted(row["project_id"]):
+        keyring.key_for(row["project_id"])
     return row
 
 
@@ -780,25 +876,366 @@ async def create_conversation(
     }
     await db.execute(
         "INSERT INTO conversations (id, user_uid, endpoint_id, model, title, title_origin,"
-        " system_prompt, system_prompt_name, project_id, project_number, created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " system_prompt, system_prompt_name, project_id, project_number, draft, created_at,"
+        " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             conversation["id"],
             identity.uid,
             conversation["endpoint_id"],
             conversation["model"],
-            conversation["title"],
+            codec.seal(body.project_id, conversation["title"]),
             "user" if body.title else "auto",
-            prompt.body if prompt is not None else None,
-            conversation["system_prompt_name"],
+            codec.seal(body.project_id, prompt.body if prompt is not None else None),
+            codec.seal(body.project_id, conversation["system_prompt_name"]),
             body.project_id,
             number,
+            codec.seal(body.project_id, body.draft),
             now,
             now,
         ),
     )
     await db.commit()
     return _conversation_out(conversation)
+
+
+class ForkCreate(BaseModel):
+    at_message_id: str
+    endpoint_id: str
+    model: str
+    # None or blank: the source's title with " (fork)".
+    title: str | None = None
+    # Too long for the target as a whole: start from the newest turns that fit.
+    leave_out_oldest: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def _title_bounds(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if len(value) > TITLE_MAX_CHARS:
+            raise ValueError(f"title must be at most {TITLE_MAX_CHARS} characters")
+        return value or None
+
+
+FORK_SUFFIX = " (fork)"
+
+
+def _fork_title(title: str) -> str:
+    room = TITLE_MAX_CHARS - len(FORK_SUFFIX)
+    base = title if len(title) <= room else title[: room - 1].rstrip() + "…"
+    return base + FORK_SUFFIX
+
+
+def _fork_refusal(refused: fork.ForkRefused) -> HTTPException:
+    return HTTPException(
+        status_code=refused.status, detail={"error": refused.code, "message": refused.message}
+    )
+
+
+async def _fork_fit(
+    db: aiosqlite.Connection,
+    fork_id: str,
+    settings_row: aiosqlite.Row,
+    endpoint_row: aiosqlite.Row,
+    data_dir: Path,
+    *,
+    draft: str,
+    source_summary: str | None,
+    source_number: int | None,
+    source_title: str,
+) -> dict[str, Any]:
+    """Whether the fork, as inserted (uncommitted), could send its first
+    turn on the target: the meter's reckoning (``_context_out``, the send
+    gate's arithmetic) plus the draft. When it can't, the earliest seam
+    that leaves out its oldest turns and fits (fit only grows with the seam,
+    so bisected), never one that leaves out the last turn."""
+    async with db.execute("SELECT * FROM conversations WHERE id = ?", (fork_id,)) as cursor:
+        conversation = dict(await cursor.fetchone())
+    async with db.execute(
+        f"SELECT {_METER_COLUMNS} FROM messages WHERE conversation_id = ?"
+        " ORDER BY created_at, rowid",
+        (fork_id,),
+    ) as cursor:
+        rows = await cursor.fetchall()
+    usage = bool(endpoint_row["send_include_usage"])
+    draft_tokens = (
+        upstream.est_prompt_tokens([{"role": "user", "content": draft}]) if draft else 0
+    )
+    room = int(settings_row["context_length"]) - _reserved(settings_row)
+
+    async def size(conv: Mapping[str, Any], summary: tuple[str, str] | None) -> int:
+        context = await _context_out(db, conv, settings_row, rows, summary, data_dir, usage=usage)
+        return int(context["measured"] or 0) + int(context["added_estimate"]) + draft_tokens
+
+    summary = _active_summary(conversation, rows)
+    estimate = await size(conversation, summary)
+    out: dict[str, Any] = {
+        "fits": estimate <= room,
+        "estimate": estimate,
+        "room": room,
+        "context_length": int(settings_row["context_length"]),
+        "reserved": _reserved(settings_row),
+        "leave_out": None,
+    }
+    if out["fits"]:
+        return out
+    turns = fork.group_turns(rows)
+    first = 0
+    if summary is not None:
+        first = next(
+            (i + 1 for i, turn in enumerate(turns) if any(r["id"] == summary[1] for r in turn)), 0
+        )
+    seamed = {**conversation, "summary_created_at": _now()}
+
+    def candidate(index: int) -> tuple[str, str]:
+        text = fork.left_out_summary(
+            source_summary, index - first + 1, source_number, source_title
+        )
+        return text, str(turns[index][-1]["id"])
+
+    low, high = first, len(turns) - 2
+    best: tuple[int, int] | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        reckoned = await size(seamed, candidate(middle))
+        if reckoned <= room:
+            best = (middle, reckoned)
+            high = middle - 1
+        else:
+            low = middle + 1
+    if best is not None:
+        index, reckoned = best
+        text, cutoff = candidate(index)
+        out["leave_out"] = {
+            "left_out": index - first + 1,
+            "kept": len(turns) - index - 1,
+            "estimate": reckoned,
+            "summary": text,
+            "cutoff_id": cutoff,
+        }
+    return out
+
+
+@router.post("/conversations/{conversation_id}/fork")
+async def fork_conversation(
+    conversation_id: str,
+    body: ForkCreate,
+    request: Request,
+    identity: CurrentUser,
+    db: DbConnection,
+    check: bool = False,
+) -> JSONResponse:
+    """M18: a new chat holding copies of this chat's whole turns up to
+    ``at_message_id`` (through its turn; before it, with its text as the
+    draft, when it is a person's message), on ``(endpoint_id, model)`` —
+    any enabled model; changing model is only ever done this way. Same
+    project, the next chat number, the source untouched (``fork``).
+
+    ``check``: a dry run — the same copy and reckoning in a transaction
+    rolled back, no file made, 200 with the fit (``fits``, ``estimate``,
+    ``room``, ``leave_out``: the seam that would fit, or null) and the
+    dialog's notices. Otherwise 201 with the new chat, or 422 ``too_long``
+    (with the numbers and ``can_leave_out``) when it can't send its first
+    turn and ``leave_out_oldest`` wasn't asked or can't help; 409
+    ``unfinished`` / ``changed``; 422 ``bad_point`` / ``model_unavailable``;
+    507 ``low_disk``."""
+    source = await usable_conversation(conversation_id, identity, db)
+    async with db.execute(
+        "SELECT ms.* FROM model_settings ms JOIN endpoints e ON e.id = ms.endpoint_id"
+        " WHERE ms.endpoint_id = ? AND ms.model = ? AND ms.enabled = 1 AND e.removed_at IS NULL",
+        (body.endpoint_id, body.model),
+    ) as cursor:
+        settings_row = await cursor.fetchone()
+    async with db.execute(
+        "SELECT * FROM endpoints WHERE id = ? AND removed_at IS NULL", (body.endpoint_id,)
+    ) as cursor:
+        endpoint_row = await cursor.fetchone()
+    if settings_row is None or endpoint_row is None:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "model_unavailable", "message": "That model isn't available"},
+        )
+    same_model = (source["endpoint_id"], source["model"]) == (body.endpoint_id, body.model)
+    try:
+        point = fork.resolve(await fork.source_rows(db, source["id"]), body.at_message_id)
+    except fork.ForkRefused as refused:
+        raise _fork_refusal(refused) from None
+    if point.draft:
+        async with db.execute(
+            "SELECT COUNT(*) FROM attachments WHERE message_id = ?", (body.at_message_id,)
+        ) as cursor:
+            point.draft_attachments = int((await cursor.fetchone())[0])
+    copied_ids = [row["id"] for row in point.rows]
+    planned = await fork.plan_links(db, identity.uid, copied_ids)
+    data_dir = request.app.state.settings.data_dir
+    made: list[str] = []
+    if not check:
+        stored = sum(int(row["size"] or 0) for row, _, path in planned if path)
+        caps = await limits.in_force(db, request.app.state.settings)
+        if stored and not filestore.disk_ok(
+            data_dir,
+            request.app.state.store_uploads,
+            caps["min_free_disk_mb"] * filestore.MIB,
+            extra=stored,
+        ):
+            raise HTTPException(
+                status_code=507,
+                detail={"error": "low_disk", "message": filestore.LOW_DISK_MESSAGE},
+            )
+        made = await asyncio.to_thread(fork.make_links, data_dir, planned)
+    committed = False
+    try:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            again = fork.resolve(await fork.source_rows(db, source["id"]), body.at_message_id)
+            if [row["id"] for row in again.rows] != copied_ids:
+                raise fork.ForkRefused(409, "changed", "The chat changed meanwhile; try again")
+            marks = ",".join("?" * len(copied_ids))
+            linked: set[str] = set()
+            if copied_ids:
+                async with db.execute(
+                    f"SELECT id FROM attachments WHERE message_id IN ({marks})", copied_ids
+                ) as cursor:
+                    linked = {row["id"] for row in await cursor.fetchall()}
+            if linked != {row["id"] for row, _, _ in planned}:
+                raise fork.ForkRefused(409, "changed", "The chat changed meanwhile; try again")
+            number: int | None = None
+            if source["project_id"] is not None:
+                async with db.execute(
+                    "UPDATE projects SET next_chat_number = next_chat_number + 1"
+                    " WHERE id = ? AND owner_uid = ? RETURNING next_chat_number - 1 AS number",
+                    (source["project_id"], identity.uid),
+                ) as cursor:
+                    numbered = await cursor.fetchone()
+                if numbered is None:
+                    raise fork.ForkRefused(404, "project_not_found", "project not found")
+                number = int(numbered["number"])
+            start_ids = [str(row["turn_id"]) for row in point.rows if row["turn_id"] == row["id"]]
+            open_sent, open_received = await mail.fork_open_mail(db, source["id"], start_ids)
+            if any(row["copied_from"] for row in point.rows):
+                open_sent = open_sent or bool(source["fork_note_sent"])
+                open_received = open_received or bool(source["fork_note_received"])
+            now = _now()
+            conversation = {
+                "id": uuid4().hex,
+                "endpoint_id": body.endpoint_id,
+                "model": body.model,
+                "title": body.title or _fork_title(str(source["title"])),
+                "created_at": now,
+                "updated_at": now,
+                "draft": point.draft[:DRAFT_MAX_CHARS],
+                "summary": None,
+                "summary_upto_message_id": None,
+                "summary_created_at": None,
+                "title_origin": "user",
+                "project_number": number,
+                "forked_from": source["id"],
+                "forked_from_number": source["project_number"],
+                "forked_from_title": source["title"],
+                "forked_at": now,
+                "fork_note_sent": int(open_sent),
+                "fork_note_received": int(open_received),
+            }
+            copied = await fork.copy(
+                db, source, point, planned, conversation, same_model=same_model
+            )
+            applied = _active_summary(source, point.rows)
+            source_summary: str | None = None
+            if applied is not None and applied[1] in copied.row_map:
+                source_summary = applied[0]
+                await db.execute(
+                    "UPDATE conversations SET summary = ?, summary_upto_message_id = ?,"
+                    " summary_created_at = ? WHERE id = ?",
+                    (
+                        codec.seal(source["project_id"], applied[0]),
+                        copied.row_map[applied[1]],
+                        source["summary_created_at"],
+                        copied.fork_id,
+                    ),
+                )
+            fit = await _fork_fit(
+                db,
+                copied.fork_id,
+                settings_row,
+                endpoint_row,
+                data_dir,
+                draft=conversation["draft"],
+                source_summary=source_summary,
+                source_number=source["project_number"],
+                source_title=str(source["title"]),
+            )
+            leave_out = fit["leave_out"]
+            if check:
+                await db.rollback()
+                return JSONResponse(
+                    {
+                        **{k: v for k, v in fit.items() if k != "leave_out"},
+                        "leave_out": (
+                            {k: leave_out[k] for k in ("left_out", "kept", "estimate")}
+                            if leave_out
+                            else None
+                        ),
+                        "copied_turns": len(point.turns),
+                        "draft_attachments": point.draft_attachments,
+                        "other_endpoint": (
+                            None
+                            if body.endpoint_id == source["endpoint_id"]
+                            else {"id": endpoint_row["id"], "name": endpoint_row["name"]}
+                        ),
+                        "replays_reasoning": bool(
+                            not same_model
+                            and point.rows
+                            and reasoning.config_from_row(settings_row).resend_reasoning
+                        ),
+                    }
+                )
+            if not fit["fits"]:
+                if leave_out is None or not body.leave_out_oldest:
+                    raise fork.ForkRefused(422, "too_long", "Too long for that model")
+                await db.execute(
+                    "UPDATE conversations SET summary = ?, summary_upto_message_id = ?,"
+                    " summary_created_at = ? WHERE id = ?",
+                    (
+                        codec.seal(source["project_id"], leave_out["summary"]),
+                        leave_out["cutoff_id"],
+                        _now(),
+                        copied.fork_id,
+                    ),
+                )
+            await db.commit()
+            committed = True
+        except BaseException:
+            if db.in_transaction:
+                await db.rollback()
+            raise
+    except fork.ForkRefused as refused:
+        if refused.code == "too_long":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "too_long",
+                    "message": refused.message,
+                    **{k: fit[k] for k in ("estimate", "room", "context_length", "reserved")},
+                    "can_leave_out": fit["leave_out"] is not None,
+                },
+            ) from None
+        raise _fork_refusal(refused) from None
+    finally:
+        if not committed and made:
+            await asyncio.to_thread(attachments.delete_files, data_dir, made)
+    logger.info(
+        "fork: %s -> %s rows=%d attachments=%d mail=%d model_changed=%s",
+        source["id"],
+        copied.fork_id,
+        len(copied.row_map),
+        copied.attachments,
+        copied.mail,
+        not same_model,
+    )
+    async with db.execute("SELECT * FROM conversations WHERE id = ?", (copied.fork_id,)) as cursor:
+        row = await cursor.fetchone()
+    return JSONResponse(_conversation_out(row), status_code=201)
 
 
 @router.get("/conversations/{conversation_id}")
@@ -962,7 +1399,13 @@ async def get_conversation(
         )
         for row in message_rows
     ]
-    out["relayed_context"] = await mail.relayed_context(db, conversation_id)
+    held = hub.get(conversation_id)
+    out["relayed_context"] = await mail.relayed_context(
+        db,
+        conversation_id,
+        excluding=held.turn_id if held is not None and not held.done else None,
+    )
+    out["forked_from"] = await _forked_from(db, identity.uid, conversation)
     out["waiting_mail"] = [mail.wire(piece) for piece in await mail.waiting(db, conversation_id)]
     # A request dismissed here stays in view, marked, until the next message.
     latest = turns.last_turn(message_rows)
@@ -974,6 +1417,7 @@ async def get_conversation(
     out["picture_tokens"] = attachments.picture_cost(settings_row)
     out["system_prompt"] = conversation["system_prompt"]
     out["draft"] = conversation["draft"]
+    out["draft_max_chars"] = DRAFT_MAX_CHARS
     prefs = _parse_prefs(conversation["composer_prefs"])
     out["composer_prefs"] = prefs
     if settings_row is not None:
@@ -1045,18 +1489,20 @@ async def get_conversation(
             "id": conversation["project_id"],
             "name": project_row["name"] if project_row is not None else "",
             "number": conversation["project_number"],
+            "encrypted": codec.is_encrypted(conversation["project_id"]),
         }
     out["generating"] = in_flight
     out["generating_kind"] = None
     out["generating_for"] = None
     out["generation_id"] = None
+    out["sending"] = hub.user_preflight(conversation_id)
     if generation is not None and in_flight:
         automatic = generation.origin == AUTO
         out["generating_kind"] = "automatic" if automatic else generation.kind
         out["generation_id"] = generation.id
         out["generating_since"] = generation.started_at.isoformat()
         if automatic:
-            out["generating_for"] = _holder_for(generation.holder)
+            out["generating_for"] = _holder_for(generation)
     scheduler = getattr(request.app.state, "scheduler", None)
     waiting = scheduler.waiting if scheduler is not None else {}
     out["automatic"] = (
@@ -1078,6 +1524,26 @@ async def _sent_by_call(
     }
 
 
+async def _forked_from(
+    db: aiosqlite.Connection, uid: str, conversation: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """A fork's source as it was copied — ``{id, number, title, at}`` from
+    the snapshots, ``id`` null once that chat is deleted — else null."""
+    source_id = _row_field(conversation, "forked_from")
+    if source_id is None:
+        return None
+    async with db.execute(
+        "SELECT 1 FROM conversations WHERE id = ? AND user_uid = ?", (source_id, uid)
+    ) as cursor:
+        alive = await cursor.fetchone() is not None
+    return {
+        "id": source_id if alive else None,
+        "number": conversation["forked_from_number"],
+        "title": conversation["forked_from_title"],
+        "at": conversation["forked_at"],
+    }
+
+
 async def _tool_changes(
     db: aiosqlite.Connection,
     uid: str,
@@ -1088,11 +1554,13 @@ async def _tool_changes(
     ``get_conversation``), joined from the version whose plain
     ``message_id`` is the row: the owner's versions only. A deleted file's
     path is the one its call named."""
-    ids = [
-        row["id"]
+    # A fork's copied row shows its source's version (display only).
+    lookup = {
+        _row_field(row, "copied_from") or row["id"]: row["id"]
         for row in rows
         if row["role"] == "tool" and _row_field(row, "tool_name") in tools.WRITE_TOOL_NAMES
-    ]
+    }
+    ids = list(lookup)
     found: list[aiosqlite.Row] = []
     for start in range(0, len(ids), 500):
         chunk = ids[start : start + 500]
@@ -1116,9 +1584,10 @@ async def _tool_changes(
     out: dict[str, dict[str, Any]] = {}
     for row in found:
         gone = row["entry_id"] not in paths
-        out[row["message_id"]] = {
+        row_id = lookup[row["message_id"]]
+        out[row_id] = {
             "file_id": row["entry_id"],
-            "path": paths.get(row["entry_id"]) or named.get(row["message_id"], ""),
+            "path": paths.get(row["entry_id"]) or named.get(row_id, ""),
             "version_id": row["id"],
             "number": row["number"],
             "parent_version_id": row["parent_version_id"],
@@ -1128,6 +1597,8 @@ async def _tool_changes(
             "gone": gone,
             "version_gone": gone or row["hidden_at"] is not None,
             "undone": row["undone_at"] is not None,
+            # Only on a fork's copy: every other path builds this shape too.
+            **({"copied": True} if row_id != row["message_id"] else {}),
         }
     return out
 
@@ -1154,6 +1625,7 @@ async def _tool_proposals(
         if row["role"] == "tool" and _row_field(row, "tool_name") in tools.WRITE_TOOL_NAMES
     }
     ids = list(names)
+    copied = {row["id"] for row in rows if _row_field(row, "copied_from")}
     found: list[aiosqlite.Row] = []
     for start in range(0, len(ids), 500):
         chunk = ids[start : start + 500]
@@ -1185,6 +1657,7 @@ async def _tool_proposals(
             "applied": (
                 {"version_id": applied, "number": row["applied_number"]} if applied else None
             ),
+            **({"copied": True} if row["message_id"] in copied else {}),
         }
     return out
 
@@ -1328,7 +1801,7 @@ async def rename_conversation(
     await db.execute(
         "UPDATE conversations SET title = ?, title_origin = 'user', updated_at = ?"
         " WHERE id = ?",
-        (title, now, conversation_id),
+        (codec.seal(conversation["project_id"], title), now, conversation_id),
     )
     await db.commit()
     out = _conversation_out(conversation)
@@ -1354,24 +1827,65 @@ async def save_draft(
     ``reasoning_level`` id (absent or null = the row's default; not checked
     against the row here — the detail resolves a stale one), nothing else
     (422 otherwise); omitted or null leaves the stored prefs untouched, so a
-    draft-only save never wipes them. Debounce is the CLIENT's job — every
-    keystroke must not become a request. Returns ``{"draft",
-    "composer_prefs"}`` as stored."""
+    draft-only save never wipes them. ``seen`` (the client's last-saved
+    draft, "" for none): 409 ``{error: "draft_changed", draft}`` and nothing
+    written, prefs included, when the stored draft is neither it nor the new
+    one; without it the draft is written whatever is stored. Debounce is the
+    CLIENT's job — every keystroke must not become a request. Returns
+    ``{"draft", "composer_prefs"}`` as stored."""
     conversation = await usable_conversation(conversation_id, identity, db)
     draft = body.draft or None
+    prefs: dict[str, Any] | None = (
+        _parse_prefs(conversation["composer_prefs"])
+        if body.composer_prefs is None
+        else body.composer_prefs.model_dump()
+    )
+    assignments = "draft = ?"
+    values: list[Any] = [codec.seal(conversation["project_id"], draft)]
     if body.composer_prefs is not None:
-        prefs: dict[str, Any] | None = body.composer_prefs.model_dump()
+        assignments += ", composer_prefs = ?"
+        values.append(json.dumps(prefs))
+    if body.seen is None:
         await db.execute(
-            "UPDATE conversations SET draft = ?, composer_prefs = ? WHERE id = ?",
-            (draft, json.dumps(prefs), conversation_id),
+            f"UPDATE conversations SET {assignments} WHERE id = ?", (*values, conversation_id)
         )
-    else:
-        prefs = _parse_prefs(conversation["composer_prefs"])
-        await db.execute(
-            "UPDATE conversations SET draft = ? WHERE id = ?", (draft, conversation_id)
+        await db.commit()
+        return {"draft": draft, "composer_prefs": prefs}
+    # Compared opened, written on the stored value: a sealed one differs each
+    # time it is sealed, so only the raw value says that nothing came between.
+    row = conversation
+    for _ in range(2):
+        stored = row["draft"] or None
+        if stored not in (body.seen or None, draft):
+            break
+        cursor = await db.execute(
+            f"UPDATE conversations SET {assignments} WHERE id = ? AND draft IS ?",
+            (*values, conversation_id, codec.raw(row, "draft")),
         )
-    await db.commit()
-    return {"draft": draft, "composer_prefs": prefs}
+        await db.commit()
+        if cursor.rowcount == 1:
+            return {"draft": draft, "composer_prefs": prefs}
+        row = await usable_conversation(conversation_id, identity, db)
+    raise HTTPException(
+        status_code=409, detail={"error": "draft_changed", "draft": row["draft"] or None}
+    )
+
+
+@router.get("/conversations/{conversation_id}/draft")
+async def read_draft(
+    conversation_id: str, identity: CurrentUser, db: DbConnection
+) -> dict[str, Any]:
+    """``{"draft", "latest"}``, the draft as stored and the last message's id
+    (null for none): what a page coming back to a chat asks, to take up what
+    another device did meanwhile (404 and refusals as the detail's)."""
+    conversation = await usable_conversation(conversation_id, identity, db)
+    cursor = await db.execute(
+        "SELECT id FROM messages WHERE conversation_id = ?"
+        " ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (conversation_id,),
+    )
+    last = await cursor.fetchone()
+    return {"draft": conversation["draft"] or None, "latest": last["id"] if last else None}
 
 
 @router.delete("/conversations/{conversation_id}", status_code=204)
@@ -1417,7 +1931,7 @@ async def delete_conversation(
     chat went and re-reads its project (its questions withdrawn, its askers
     told), and the scheduler forgets the chat.
     """
-    conversation = await usable_conversation(conversation_id, identity, db)
+    conversation = await usable_conversation(conversation_id, identity, db, keyless=True)
     project_id = conversation["project_id"]
     scheduler = request.app.state.scheduler
     # Nothing automatic starts here from now; an automatic pre-flight stops
@@ -1503,22 +2017,30 @@ async def reattach_stream(
     conversation_id: str,
     identity: CurrentUser,
     db: DbConnection,
+    after: Annotated[str | None, Query(max_length=128)] = None,
 ) -> StreamingResponse:
     """Reattach to the in-flight generation (owner only): SSE replaying every
     buffered event from the start, then following live until ``done``/``error``
     — the cross-device half of the generating indicator, for streaming AND
     non-streaming sends alike (the latter simply yields its terminal event).
+    ``after``: the id of the last frame the client applied; when it names this
+    generation the replay resumes after it (a dropped connection's view goes on
+    without being rebuilt), else it starts over — the first frame's id says
+    which.
 
     404 JSON when nothing is generating — the client treats that as "already
     done" and refetches the conversation. Closing this response never affects
     the generation; stopping one is the explicit ``POST …/cancel``.
     """
-    await usable_conversation(conversation_id, identity, db)
+    conversation = await usable_conversation(conversation_id, identity, db)
+    unlocked = _stream_guard(conversation["project_id"])
     generation = hub.get(conversation_id)
     if generation is None:
         raise HTTPException(status_code=404, detail="no active generation")
     return StreamingResponse(
-        _sse_frames(generation), media_type="text/event-stream", headers=SSE_HEADERS
+        _sse_frames(generation, resume_start(generation, after), unlocked),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
     )
 
 
@@ -1547,6 +2069,17 @@ async def get_tool_result(
     if row["role"] == "tool":
         return {"id": row["id"], "content": row["content"]}
     return {"id": row["id"], "tool_calls": _stored_calls(row["tool_calls"])}
+
+
+@router.get("/conversations/{conversation_id}/sends/{send_id}")
+async def send_state(
+    conversation_id: str, send_id: str, identity: CurrentUser, db: DbConnection
+) -> dict[str, str]:
+    """What became of a send whose answer never arrived, by the id its page
+    gave it: ``{state}`` — ``running``, ``landed``, ``back`` (nothing of it is
+    in the chat) or ``unknown`` (a restart since, or too long ago)."""
+    await usable_conversation(conversation_id, identity, db, keyless=True)
+    return {"state": hub.send_state(conversation_id, send_id) or "unknown"}
 
 
 class CancelIn(BaseModel):
@@ -1608,7 +2141,7 @@ async def cancel_generation(
     most one of the person's own is open here; with two (two devices
     sending), 409 ``{"error": "stale"}`` and nothing is stopped.
     """
-    await usable_conversation(conversation_id, identity, db)
+    await usable_conversation(conversation_id, identity, db, keyless=True)
     generation_id = body.generation_id if body is not None else None
     send_id = body.send_id if body is not None else None
     held = hub.get(conversation_id)
@@ -1625,7 +2158,7 @@ async def cancel_generation(
             detail={
                 "error": "stale",
                 "generation_id": held.id,
-                "for": _holder_for(held.holder),
+                "for": _holder_for(held),
             },
         )
     try:
@@ -1747,11 +2280,13 @@ async def file_changes(
     turn_id = running
     if turn_id is None:
         cursor = await db.execute(
-            "SELECT id, role, turn_id FROM messages WHERE conversation_id = ?"
+            "SELECT id, role, turn_id, copied_from FROM messages WHERE conversation_id = ?"
             " ORDER BY created_at, rowid",
             (conversation_id,),
         )
         last = turns.last_turn(await cursor.fetchall())
+        if last and last[0]["copied_from"] is not None:
+            raise HTTPException(status_code=409, detail={"error": "copied"})
         turn_id = last[0]["id"] if last else None
     changes = await filestore.turn_changes(db, identity.uid, turn_id) if turn_id else []
     sent_and_carried = (
@@ -1883,38 +2418,420 @@ async def undo_last_exchange(
     )
     gone = {item["id"] for item in dropped}
     kept = [a for a in returned if a["id"] not in gone and a["source_id"] not in gone]
-    # A page rides with its document (M8.6): the ids a re-send names are the
-    # top-level ones, and the document's shape carries its pages.
-    top_level = [a for a in kept if a["source_id"] is None]
-    context_length = row["context_length"]
     out: dict[str, Any] = {
         "draft": row["draft"],
-        "attachment_ids": [a["id"] for a in top_level],
-        "attachments": [
-            {
-                **attachments.rows_out([a])[0],
-                "token_estimate": a["token_estimate"],
-                "context_length": context_length,
-                **(
-                    {
-                        "pages": [
-                            {"id": p["id"], "page": p["page"]}
-                            for p in kept
-                            if p["source_id"] == a["id"]
-                        ]
-                    }
-                    if a["kind"] == "document"
-                    else {}
-                ),
-            }
-            for a in top_level
-        ],
+        **attachments.returned_out(kept, row["context_length"]),
     }
     if dropped:
         out["dropped"] = list(dropped)
     if files:
         out["files"] = files.out()
     return out
+
+
+class RegenerateIn(BaseModel):
+    """The turn the client shows as latest — both ids, the only guard
+    against a retried request regenerating twice — the digests its question
+    was worded from (Undo's), and a send's ``stream`` and ``send_id``."""
+
+    user_id: StrictStr = Field(max_length=64)
+    reply_id: StrictStr = Field(max_length=64)
+    files: str | None = Field(default=None, max_length=64)
+    mail: str | None = Field(default=None, max_length=64)
+    stream: bool = False
+    send_id: StrictStr | None = Field(default=None, max_length=64)
+
+
+REGENERATED = "reply_regenerated"
+REGENERATED_DETAIL = "The earlier reply was removed."
+
+
+@dataclasses.dataclass
+class _TakenBack:
+    content: str
+    level: str | None
+    kept: list[dict[str, Any]]
+    context_length: int
+    candidates: list[str]
+    dropped: turns.Returned
+    notice: dict[str, Any]
+
+
+@router.post("/conversations/{conversation_id}/regenerate", status_code=201)
+async def regenerate_reply(
+    conversation_id: str,
+    body: RegenerateIn,
+    request: Request,
+    identity: CurrentUser,
+    db: DbConnection,
+) -> Any:
+    """M20: take the latest turn's reply back as Undo does — its file
+    changes, its mail, its rows — and send the same message again: its
+    text, its uploads and its reasoning level (the row's default when that
+    level is offered no more), to the chat's model, tools and limits as they
+    stand now, carrying again the requests it answered that wait again. The
+    response is a send's; the ``reply_regenerated`` notice (``{code,
+    detail, files, mail: {withdrawn, returned}}``) rides every answer and
+    refusal after the take-back, as a sweep's ``earlier_reply_undone``
+    does. The stored draft is never claimed by the re-send.
+
+    Refused with nothing changed: Undo's ``stale`` (the ids no longer name
+    the latest turn — checked first), then 422 ``not_regenerable`` (a
+    fork's copied turn, an automatic one, a turn with no reply, or one that
+    would send nothing), Undo's ``behind_summary``, ``files_changed``,
+    ``mail_changed``, ``busy``, ``already_generating`` /
+    ``automatic_busy``, 409 ``model_unavailable`` (a definite probe), 409
+    ``{"error": "attachment_gone", "dropped"}`` (a file or version its
+    uploads came from deleted since) and 422 ``images_not_seen``. Every
+    exit after the take-back and before the generation starts — a
+    pre-flight refusal, a Stop, ``already_generating`` — returns the text
+    to the draft (merged) and its uploads unlinked, the body carrying
+    ``draft``, ``attachment_ids``, ``attachments`` and ``notices`` beside
+    the refusal's ``detail``; anything else raised there keeps the text
+    the same way and answers 500 ``regenerate_failed`` with that body. A
+    failure or Stop once it runs ends as a send's."""
+    conversation = await usable_conversation(conversation_id, identity, db)
+    stop = await _claim_preflight(conversation_id, body.send_id)
+    taken: _TakenBack | None = None
+    try:
+        available, reason, endpoint, settings_row = await check_availability(
+            request.app, db, conversation
+        )
+        if available is False or endpoint is None or settings_row is None:
+            raise HTTPException(
+                status_code=409, detail={"error": "model_unavailable", "reason": reason}
+            )
+        if stop.is_set():
+            # Stopped before anything was taken back: the reply stays.
+            if body.stream:
+                return StreamingResponse(
+                    _sse_single({"type": "cancelled", "kept": True}),
+                    media_type="text/event-stream",
+                    headers=SSE_HEADERS,
+                )
+            return JSONResponse(status_code=200, content={"cancelled": True, "kept": True})
+        held = hub.get(conversation_id)
+        if held is not None and not held.done:
+            raise _held_by(held)
+        hub.bump(conversation_id)
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+        except aiosqlite.OperationalError:
+            raise HTTPException(status_code=503, detail={"error": "busy"}) from None
+        try:
+            taken = await _regenerate_rows(
+                db, request, identity, conversation, conversation_id, body, settings_row
+            )
+        except BaseException:
+            if db.in_transaction:
+                await db.rollback()
+            raise
+    finally:
+        if taken is None:
+            hub.end_preflight(conversation_id, stop)
+    try:
+        started = await _regenerate_after(
+            request, db, identity, conversation, conversation_id, body, stop, taken
+        )
+    except Exception as exc:  # noqa: BLE001 — the text is in the draft already
+        logger.warning(
+            "regenerate of %s failed after its take-back: %s", conversation_id, type(exc).__name__
+        )
+        returned: turns.Returned | None = None
+        with contextlib.suppress(Exception):
+            returned = await _store_text(db, conversation_id, taken.content)
+        return _regenerate_body(500, {"error": "regenerate_failed"}, returned, taken)
+    if not isinstance(started, tuple):
+        return started
+    turn_plan, generation = started
+    return await _answer(db, identity, conversation, turn_plan, generation, taken.content)
+
+
+async def _regenerate_after(
+    request: Request,
+    db: aiosqlite.Connection,
+    identity: Identity,
+    conversation: Mapping[str, Any],
+    conversation_id: str,
+    body: RegenerateIn,
+    stop: asyncio.Event,
+    taken: _TakenBack,
+) -> Any:
+    """Regenerate from its committed take-back to the generation's start:
+    the plan and generation, or the response of an exit before it. The
+    caller keeps the text if anything here raises; once started, the turn
+    owns it."""
+    try:
+        request.app.state.scheduler.wake()
+        back = taken.dropped.mail
+        if back:
+            scheduler_module.cancel_answering(back.withdrawn)
+        project_id = conversation["project_id"]
+        if project_id is not None:
+            feed.refresh_project(identity.uid, project_id)
+            if taken.dropped.files:
+                feed.files_changed(identity.uid, project_id)
+        else:
+            feed.refresh(identity.uid, chats=[conversation_id])
+        logger.info(
+            "regenerate conversation=%s uid=%s attachments=%d files=%d"
+            " mail_withdrawn=%d mail_returned=%d",
+            conversation_id,
+            identity.uid,
+            len(taken.kept),
+            sum(len(items) for items in taken.dropped.files.out().values())
+            if taken.dropped.files
+            else 0,
+            len(back.withdrawn) if back else 0,
+            len(back.returned) if back else 0,
+        )
+        try:
+            carry = await _waiting_again(db, conversation_id, taken.candidates)
+            turn_plan = await turnrun.plan_turn(
+                request.app,
+                db,
+                conversation,
+                stop,
+                uid=identity.uid,
+                content=taken.content,
+                attachment_ids=attachments.returned_out(taken.kept, 0)["attachment_ids"],
+                carry=carry,
+                reasoning_level=taken.level,
+                streamed=body.stream,
+                keep_draft=True,
+                taken_text=taken.content,
+                taken_back=taken.notice,
+            )
+        except turnrun.Refusal as refused:
+            return await _regenerate_refused(
+                db, conversation_id, refused.status, refused.detail, taken
+            )
+    finally:
+        hub.end_preflight(conversation_id, stop)
+    if stop.is_set():
+        logger.info("regenerate of %s stopped before it started", conversation_id)
+        returned = await _store_text(db, conversation_id, taken.content)
+        stopped = {
+            "draft": returned.draft or "",
+            **attachments.returned_out(taken.kept, taken.context_length),
+            "notices": [taken.notice],
+        }
+        if body.stream:
+            return StreamingResponse(
+                _sse_single({"type": "cancelled", **stopped}),
+                media_type="text/event-stream",
+                headers=SSE_HEADERS,
+            )
+        return JSONResponse(status_code=200, content={"cancelled": True, **stopped})
+    try:
+        generation = hub.start(
+            conversation_id,
+            functools.partial(run_turn, turn_plan),
+            uid=identity.uid,
+            project_id=conversation["project_id"],
+            endpoint_id=conversation["endpoint_id"],
+            send_id=body.send_id,
+        )
+    except AlreadyGenerating:
+        return await _regenerate_refused(
+            db, conversation_id, 409, {"error": "already_generating"}, taken
+        )
+    return turn_plan, generation
+
+
+async def _regenerate_refused(
+    db: aiosqlite.Connection,
+    conversation_id: str,
+    status: int,
+    detail: Any,
+    taken: _TakenBack,
+) -> JSONResponse:
+    """A Regenerate refused after its take-back: the text back in the draft
+    (merged, never claiming it), the uploads as chips, and the notice."""
+    returned = await _store_text(db, conversation_id, taken.content)
+    return _regenerate_body(status, detail, returned, taken)
+
+
+def _regenerate_body(
+    status: int, detail: Any, returned: turns.Returned | None, taken: _TakenBack
+) -> JSONResponse:
+    draft = returned.draft if returned is not None else taken.content
+    return JSONResponse(
+        status_code=status,
+        content={
+            "detail": detail,
+            "draft": draft or "",
+            **attachments.returned_out(taken.kept, taken.context_length),
+            "notices": [taken.notice],
+        },
+    )
+
+
+async def _store_text(
+    db: aiosqlite.Connection, conversation_id: str, content: str
+) -> turns.Returned:
+    for attempt in range(2):
+        if db.in_transaction:
+            await db.rollback()
+        try:
+            return await _return_to_draft(db, conversation_id, None, content, claim=False)
+        except aiosqlite.OperationalError:
+            if attempt:
+                raise
+    raise AssertionError("unreachable")
+
+
+async def _waiting_again(
+    db: aiosqlite.Connection, conversation_id: str, candidates: Sequence[str]
+) -> list[str]:
+    """Of the requests the taken-back turn answered or carried, those a send
+    may answer again (``mail.plan``: queued or read here)."""
+    if not candidates:
+        return []
+    cursor = await db.execute(
+        f"SELECT id FROM mail WHERE id IN ({','.join('?' * len(candidates))})"
+        " AND recipient_id = ? AND kind = ? AND state IN (?, ?)",
+        (*candidates, conversation_id, mail.REQUEST, mail.QUEUED, mail.READ),
+    )
+    waiting = {row["id"] for row in await cursor.fetchall()}
+    return [mail_id for mail_id in dict.fromkeys(candidates) if mail_id in waiting]
+
+
+def _regenerated_notice(dropped: turns.Returned) -> dict[str, Any]:
+    files = dropped.files.out() if dropped.files else []
+    back = dropped.mail
+    detail = REGENERATED_DETAIL
+    if files:
+        detail = f"{detail} {toolloop.file_sentences(files)}".strip()
+    return {
+        "code": REGENERATED,
+        "detail": detail,
+        "files": files,
+        "mail": {
+            "withdrawn": len(back.withdrawn) if back else 0,
+            "returned": len(back.returned) if back else 0,
+        },
+    }
+
+
+async def _regenerate_rows(
+    db: aiosqlite.Connection,
+    request: Request,
+    identity: Identity,
+    conversation: aiosqlite.Row,
+    conversation_id: str,
+    body: RegenerateIn,
+    settings_row: Mapping[str, Any],
+) -> _TakenBack:
+    """Regenerate's checks and its take-back, in the transaction the route
+    holds (it rolls back on any refusal); ``return_turn`` commits it."""
+    cursor = await db.execute(
+        "SELECT id, role, content, turn_id, origin, reasoning_level,"
+        " tool_calls IS NOT NULL AS has_calls, copied_from FROM messages"
+        " WHERE conversation_id = ? ORDER BY created_at, rowid",
+        (conversation_id,),
+    )
+    rows = await cursor.fetchall()
+    turn = turns.last_turn(rows)
+    if not turn or body.user_id != turn[0]["id"]:
+        raise HTTPException(status_code=409, detail={"error": "stale"})
+    user = turn[0]
+    last = turn[-1] if len(turn) > 1 else None
+    if last is not None and body.reply_id != last["id"]:
+        raise HTTPException(status_code=409, detail={"error": "stale"})
+    not_regenerable = HTTPException(status_code=422, detail={"error": "not_regenerable"})
+    if last is None or user["copied_from"] is not None or user["origin"] == AUTO:
+        raise not_regenerable
+    content = user["content"] or ""
+    cursor = await db.execute(
+        f"SELECT {attachments.ATTACHMENT_ROW}{attachments.LATEST_COLS} FROM attachments a"
+        f"{attachments.VERSION_JOIN}{attachments.LATEST_JOIN}"
+        " WHERE a.message_id = ? AND a.user_uid = ? ORDER BY a.created_at, a.rowid",
+        (user["id"], identity.uid),
+    )
+    kept = [dict(row) for row in await cursor.fetchall()]
+    turn_mail = await mail.turn_mail(db, conversation_id, user["id"])
+    comes_back = [p for p in turn_mail.carried if not mail.sender_gone(p) and not p.reminder]
+    answers_again = [
+        p
+        for p in turn_mail.sent
+        if p.kind == mail.ANSWER and p.state in (mail.PENDING, mail.QUEUED)
+    ]
+    if not content.strip() and not kept and not comes_back and not answers_again:
+        raise not_regenerable
+    user_index = len(rows) - len(turn)
+    active = _active_summary(conversation, rows)
+    if active is not None:
+        cutoff_index = next(i for i, row in enumerate(rows) if row["id"] == active[1])
+        if cutoff_index >= user_index:
+            raise HTTPException(status_code=422, detail={"error": "behind_summary"})
+    if body.files is not None:
+        changes = await filestore.turn_changes(db, identity.uid, user["id"])
+        if filestore.changes_digest(changes) != body.files:
+            raise HTTPException(status_code=409, detail={"error": "files_changed"})
+    if body.mail is not None:
+        _, digest = _undo_mail(turn_mail)
+        if digest != body.mail:
+            raise HTTPException(status_code=409, detail={"error": "mail_changed"})
+    cursor = await db.execute(
+        "SELECT a.id, a.filename, a.source_id, v.entry_id FROM attachments a"
+        " JOIN project_file_versions v ON v.owner_uid = a.user_uid AND v.id = a.version_id"
+        " WHERE a.message_id = ? AND a.origin IS NULL"
+        " AND (v.entry_id IS NULL OR v.hidden_at IS NOT NULL)",
+        (user["id"],),
+    )
+    gone = [row for row in await cursor.fetchall() if row["source_id"] is None]
+    if gone:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "attachment_gone",
+                "dropped": [
+                    {
+                        "id": row["id"],
+                        "filename": row["filename"],
+                        "why": "file_deleted" if row["entry_id"] is None else "version_deleted",
+                    }
+                    for row in gone
+                ],
+            },
+        )
+    if not settings_row["vision"] and any(a["kind"] == "image" for a in kept):
+        raise HTTPException(status_code=422, detail="This model can't see images")
+    level = user["reasoning_level"]
+    if level not in reasoning.config_from_row(settings_row).levels:
+        level = None
+    candidates = [p.id for p in turn_mail.answered] + [
+        p.id for p in turn_mail.carried if p.kind == mail.REQUEST
+    ]
+    after = [row["id"] for row in turn[1:]]
+    owners = await turns.drop_tool_pictures(db, after)
+    await db.execute(f"DELETE FROM messages WHERE id IN ({','.join('?' * len(after))})", after)
+    if user_index == 0:
+        await db.execute(
+            "UPDATE conversations SET title = ? WHERE id = ? AND title_origin = 'auto'",
+            (await codec.seal_for(db, conversation_id, NEW_CONVERSATION_TITLE), conversation_id),
+        )
+    dropped = await turns.return_turn(
+        db,
+        conversation_id,
+        user["id"],
+        # In the same commit as the delete: until the re-send's own insert
+        # takes it out again, the message is in the draft, whatever happens.
+        draft=content,
+        reason="undone",
+        data_dir=request.app.state.settings.data_dir,
+        release=owners,
+    )
+    return _TakenBack(
+        content=content,
+        level=level,
+        kept=kept,
+        context_length=int(settings_row["context_length"] or 0),
+        candidates=candidates,
+        dropped=dropped,
+        notice=_regenerated_notice(dropped),
+    )
 
 
 async def _undo_rows(
@@ -1928,8 +2845,8 @@ async def _undo_rows(
     """Undo's checks and writes, in the transaction the route holds (it
     rolls back on any refusal); ``return_to_draft`` commits it."""
     cursor = await db.execute(
-        "SELECT id, role, content, turn_id, origin, tool_calls IS NOT NULL AS has_calls"
-        " FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid",
+        "SELECT id, role, content, turn_id, origin, tool_calls IS NOT NULL AS has_calls,"
+        " copied_from FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid",
         (conversation_id,),
     )
     rows = await cursor.fetchall()
@@ -1944,6 +2861,9 @@ async def _undo_rows(
         or (body.reply_id is None and body.user_id is not None and last is not None)
     ):
         raise HTTPException(status_code=409, detail={"error": "stale"})
+    if user["copied_from"] is not None:
+        # A fork's copied turn: undo it in the chat it was copied from.
+        raise HTTPException(status_code=409, detail={"error": "copied"})
     user_index = len(rows) - len(turn)
     active = _active_summary(conversation, rows)
     if active is not None:
@@ -1984,15 +2904,13 @@ async def _undo_rows(
         # the turn by position alone. Its tool pictures go first, in this
         # transaction: the delete would leave them unsent.
         owners = await turns.drop_tool_pictures(db, after)
-        await db.execute(
-            f"DELETE FROM messages WHERE id IN ({','.join('?' * len(after))})", after
-        )
+        await db.execute(f"DELETE FROM messages WHERE id IN ({','.join('?' * len(after))})", after)
     if user_index == 0:
         # Nothing left: the next send is the first message again and titles
         # the conversation — an automatic title only; a typed one stays.
         await db.execute(
             "UPDATE conversations SET title = ? WHERE id = ? AND title_origin = 'auto'",
-            (NEW_CONVERSATION_TITLE, conversation_id),
+            (await codec.seal_for(db, conversation_id, NEW_CONVERSATION_TITLE), conversation_id),
         )
     if landed:
         # No draft: what it carried waits for the user again, and a question
@@ -2082,7 +3000,8 @@ async def send_message(
     carries ``steps`` (the tool steps committed), and an early end —
     ``step_limit`` (with ``limit``), ``loop_guard``, ``out_of_room``,
     ``tool_call_cut_off`` (buffered: 422 ``{error, detail, steps, limit?,
-    pictures_exhausted?, pictures_viewed?, relayed_refusals?, draft}``) or
+    pictures_exhausted?, pictures_viewed?, only_wrote?, relayed_refusals?,
+    draft}``) or
     ``project_mode_off`` (403, the refusal's shape plus ``steps`` and
     ``draft``) — removes the whole turn like a Stop; ``pictures_exhausted``
     on a ``loop_guard`` or ``step_limit`` end that came from asking for
@@ -2276,6 +3195,7 @@ async def send_message(
             reasoning_level=body.reasoning_level,
             streamed=body.stream,
             draft_seen=body.draft_seen,
+            keep_draft=body.keep_draft,
         )
     except turnrun.Refusal as refused:
         exc = HTTPException(status_code=refused.status, detail=refused.detail)
@@ -2285,7 +3205,6 @@ async def send_message(
     finally:
         hub.end_preflight(conversation_id, stop)
     earlier, noted, streamed = turn_plan.earlier, turn_plan.noted, turn_plan.streamed
-    notices, late_notices, holder = turn_plan.notices, turn_plan.late_notices, turn_plan.holder
     if stop.is_set():
         # A Stop landed during the pre-flight: nothing is registered or
         # persisted yet, so the message simply goes back to the draft.
@@ -2323,18 +3242,44 @@ async def send_message(
             return _refused_after_sweep(refused, earlier)
         raise refused from None
 
+    return await _answer(db, identity, conversation, turn_plan, generation, content)
+
+
+async def _answer(
+    db: aiosqlite.Connection,
+    identity: Identity,
+    conversation: aiosqlite.Row,
+    turn_plan: turnrun.TurnPlan,
+    generation: Generation,
+    content: str,
+) -> Any:
+    """A started turn's response: the stream, or the buffered body once it
+    ends (a send's and a Regenerate's alike)."""
+    earlier, noted, streamed = turn_plan.earlier, turn_plan.noted, turn_plan.streamed
+    notices, late_notices, holder = turn_plan.notices, turn_plan.late_notices, turn_plan.holder
+
     if streamed:
         return StreamingResponse(
-            _sse_frames(generation), media_type="text/event-stream", headers=SSE_HEADERS
+            _sse_frames(generation, 0, _stream_guard(conversation["project_id"])),
+            media_type="text/event-stream",
+            headers=SSE_HEADERS,
         )
 
+    # Asked again once it ends, whatever the end: a locked project shows
+    # nothing more here. What it came to is stored.
+    project_id = conversation["project_id"]
+    unlocked = (
+        keyring.still_unlocked(project_id) if codec.is_encrypted(project_id) else lambda: True
+    )
     outcome: dict[str, Any] | None = None
     async for event in generation.subscribe():
         outcome = event
+    if not unlocked():
+        raise keyring.ProjectLocked(project_id)
     if outcome is not None and outcome.get("type") == "done" and "assistant_message" in holder:
         step_messages = holder.get("step_messages", [])
         await _latest_changes(db, identity.uid, conversation["project_id"], step_messages)
-        await _latest_mail(db, conversation_id, holder["user_message"], step_messages)
+        await _latest_mail(db, conversation["id"], holder["user_message"], step_messages)
         kept_notice = holder.get("kept_notice")
         return {
             "user_message": holder["user_message"],
@@ -2370,7 +3315,11 @@ async def send_message(
         # is the caller's again, nothing was persisted.
         return JSONResponse(
             status_code=409,
-            content={"error": "conversation_changed", "draft": content, **noted},
+            content={
+                "error": "conversation_changed",
+                "draft": (outcome or {}).get("draft", content),
+                **noted,
+            },
         )
     if outcome is not None and outcome.get("error") == "mail_unavailable":
         # The notes it was to carry went meanwhile; it had nothing else.
@@ -2431,6 +3380,7 @@ async def send_message(
                     else {}
                 ),
                 **({"pictures_viewed": True} if outcome.get("pictures_viewed") else {}),
+                **({"only_wrote": True} if outcome.get("only_wrote") else {}),
                 **({"repeated": outcome["repeated"]} if "repeated" in outcome else {}),
                 **(
                     {"relayed_refusals": outcome["relayed_refusals"]}
@@ -2481,11 +3431,12 @@ async def send_message(
     if exception is not None and ("files" in rolled or "files_pending" in rolled or noted):
         # An internal failure whose turn had changed files, or after a sweep
         # that did: what became of them, not a bare 500.
+        full = (outcome or {}).get("error") == "disk_full"
         return JSONResponse(
-            status_code=500,
+            status_code=507 if full else 500,
             content={
-                "error": "internal",
-                "detail": "generation failed",
+                "error": "disk_full" if full else "internal",
+                "detail": diskfull.MESSAGE if full else "generation failed",
                 "steps": steps,
                 "draft": (outcome or {}).get("draft", content),
                 **rolled,
@@ -2754,7 +3705,7 @@ async def compact_conversation(
                 text = (result.get("content") or "").strip()
                 if not text:
                     raise compaction.EmptySummary
-                if result.get("finish_reason") == "length":
+                if result.get("finish_reason") in ("length", upstream.CUT):
                     raise compaction.TruncatedSummary
                 # Persistence barrier: from here hub.cancel refuses, so the
                 # write below cannot be torn apart.
@@ -2763,7 +3714,12 @@ async def compact_conversation(
                 cursor = await conn.execute(
                     "UPDATE conversations SET summary = ?, summary_upto_message_id = ?,"
                     " summary_created_at = ? WHERE id = ?",
-                    (text, cutoff_id, created_at, conversation_id),
+                    (
+                        await codec.seal_for(conn, conversation_id, text),
+                        cutoff_id,
+                        created_at,
+                        conversation_id,
+                    ),
                 )
                 if cursor.rowcount == 0:
                     # Deleted mid-compaction: nothing to write to, nothing

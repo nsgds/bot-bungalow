@@ -89,7 +89,8 @@ STEP_IDS: tuple[str, ...] = (
     "tool_pictures",
     "context_length",
 )
-# Steps 3–6 send this cap under the honoured name — enough for a full trace
+# Steps 3–8 send this cap under the honoured name (their controls send
+# TOOLS_BASELINE_CAP; retries twice this) — enough for a full trace
 # on the measured models, small enough that a metered endpoint stays cheap.
 WIZARD_OUTPUT_CAP = 1024
 # Step 2's cap: the counting prompt cannot fit it, so an honoured name shows

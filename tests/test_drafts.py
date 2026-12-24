@@ -8,9 +8,11 @@ draft; a successful send clears it)."""
 from typing import Any
 
 import httpx
+import pytest
 from conftest import as_user, seed_model
 from fastapi import FastAPI
 
+from bungalow.routes import conversations
 from bungalow.routes.conversations import DRAFT_MAX_CHARS
 
 PREFS = {"reasoning_level": "on", "streaming": False}
@@ -302,3 +304,73 @@ async def test_a_send_leaves_another_devices_longer_draft(
     )
     assert response.status_code == 201
     assert await get_draft(client, conversation_id) is None
+
+
+# --- `seen`: another device's draft is never written over ---------------------
+
+
+async def save(client: httpx.AsyncClient, cid: str, draft: str | None, **body: Any) -> Any:
+    response = await client.put(
+        f"/api/conversations/{cid}/draft", json={"draft": draft, **body}, headers=as_user("alice")
+    )
+    return response.status_code, response.json().get("detail")
+
+
+def changed(draft: str | None) -> tuple[int, dict[str, Any]]:
+    return 409, {"error": "draft_changed", "draft": draft}
+
+
+async def test_a_draft_saved_elsewhere_is_not_written_over(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    await seed_model(app)
+    cid = await start_conversation(client)
+    assert (await save(client, cid, "start", seen=""))[0] == 200
+    assert (await save(client, cid, "start, and much more", seen="start"))[0] == 200
+    # The other page still shows "start".
+    stale = await save(client, cid, "start.", seen="start", composer_prefs=PREFS)
+    assert stale == changed("start, and much more")
+    detail = (await client.get(f"/api/conversations/{cid}", headers=as_user("alice"))).json()
+    assert (detail["draft"], detail["composer_prefs"]) == ("start, and much more", None)
+    assert detail["draft_max_chars"] == DRAFT_MAX_CHARS
+    # The same text again is no conflict: a repeat of a save that did arrive.
+    assert (await save(client, cid, "start, and much more", seen="start"))[0] == 200
+    # Cleared there: this page's text isn't written, and it is told so.
+    assert (await save(client, cid, None, seen="start, and much more"))[0] == 200
+    assert await save(client, cid, "start.", seen="start") == changed(None)
+    # Without `seen`, the last writer wins, as ever.
+    assert (await save(client, cid, "a script's"))[0] == 200
+    assert (await save(client, cid, "a script's, again"))[0] == 200
+
+
+async def test_a_draft_written_between_the_look_and_the_save_survives(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await seed_model(app)
+    cid = await start_conversation(client)
+    await save(client, cid, "mine", seen="")
+    real, came = conversations.usable_conversation, []
+
+    async def racing(conversation_id: str, identity: Any, db: Any, **kwargs: Any) -> Any:
+        row = await real(conversation_id, identity, db, **kwargs)
+        if not came:
+            came.append(True)
+            await db.execute(
+                "UPDATE conversations SET draft = 'put back by a send' WHERE id = ?", (cid,)
+            )
+            await db.commit()
+        return row
+
+    monkeypatch.setattr(conversations, "usable_conversation", racing)
+    assert await save(client, cid, "mine, longer", seen="mine") == changed("put back by a send")
+    assert await get_draft(client, cid) == "put back by a send"
+
+
+async def test_the_draft_alone_can_be_read(app: FastAPI, client: httpx.AsyncClient) -> None:
+    await seed_model(app)
+    cid = await start_conversation(client)
+    url = f"/api/conversations/{cid}/draft"
+    assert (await client.get(url, headers=as_user("alice"))).json()["draft"] is None
+    await save(client, cid, "half")
+    assert (await client.get(url, headers=as_user("alice"))).json()["draft"] == "half"
+    assert (await client.get(url, headers=as_user("bob"))).status_code == 404

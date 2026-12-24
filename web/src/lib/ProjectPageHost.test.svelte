@@ -5,7 +5,7 @@
   import { onDestroy } from "svelte";
   import type { Conversation, Project } from "./api";
   import ProjectPage from "./ProjectPage.svelte";
-  import { fileOf, parse } from "./router";
+  import { fileOf, parse, type PageRequest } from "./router";
 
   let {
     chats = null,
@@ -15,6 +15,7 @@
     ondeleted = () => {},
     onanswer = () => {},
     onmailchanged = () => {},
+    initialRequest = null,
   }: {
     chats?: Conversation[] | null;
     chatsFailed?: boolean;
@@ -23,6 +24,7 @@
     ondeleted?: (projectId: string) => void;
     onanswer?: (chatId: string, mailId: string) => void;
     onmailchanged?: () => void;
+    initialRequest?: PageRequest | null;
   } = $props();
 
   const fromUrl = () => fileOf(parse(location.pathname) ?? { kind: "new" });
@@ -34,6 +36,14 @@
     else history.replaceState(null, "", path);
     file = fromUrl();
   }
+
+  /* The shell's one-shot request, and the seqs the page reported done. */
+  // svelte-ignore state_referenced_locally
+  let request = $state<PageRequest | null>(initialRequest);
+  export function ask(next: PageRequest | null): void {
+    request = next;
+  }
+  export const done: number[] = [];
 
   const onPop = () => (file = fromUrl());
   window.addEventListener("popstate", onPop);
@@ -50,4 +60,9 @@
   {ondeleted}
   {onanswer}
   {onmailchanged}
+  {request}
+  onrequestdone={(seq: number) => {
+    done.push(seq);
+    if (request?.seq === seq) request = null;
+  }}
 />

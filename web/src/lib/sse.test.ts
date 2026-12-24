@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { FeedEvent, StreamEvent } from "./api";
-import { EVENT_TYPES, FEED_EVENT_TYPES, parseSSE, TERMINAL_TYPES } from "./sse";
+import { EVENT_TYPES, FEED_EVENT_TYPES, frameId, parseSSE, TERMINAL_TYPES } from "./sse";
 
 const encoder = new TextEncoder();
 
@@ -248,6 +248,7 @@ describe("parseSSE with another vocabulary (the activity feed)", () => {
         frame({ type: "chat", project: "p1", chat: "c2", unread: true, waiting_requests: 0, waiting_answers: 1 }) +
         "event: project\n" +
         frame({ type: "project", project: "p1", auto_paused: null, paused: [], needs_you: 1 }) +
+        frame({ type: "locked", project: "p1" }) +
         frame({ type: "resync" }),
     ]);
     expect(events.map((event) => event.type)).toEqual([
@@ -258,11 +259,13 @@ describe("parseSSE with another vocabulary (the activity feed)", () => {
       "files",
       "chat",
       "project",
+      "locked",
       "resync",
     ]);
     expect([...FEED_EVENT_TYPES].sort()).toEqual([
       "chat",
       "files",
+      "locked",
       "project",
       "queue",
       "resync",
@@ -281,5 +284,18 @@ describe("parseSSE with another vocabulary (the activity feed)", () => {
     expect((await collectFeed(mixed)).map((event) => event.type)).toEqual(["queue"]);
     expect((await collect(mixed)).map((event) => event.type)).toEqual(["content", "done"]);
     for (const type of FEED_EVENT_TYPES) expect(EVENT_TYPES.has(type), type).toBe(false);
+  });
+});
+
+describe("parseSSE frame ids", () => {
+  it("each event carries its own frame's id, off its fields; a frame without one has none", async () => {
+    const events = await collect([
+      'id: g1:0\nevent: content\ndata: {"type":"content","text":"a"}\n\n',
+      'data: {"type":"content","text":"b"}\n\n',
+      'id: g1:2\ndata: {"type":"done","content":"ab","reasoning":null,"finish_reason":"stop","prompt_tokens":null}',
+    ]);
+    expect(events.map(frameId)).toEqual(["g1:0", null, "g1:2"]);
+    expect(events[0]).toEqual({ type: "content", text: "a" });
+    expect(Object.keys(events[0])).toEqual(["type", "text"]);
   });
 });

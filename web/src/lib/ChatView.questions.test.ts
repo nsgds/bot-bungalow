@@ -19,7 +19,7 @@
  * says the question will wait here again; a buffered answer lands without
  * the question coming back; a plain Send never carries a question. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mount, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import {
   ApiError,
   saveDraft,
@@ -44,7 +44,7 @@ const state = vi.hoisted(() => ({
   details: [] as ConversationDetail[],
   getCalls: 0,
   script: [] as Array<StreamEvent | { promise: Promise<void>; release: () => void }>,
-  sendCalls: [] as Array<{ content: string; opts: Record<string, unknown> }>,
+  sendCalls: [] as Array<{ id: string; content: string; opts: Record<string, unknown> }>,
   undoBodies: [] as unknown[],
   undoResult: { draft: null, attachment_ids: [], attachments: [] } as UndoResult,
   fileChangesAnswer: { files: [] } as FileChanges,
@@ -105,8 +105,8 @@ vi.mock("./api", async (importOriginal) => {
       state.reattaches += 1;
       return state.buffered !== null ? (async function* () {})() : scripted();
     },
-    sendMessage: ((_id: string, content: string, opts: { stream: boolean }) => {
-      state.sendCalls.push({ content, opts: { ...opts } });
+    sendMessage: ((id: string, content: string, opts: { stream: boolean }) => {
+      state.sendCalls.push({ id, content, opts: { ...opts } });
       const failure = state.sendFailure;
       if (failure !== null) {
         if (opts.stream === false) return Promise.reject(failure);
@@ -134,6 +134,7 @@ vi.mock("./toggles", async (importOriginal) => {
 });
 
 import ChatView from "./ChatView.svelte";
+import { reactive } from "./reactiveForTests.svelte";
 
 function gate(): Gate {
   let release: () => void = () => {};
@@ -527,12 +528,63 @@ describe("a question waiting here", () => {
     expect(routes).toEqual([{ kind: "chat", id: "c3" }]);
     expect(document.querySelector(".inbox-item")).toBeNull();
     expect(textarea().value).toBe("My own words");
-    /* The send cleared the server's copy: the composer's is saved again. */
-    await until(
-      () => vi.mocked(saveDraft).mock.calls.some((call) => call[1] === "My own words"),
-      "the draft saved again",
-      3000,
-    );
+    /* The server is told to leave its copy alone. */
+    expect(state.sendCalls[0].opts.keep_draft).toBe(true);
+    expect(state.sendCalls[0].opts).not.toHaveProperty("draft_seen");
+  });
+
+  it("Answer: what is typed while the reply runs is saved at once on leaving, never lost with the page", async () => {
+    const g = gate();
+    state.details = [detail({ inbox: [question()], draft: "My own words" })];
+    state.script = [{ type: "content", text: "Tuesday." }, g, done()];
+    mountView();
+    await until(() => document.querySelector(".inbox-answer") !== null, "the block");
+    click(".inbox-answer");
+    await until(() => state.sendCalls.length === 1, "the send");
+    vi.mocked(saveDraft).mockClear();
+    type("My own words, and more");
+    await tick();
+    unmount(component!);
+    component = null;
+    expect(vi.mocked(saveDraft).mock.calls.map((call) => call[1])).toEqual(["My own words, and more"]);
+    g.release();
+  });
+
+  it("control: a plain Send clears the server's draft itself, and leaving saves nothing over it", async () => {
+    const g = gate();
+    state.details = [detail({ draft: "hello" })];
+    state.script = [{ type: "content", text: "Hi." }, g, done()];
+    mountView();
+    await until(() => document.querySelector("textarea") !== null && !sendButton().disabled, "Send");
+    sendButton().click();
+    await until(() => state.sendCalls.length === 1, "the send");
+    expect(state.sendCalls[0].opts).not.toHaveProperty("keep_draft");
+    expect(state.sendCalls[0].opts.draft_seen).toBe("hello");
+    vi.mocked(saveDraft).mockClear();
+    unmount(component!);
+    component = null;
+    expect(saveDraft).not.toHaveBeenCalled();
+    g.release();
+  });
+
+  it("a send waiting on the draft's save goes to the chat it was written in, whatever is opened meanwhile", async () => {
+    state.details = [detail({})];
+    state.script = [done()];
+    const props = reactive({ id: "c1", onupdated: () => {}, chats: CHATS });
+    component = mount(ChatView, { target: document.body, props });
+    await until(() => document.querySelector("textarea") !== null, "the composer");
+    let landed: () => void = () => {};
+    vi.mocked(saveDraft).mockImplementationOnce(() => new Promise<void>((resolve) => (landed = resolve)) as never);
+    type("a secret");
+    await until(() => vi.mocked(saveDraft).mock.calls.some((call) => call[1] === "a secret"), "the save", 3000);
+    sendButton().click();
+    await tick();
+    expect(state.sendCalls.length).toBe(0);
+    props.id = "c2";
+    flushSync();
+    landed();
+    await until(() => state.sendCalls.length === 1, "the send");
+    expect(state.sendCalls[0].id).toBe("c1");
   });
 
   it("control: a plain Send never carries a question waiting here, and the block stays (its choices held)", async () => {

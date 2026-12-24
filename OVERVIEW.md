@@ -89,6 +89,7 @@ Where to look first, for the changes people most often make:
 | what `view_file` shows or keeps | `tools._view_file` (the room, the limits, the wording), `copies.ensure_pages` / `pdf.render_file_pages` (only the pages asked for), `_run_step`'s picture room and `_insert_pictures`, `_tool_message` and `_pictures_note` in `turnrun.py`, `turns.drop_tool_pictures` (every message delete); `wizard._Run._tool_pictures` and `classify_pictures` (the check); `ToolChip.svelte`, `PdfViewer.svelte` and `attachments.ts`' page sets |
 | what a picture counts for | `attachments.picture_cost` (the model's measured `picture_tokens`, never below `IMAGE_TOKEN_ESTIMATE`), threaded into `upstream.est_prompt_tokens` / `prompt_size` by every caller that knows the model |
 | a new route, or what Project Mode off refuses | "Project Mode" under the API surface; `bungalow/modes.py`; the route classes in `tests/test_modes.py`, which fails on a route in none of them |
+| forking a chat (what is copied, the fit and the left-out seam, the copied marks) | `bungalow/fork.py` (the column decisions, `resolve`, `copy`, `note`), `fork_conversation` and `_fork_fit` in `routes/conversations.py`, `mail.copy_carried` / `fork_open_mail` and the `mail_copies` reads in `carried_by` / `relayed_context`, `attachments.link_file`; `ForkDialog.svelte`, `fork.ts`, `ChatView.svelte`'s ⋯ menu (opening upward near the bottom, and toward the middle: from the button's left edge on a reply, its right edge under a person's bubble), forked-from line, the grey model name on a copied reply whose model differs from the chat's (`copied_model`), and copied seam (which adds where earlier mail stays, `forkMailText`, when a copied reply sent any) |
 | mail between a project's chats (what a note or a question is, when it goes, how it renders, what answers a question) | `bungalow/mail.py` (the states and `TRANSITIONS`, rendering, addressing, `plan` and the answering rule in `land_turn`, claiming, the take-backs, the stranded belt, the reads behind every view), the message tools in `tools.py` (`_send_message`, `_list_chats`, `sent_result`), `_commit_mail`, `_mail_fit`, `_mail_plan` and the carry and fit selection of `plan_turn` in `turnrun.py`, `turns.return_turn`; `routes/mail.py`; `mentions.ts`, `MentionPicker.svelte`, `MailBlock.svelte`, `WaitingMail.svelte`, `InboxItem.svelte`, `WaitingQuestions.svelte`, `AnswersArrived.svelte`, `AnsweredLine.svelte`, `RecentNotes.svelte`, `ProjectWaiting.svelte`, `mail.ts`, `mailNotices.ts`, `projectMail.ts`, `chatMail.ts` |
 | automatic replies (what starts one, when, the limits and pauses, what Stop, Undo and a restart do to one) | `bungalow/scheduler.py` (wakes, dispatch, the user-first checks, round robin, the cap, the budget pauses, Project Mode off, the stranded tick, `cancel_answering`), `mail.ready` / `auto_plan` / `claim_dispatching` / `give_up` / `charge` / `charge_ended` / `landed` / `refund` / `take_back` / `pause_chains` / `pause_waiting` / `allowed_more`, `turns.hold_end` / `pending_end` (a failed rollback's end), `plan_turn`'s `dispatch` and `run_turn`'s origin branches (`_auto_end`, `_auto_settle`, `_claim_guarded`) in `turnrun.py`, the hub's origins, pre-flights and pre-emption (`streamhub.py`), the gate's automatic lane (`sendgate.py`), `routes/mail.py` (the project Stop, Resume, Allow, hide), `main.py` (the startup pause, start and stop); `automatic.ts`, `ActivityBar.svelte`, `activityWords.ts`, `Composer.svelte`'s hold, `ChatView.svelte` |
 | the live view (spinners, unread dots, the activity bar, an open chat following a turn) | `bungalow/feed.py` (the snapshot, the events, the per-uid streams, unread), `routes/feed.py` (the activity routes and seen), the hub's listeners; `projectFeed.svelte.ts`, `sse.ts`'s vocabularies, `App.svelte`'s connection, `Sidebar.svelte` / `ProjectPage.svelte` marks, `ChatView.svelte`'s `followRunning` and seen reports, `ActivityBar.svelte` |
@@ -114,26 +115,34 @@ headers; the app trusts those and nothing else. The `Dockerfile` builds the
 SPA in a `node:18-alpine` stage and copies `web/dist` into a
 `python:3.12-slim` image (`main._static_dir` resolves it cwd-relative, then
 package-relative). `compose.yml` publishes `127.0.0.1:8080:8000` only, mounts
-`./data:/data`, sets `mem_limit: 4g`, `restart: unless-stopped` and
+`./data:/data`, sets `mem_limit: 4g` (and `memswap_limit` equal to it: no swap), `restart: unless-stopped` and
 `stop_grace_period: 15s`; deployment specifics go in an uncommitted
 `compose.override.yml`.
 
 | file | what it owns |
 |---|---|
-| `bungalow/main.py` | `create_app` (`automatic=False` leaves the scheduler unstarted, for suites about what a person does), lifespan (migrate, the unfinished-turn sweep, the tool-picture check, the restart pause of automatic replies, client, janitor, the scheduler; its shutdown half in a `finally`: the scheduler's stop, probe stop, upload finalizers, preview renders, the feed's close, drain), middleware stack, `SECURITY_HEADERS` and the preview route's `PREVIEW_HEADERS`, SPA route |
+| `bungalow/main.py` | `create_app` (`automatic=False` leaves the scheduler unstarted, for suites about what a person does), lifespan (migrate, the unfinished-turn sweep, the tool-picture check, the restart pause of automatic replies, client, janitor, the caps check, the scheduler; its shutdown half in a `finally`: the janitor's cancel, the scheduler's stop, `disk_stop` and the preview renders cancelled, then one bounded wait over the stopped probes, upload finalizers, renders and disk-page actions, the feed's close, drain), middleware stack, `SECURITY_HEADERS` and the preview route's `PREVIEW_HEADERS`, SPA route |
 | `bungalow/config.py` | frozen `Settings` and `load_settings` — the environment is read once, at app creation; `_value` maps absent OR EMPTY to the default (compose's bare pass-through hands the container `""`, and `float("")` would crash-loop), while `BUNGALOW_ADMIN_GROUP`/`BUNGALOW_ADMIN_USERS` keep literal reads |
 | `bungalow/identity.py` | `resolve_identity`, `Identity`, `CurrentUser`, `AdminUser` (`require_admin`, 403) |
 | `bungalow/security.py` | `csrf_middleware`, `BodyCapMiddleware`, the two upload routes (`MULTIPART_ROUTES`, `STREAM_ROUTE`) and `upload_route`/`upload_kind`, the app-wide lone-surrogate guard `refuse_surrogates` |
+| `bungalow/maintenance.py` | operator's commands, `python -m bungalow.maintenance`: `backup FILE` (SQLite's backup API, checked, never overwriting) and `encrypted-projects [all \| only UID… \| off]` (the `app_settings` row) |
 | `bungalow/db.py` | `get_db` (one connection per request), `run_migrations` — `bungalow/migrations/NNN_name.sql` newer than `PRAGMA user_version`, one transaction each, concurrent starters serialised by an OS flock on `bungalow.db.migrate-lock`; returns the start's `Integrity` (`PRAGMA integrity_check`, run first) |
 | `bungalow/streamhub.py` | `StreamHub`, `Generation` (id, origin, holder, cancel reason), `Preflight`, the process-wide `hub`: one generation per conversation, pre-flights by origin, pre-emption, the listeners |
 | `bungalow/sendgate.py` | `SendGate`, the process-wide `gate`: admission of sends and compactions by attachment bytes against the send budget (the container's memory less the fixed envelope); over it is refused; automatic turns in a lane of their own behind every person's waiter |
 | `bungalow/scheduler.py` | `Scheduler` (one per app, `app.state.scheduler`): starts the automatic turns — a request to a chat, an answer or a failure notice back to the chat that asked — under the user-first rules, one per project and the app-wide cap; pauses at the budgets and when Project Mode is off; `cancel_answering`, the cross-chat cancel by generation id |
 | `bungalow/feed.py` | `Feed`, the process-wide `feed`: each person's activity — the snapshot, the events published after commits (from the hub's listeners, re-reads of marks and pauses, the scheduler's queue), a bounded queue per open stream |
 | `bungalow/routes/feed.py` | `GET /api/projects/activity` and `…/activity/stream`, and `PUT /api/conversations/{id}/seen` |
+| `bungalow/crypto.py` | encrypted projects' primitives: Argon2id KEK, the wrapped project key (`BKW`), sealed text values (`BK1`), the per-browser key cookie, `self_check` against the RFC 9106 vector at startup |
+| `bungalow/blobcrypt.py` | encrypted projects' file format (BKF): chunked AES-256-GCM, `SealedWriter`, `open_file`/`file_size`/`read_bytes`/`write_bytes`, `key_of` |
+| `bungalow/serving.py` | `file_response`: a stored file as a response, plain or sealed (Range, per-chunk lock check), and `in_threads` |
+| `bungalow/keyring.py` | the in-memory unlocks (sessions per browser, idle and absolute expiry, caps), refcounted key leases (each with its `origin` session), the per-request `Scope`, `spawn` for work that outlives the request, `still_unlocked`, `run_sweeper`; chain keys (E3): `arm_chain`, `chain_key`, `armed`, `drop_chain`, `drop_project_chains`, `expired_chains`, `under_chain` |
+| `bungalow/codec.py` | `Row`, the row factory that opens sealed values on read (423 `project_locked` without the key), `seal`/`seal_for` for writes, the encrypted-project and chat→project caches |
+| `bungalow/keyscope.py` | `KeyScopeMiddleware`: binds a request's key cookies to its scope, refuses cross-site requests that carry one, clears stale cookies, releases leases after the body |
+| `bungalow/encryption.py` | the allow-list (`may_encrypt`), password checks, the KDF gate and failure rate limit, issuing and ending the cookie |
 | `bungalow/log.py` | `logger`, `configure_logging` — metadata only (uid, ids, model, tokens, durations, status) at INFO+; content never reaches a logger, DEBUG is outside the rule |
-| `bungalow/routes/me.py` | `GET /api/me` → `{uid, username, is_admin, may_create_projects, modes: {project}}` |
-| `bungalow/modes.py` | the Project Mode switch (the `project_mode` row in `app_settings`, read per request; no row = off), the 403 `project_mode_off`, and `require_project_mode`, the router-level dependency of the project and file routers |
-| `bungalow/routes/models.py` | `GET /api/models` — enabled `model_settings` rows across endpoints, one `probe_listing` per endpoint for `live` (`true`/`false`/`null` = inconclusive) |
+| `bungalow/routes/me.py` | `GET /api/me` → `{uid, username, is_admin, may_create_projects, may_encrypt, modes: {project}}` |
+| `bungalow/modes.py` | the Project Mode switch (the `project_mode` row in `app_settings`, read per request; no row = off), the 403 `project_mode_off`, and `require_project_mode`, the router-level dependency of the project, file and mail routers |
+| `bungalow/routes/models.py` | `GET /api/models` — enabled `model_settings` rows across endpoints not removed, one `probe_listing` per endpoint for `live` (`true`/`false`/`null` = inconclusive) |
 | `bungalow/projects.py` | `owned_project` and `owned_entry`, the uid-scoped lookups of a project and of a file-store entry in it |
 | `bungalow/routes/projects.py` | `/api/projects`: CRUD, the project's chats, the delete summary, the Files tab's seen mark |
 | `bungalow/filestore.py` | the project file store's storage, name rules, streamed write, readers, quota and disk reckoning, version release, the transaction bodies every writer shares (the upload, a model's writes, the Files delete), the text a model's write computes, taking a turn's writes back, wire shapes, preview cache, the janitor's store jobs, and the operator's `orphans` command |
@@ -144,13 +153,14 @@ package-relative). `compose.yml` publishes `127.0.0.1:8080:8000` only, mounts
 | `bungalow/mail.py` | mail between the chats of one project: kinds, states, holds and the one transition table; rendering (labels from snapshots, fenced bodies, markers neutralized) and its token count; addressing (`resolve`); the pending insert (a request recorded against the turn's targets in `mail_waits`), a user turn's plan (`plan`: what it targets and carries), landing (`land_turn`, with the answering rule, answers and chains), notices and reminders, claiming, both take-backs, the chat delete's withdrawals and the stranded belt; automatic delivery (`ready`, `auto_plan`, the guarded `claim_dispatching`, `give_up`, `charge` / `charge_ended` / `refund` with `landed`, `take_back`, the pauses and what Allow adds); the reads behind the chat, the project page, the chat rows and the delete confirm; the wire shape |
 | `bungalow/routes/mail.py` | the project's recent notes and what waits where, one piece whole, Don't send / Dismiss; the automatic replies' controls (the project-wide Stop and Resume, a paused run's Allow, Resume and hide) |
 | `bungalow/routes/proposals.py` | a reply's proposed file changes: one against the file as it is now, applying one as the owner, and Apply all for a reply |
-| `bungalow/toolloop.py` | the tool loop's decisions as pure functions: the loop guard, the markers, result allocation (pictures included), the replayed message shapes (a committed write's content as a stand-in), the early ends and their sentences (with what taking the reply back did to its files), the kept ends (`KEPT_END_CODES`, `kept_notice`, `kept_end_notice`), a proposal's raw replay within its own reply (`raw_calls`), the measurement's arm switches, delta coalescing |
-| `bungalow/turns.py` | turns (`starts_turn`, `last_turn`), `drop_tool_pictures` (before every message delete), `return_turn` — THE rollback, with `return_to_draft` its wrapper (a failed or stopped send, Undo and the sweep; the turn's file changes taken back first, then its mail) — and `sweep_unfinished` (ending on the stranded-mail belt) |
+| `bungalow/toolloop.py` | the tool loop's decisions as pure functions: the loop guard, the markers, result allocation (pictures included), the replayed message shapes (a committed write's content as sent within its reply, up to `WRITE_REPLAY_CAP`, else as a stand-in), the early ends and their sentences (with what taking the reply back did to its files), the kept ends (`KEPT_END_CODES`, `kept_notice`, `kept_end_notice`), a proposal's raw replay within its own reply (`raw_calls`), the measurement's arm switches, delta coalescing |
+| `bungalow/turns.py` | turns (`starts_turn`, `last_turn`), `drop_tool_pictures` (before every message delete), `return_turn` — THE rollback, with `return_to_draft` its wrapper (a failed or stopped send, Undo and the sweep; the turn's file changes taken back first, then its mail) — and `sweep_unfinished` (ending on the stranded-mail belt); `unclaimed_draft`'s `claim` (False for a Regenerate's re-send: the stored draft is never its own) |
 | `bungalow/turnrun.py` | the turn runner: every turn's pre-flight (`plan_turn`, a person's send and an automatic turn alike, refusing with a typed `Refusal`) and its generation task (`run_turn`, handed the `TurnPlan`, reaching the app through it, never through a `Request`; its origin branches for an automatic turn), the tool steps and their commits (`_run_step`: the writes, the proposals, the pictures, the mail), an applied proposal's store (`store_applied`), the landing, every rollback, and the history assembly (`_assemble_history`) and window reckoning (`_context_out`, `_measured_prompt_tokens`, `_mail_fit`) the routes share |
+| `bungalow/fork.py` | M18 fork-as-copy: `COLUMN_DECISIONS` (every column of the copied tables, checked against the schema by a test), `resolve` (a turn boundary, or a person's message as the draft), the link plan, `copy` (new ids, turns remapped, `copied_from`, `copied_model` on every copied row that is not a person's, model-bound stamps NULLed on a model change), the left-out summary and the fork note appended to the system message |
 
-**Lifespan.** Startup: create `data_dir`, `run_migrations` (its `Integrity` kept on
+**Lifespan.** Startup: create `data_dir`, `crypto.self_check()`, `run_migrations` (its `Integrity` kept on
 `app.state.integrity`, served to admins on `/api/admin/settings`),
-`turns.sweep_unfinished` on its own connection (every conversation whose
+`codec.load` and then `turns.sweep_unfinished` on its own connection (every conversation whose
 last row is a step or tool row — a tool turn a hard kill left without its
 answer — goes back to its draft, its file changes taken back, before
 anything is served; nothing is in flight yet; a turn that fails is
@@ -163,6 +173,8 @@ row staying in the history, with a warning count — no path should leave
 one), then on the same connection `attachments.drop_tool_orphans` (the
 tool pictures' invariant: any unsent row of tool origin is deleted, its
 versions released, and a warning logs the count — no path should leave one),
+then `deletion.sweep_removed_endpoints` (an endpoint an admin removed whose
+last chat is gone is deleted for good),
 then the restart pause of automatic replies on the same connection, before
 anything can dispatch: `mail.pause_waiting(conn, "restart", delivered=True)`
 (every chain with dispatchable work paused, a piece still `delivered` in a
@@ -177,9 +189,13 @@ pending end take back), what it carried requeued, never a draft touched;
 = make_client(...)` (connect bounded by `CONNECT_TIMEOUT_S`; read unbounded
 unless `BUNGALOW_UPSTREAM_TIMEOUT_S` > 0, an idle-gap bound between chunks),
 then `app.state.janitor` (`run_janitor(data_dir, live=app.state.store_live,
-state=app.state.store_janitor)`: a sweep at startup, then hourly — orphan
-uploads, crash leftovers, the project store, its preview cache, the
-attachment copies), and last `app.state.scheduler.start()` (unless
+state=app.state.store_janitor, lock=app.state.janitor_lock)`: a sweep at
+startup, then hourly, each waiting for the lock the admin's disk actions
+share — orphan uploads, crash leftovers, the project store, its preview
+cache, the attachment copies), then the caps in force (`limits.effective`,
+which primes the send gate's budget) with a warning when
+`limits.envelope_fits` says the fixed envelope leaves sends nothing, the
+startup and measurement-arm log lines, and last `app.state.scheduler.start()` (unless
 `create_app(automatic=False)`: the object exists either way, idle). The
 shutdown half runs in a `finally`, so a failure inside the served part —
 a test's included — still stops everything that writes (aiosqlite's
@@ -187,8 +203,18 @@ threads are not daemons: a skipped shutdown hangs the process).
 
 **Middleware**, inner to outer (the last-registered runs outermost):
 
+0. `keyscope.KeyScopeMiddleware`, innermost: the request's key scope (see
+   "Backend modules: encrypted projects").
+   Outermost, in single-user mode or with `BUNGALOW_ALLOWED_HOSTS` set:
+   `security.HostMiddleware` answers 403 `host_not_allowed` on every path
+   unless the one Host names `localhost` (or a name under it), a bare IP
+   address or a listed name (`host_allowed`): the guard against DNS
+   rebinding.
 1. `security.BodyCapMiddleware` (pure ASGI, wraps `receive`): every body
-   except an upload's is bounded at `max_body_kb` × 1024. An upload is
+   except an upload's is bounded at `max_body_kb` × 1024 (a hand edit,
+   `PUT /api/projects/{id}/files/{fid}/text`, at the larger of that and
+   `TEXT_EDIT_BODY_MAX_BYTES`, 6 MiB + 64 KiB: a 1 MiB text with every
+   character escaped). An upload is
    `upload_kind(method, path, headers)` — the route, that route's own
    Content-Type AND `x-bungalow-upload: 1`: `multipart/form-data` at
    `POST /api/attachments` (which counts its own bytes against the upload
@@ -206,7 +232,7 @@ threads are not daemons: a skipped shutdown hangs the process).
    whose own type must carry `x-bungalow-upload: 1` (`UPLOAD_HEADER`) → 403
    otherwise — a form cannot set a custom header: `multipart/form-data` at
    the exact `MULTIPART_ROUTES` match (anything else there must be JSON),
-   and at `STREAM_ROUTE` (`/api/projects/[^/]+/files`, POST)
+   and at `STREAM_ROUTE` (`/api/projects/[^/]+/(?:files|attachments)`, POST: the project file upload and an encrypted project's attachment upload)
    `application/octet-stream` and nothing else (JSON and multipart included
    → 415). `application/octet-stream` anywhere else is 415.
 3. `main.api_cache_control_middleware`: `API_CACHE_CONTROL` (`private,
@@ -232,17 +258,18 @@ threads are not daemons: a skipped shutdown hangs the process).
    it): the preview frame's own navigations depend on that fallback. Only a
    bare 500 from the server-error handler lacks either set.
 
-**Routing.** Routers in order: `me`, `models`, `conversations`, `feed`
+**Routing.** Routers in order: `me`, `models`, `conversations`, `proposals`, `feed`
 (before `projects`, so `/api/projects/activity` is never read as a project
 id), `projects`, `files`, `mail`, `attachments`, `prompts`, `settings`,
 `admin`, `admin_disk`, all under `/api`.
 Every route first passes `security.refuse_surrogates`, the app-wide
 dependency. Every `/api` route depends
 on `CurrentUser` (authenticates, lazily upserts `users`) and `DbConnection`
-(`get_db`: WAL, `foreign_keys=ON`, `aiosqlite.Row`; routes commit
-explicitly, an unhandled exception drops uncommitted work). The `projects`
-and `files` routers also carry `modes.require_project_mode`
-(`APIRouter(dependencies=…)`), so while Project Mode is off every route on
+(`get_db`: WAL, `foreign_keys=ON`, `codec.Row`; routes commit
+explicitly, an unhandled exception drops uncommitted work). The `projects`,
+`files` and `mail` routers also carry `modes.require_project_mode`
+(`APIRouter(dependencies=…)`; `GET /api/projects/activity` and
+`POST /api/projects/{id}/attachments` carry it per route), so while Project Mode is off every route on
 them is 403 `project_mode_off`, after identity and before any ownership
 check ("Project Mode" under the API surface). The SPA catch-all
 `GET /{path:path}` is registered last, and only when `_static_dir` finds a
@@ -253,21 +280,25 @@ keeps `web/src/lib/router.ts` routes reload-safe.
 
 **Send → detached generation → subscribers.** `POST
 /api/conversations/{id}/messages` calls `hub.start(conversation_id,
-partial(turnrun.run_turn, turn_plan), uid=, project_id=, endpoint_id=)`;
+partial(turnrun.run_turn, turn_plan), uid=, project_id=, endpoint_id=,
+send_id=)`;
 `AlreadyGenerating` → 409 `{"error": "already_generating"}` — or, when
 the holder is an automatic generation, `{"error": "automatic_busy",
-generation_id, for}` (`_held_by`). The scheduler starts an automatic turn
+generation_id, for, work}` (`_held_by`; `work` is the holder's kind). The scheduler starts an automatic turn
 the same way (`origin="auto"`, with its `holder`), so everything below
 holds for it too. The
 coroutine is a detached task the request never awaits — it owns the upstream
 call, persistence and rollback-to-draft — and appends events to its
 `Generation`. Clients are pure subscribers (`Generation.subscribe`: buffered
 events replayed, then live; closing one never affects the task).
-`stream=true` returns `text/event-stream` from `_sse_frames` (`event:
-<type>\ndata: <json>\n\n`, `SSE_HEADERS` = `Cache-Control: no-store`);
-`stream=false` subscribes server-side and returns the buffered outcome.
-`GET …/stream` reattaches from any device (404 when idle — the client
-refetches); `POST …/cancel` → `hub.cancel`; `POST …/compact` takes the same
+`stream=true` returns `text/event-stream` from `_sse_frames` (`id:
+<generation id>:<index>\nevent: <type>\ndata: <json>\n\n`, `SSE_HEADERS` =
+`Cache-Control: no-store`); `stream=false` subscribes server-side and
+returns the buffered outcome. `GET …/stream` reattaches from any device
+(404 when idle — the client refetches); with `?after=<frame id>` naming the
+running generation and an event it buffered it resumes after that event
+(`resume_start`, `Generation.subscribe(start)`), otherwise it replays from
+index 0; `POST …/cancel` → `hub.cancel`; `POST …/compact` takes the same
 per-conversation slot with `kind="compaction"`. Events (routes produce, hub
 relays verbatim): `notice` (pre-delta, and the wait line), `reasoning`,
 `content` (merged before buffering), in a tool turn `tool_call`,
@@ -275,8 +306,8 @@ relays verbatim): `notice` (pre-delta, and the wait line), `reasoning`,
 one terminal — `done`, `compacted`, `cancelled` or `error` — appended only
 AFTER the DB holds the outcome; `_run` guarantees `finish()` however the
 task ends. `Generation.settle` (entry of every terminal path) and
-`begin_persist` (the final answer's first DB write, or the commit of the
-change limit's kept step — a tool turn's other steps commit before it, and
+`begin_persist` (the final answer's first DB write, or the commit of a
+kept end's step — a tool turn's other steps commit before it, and
 go with a cancel) make `hub.cancel` a no-op from then
 on, so a cancel never interrupts a rollback or tears out an answer already
 landing. `Generation.cancelled` is set BEFORE the task is cancelled: a
@@ -286,7 +317,8 @@ to `WIND_DOWN_TIMEOUT_S` (5 s) before the row is destroyed; a project delete
 and the admin's cleanup wind all their chats down concurrently
 (`asyncio.gather`, one overall bound).
 
-**Shutdown drain.** Lifespan exit cancels `app.state.janitor` first (cheap
+**Shutdown drain.** Lifespan exit cancels `app.state.key_sweeper` (started
+beside the janitor, `keyring.run_sweeper`) and then `app.state.janitor` (cheap
 to stop, so the drain keeps its whole budget), then `app.state.scheduler.stop()`
 (no new dispatch, its deliveries still in their pre-flight stopped with
 `drain` — they claimed nothing; a running automatic turn is never
@@ -298,7 +330,8 @@ the probes to store their partial results (`PROBE_SHUTDOWN_WAIT_S`, 5 s),
 for store-upload finalizers still committing, for the cancelled renders and
 for the disk-page actions in `app.state.disk_tasks`, never cancelled
 (`filestore.FINALIZE_WIND_DOWN_S`, 5 s each), then `feed.close()` (every
-open activity stream ends; uvicorn has already waited on them), then
+open activity stream ends; uvicorn has already waited on them; a re-read
+under way is waited for last, `feed.settled`, 1 s), then
 `hub.drain()` beside `scheduler.wait(WIND_DOWN_TIMEOUT_S)` — every
 in-flight generation gets the same rollback as a user Stop (its file
 changes taken back; a person's text to the draft; an automatic turn,
@@ -377,7 +410,12 @@ each batch).
   `BUNGALOW_UID_HEADER` (`X-Forwarded-User`), username from
   `BUNGALOW_USERNAME_HEADER` (`X-Forwarded-Preferred-Username`, falls back to
   the uid), groups from `BUNGALOW_GROUPS_HEADER` (`X-Forwarded-Groups`) split
-  on `BUNGALOW_GROUPS_SEPARATOR` (`|`). Missing or blank uid → 401 — fail
+  on `BUNGALOW_GROUPS_SEPARATOR` (`|`). Names, groups and the proxy secret are read as
+  UTF-8 (`_reread`; bytes that aren't, as Latin-1); the uid, the key of a
+  person's data, as it always was, `BUNGALOW_ADMIN_USERS` matching either
+  reading. The person's row is written at their first
+  request since the start, when name or admin flag changed, else once a minute
+  (`_note_user`), and never fails the request. Missing or blank uid → 401 — fail
   closed, no default user. `is_admin` iff a NON-EMPTY `admin_group`
   (`BUNGALOW_ADMIN_GROUP`, default `admins`) is among the groups or the uid
   is in `admin_users`, evaluated from the live headers on every request;
@@ -410,9 +448,9 @@ Both modes end in the same uid-keyed upsert into `users` (renames are safe).
 | `db.py` | `connect`, the per-request `get_db` (`DbConnection`), `run_migrations` and its lock; M8.11: a `user_version` above the newest migration file raises `RuntimeError` naming both (a downgrade is refused at startup, the stamp untouched). `Integrity(ok, problems, checked_at)`: the start's integrity check, returned by `run_migrations`. |
 | `sendgate.py` | `CONTINUE_DETAILS` and `wait_notice(notice, step)`: the wait line before a tool turn's second or later request carries `step` and the "continue" wording ("Waiting to continue — another large message is going out first." / "Waiting for the model to continue. This can take a while on a long conversation, or when it's handling other requests."); before the first it is unchanged. M8.9/M8.10: `SendGate` — `budget()` (`limits.send_budget(memory.limit_bytes(), limits.upload_mb_in_force(…))`, read on each acquire), `max_image_bytes()` (the budget over `WEIGHT_FACTOR`), `acquire(weight)` (raises `OverBudget` above the whole budget — nothing oversized is ever admitted; passes when `in_flight + weight ≤ budget` and no waiter is ahead, else queues and runs `_wake` at once — a fitting waiter may be admitted without a wait; `_wake` admits every waiter that fits in order, passing over one that does not unless it is the head and has waited `HEAD_PRIORITY_AFTER_S` 10 s — then nothing behind it goes; returns the seconds waited; cancelled while waiting holds nothing), `release(weight)`; `weight_of(bytes)` = stored image bytes × `limits.WEIGHT_FACTOR` 3 (measured 1.7× at peak with the part-by-part body: the data URLs in the assembled history, one part's JSON in flight, the reads' file cache; back at idle within two seconds of the request going out); zero weight never waits nor counts; `release` floors at zero and logs an over-release; a cancelled waiter is a corpse, dropped on the next wake; `NOTICE_AFTER_S` 1.0 and `QUEUED_NOTICE`; M8.14's `MODEL_PENDING_NOTICE` and `MODEL_PENDING_AFTER_S` 4.0 (the wait line once the request is out — `_pending_noter` in turnrun.py). **The automatic lane**: `acquire(weight, *, automatic=False)` — every request of an automatic turn passes `automatic=True`; `_wake` admits the people's waiters first, the aged-head stop applying to the first PERSON's waiter only, and only once no person's waiter is queued do the automatic waiters get the same pass among themselves (their own aged head); the fast path admits an automatic acquire only when no person's waiter is queued — so an automatic waiter never overtakes a person's, even when it fits, and is never the head a person waits behind (a person may still wait for the seconds an automatic send already admitted holds its weight, released at its first event). A starved automatic waiter keeps its chat, its project's slot and its share of the app cap while it waits (accepted: it waits only while people's waiters are queued, each admitted within the gate's own bound). Module-level `gate`, like `hub`. |
 | `streamhub.py` | `Generation`, `StreamHub`, `Preflight`, module-level `hub`: the in-process registry of generations and the cancel contract; each generation's `id`, `origin` (`user` \| `auto`) and `holder`; cancel reasons and the id check (`Stale`); pre-flights by origin (`begin_user_preflight`, `user_preflight`, `UserFirst`) and pre-emption (`preempt`, `begin_insert`); the `on_start` / `on_idle` / `on_first_event` listeners; `busy` (what the admin's cleanup leaves alone); `Generation.turn_id`, the running send's turn once its user row has committed (the detail's in-flight filter). |
-| `availability.py` | The tri-state table: `classify_listing_failure`, `probe_listing`/`Listing`, `check_availability`/`Availability`. |
+| `availability.py` | The tri-state table: `classify_listing_failure`, `probe_listing`/`Listing`, `EndpointActivity` (an empty listing while Bungalow's own request runs), `check_availability`/`Availability`. |
 | `upstream.py` | The OpenAI-compatible client: `make_client`, `list_models`, `chat_completion`, `chat_completion_stream`, `probe_stream`, the clamp, `prompt_size`, the SSE and `<think>` parsers; the tools on the wire — `tools=` on the request, `_ToolCallAccumulator`, `step_calls` (one predicate for the loop and the wizard), `result_tokens`, `clean_model_text`. M8.10: `_BodyStream` — the request body as chunks (the head, then each message, a multipart message part by part) under an explicit Content-Length summed from a first pass (an ordinary body on the wire, never chunked transfer), the messages dropped once the last chunk is out; both callers `del` their `body`/`messages` behind it and keep only `_scrub_shape(messages)` (text fragments and traces, no image parts) for `_scrubbed_detail`, and `_SSEChunks` drops even that once the status is in — so nothing holds an image past the send. |
-| `routes/me.py` | `GET /api/me` → `{uid, username, is_admin, may_create_projects, modes: {project}}` (`modes.current`); `may_create_projects` is the `BUNGALOW_PROJECTS_GROUP` result alone, and creating a project needs it and `modes.project` both. |
+| `routes/me.py` | `GET /api/me` → `{uid, username, is_admin, may_create_projects, may_encrypt, modes: {project}}` (`modes.current`); `may_create_projects` is the `BUNGALOW_PROJECTS_GROUP` result alone, and creating a project needs it and `modes.project` both. |
 | `modes.py` | Which modes are on. Simple Mode always is; Project Mode is the `project_mode` row in `app_settings` (`PROJECT_KEY`), `on` or `off`, written by `write_project(db, on)` (an upsert that commits; the admin PUT). `project_on(db)` reads it on every request that needs it (a primary-key lookup, nothing cached or invalidated) and closes its cursor, since a streamed upload holds the connection for the whole body: only `on` is on — no row (a new install) is off, and any other value is off with one WARNING per distinct value (`_warned`). There is no environment default. `current(db)` → `{project}`, the shape `/api/me` and the admin routes serve. `refusal()` → the `HTTPException` 403 with `detail` `{error: "project_mode_off", message: "Project Mode is turned off."}` (`OFF_ERROR`, `OFF_MESSAGE`). `require_project_mode(identity, db)` is the router-level dependency of `routes/projects.py`, `routes/files.py` and `routes/mail.py`: identity first (a 401 stays a 401), then the refusal while off, before any ownership check — the flag is app-wide, so answering first reveals nothing. The switch rewrites no data. |
 | `projects.py` | `LAST_ACTIVE`, a project's last activity as one SQL expression (the later of its own `updated_at` and its newest chat's, over `projects p LEFT JOIN conversations c` grouped by `p.id`), read by the project list's columns and the Project cleanup alike; `owned_project` (404 for another user's project, never 403) and `owned_entry(project_id, entry_id, identity, db, kind=None)` — the one lookup for a file-store entry: in that project, owned by the uid, of `kind` when given, else 404 (`folder not found` / `file not found` / `entry not found`); an id that is not 32-hex is the same 404 before any query. Both close their cursor, so no read statement outlives the lookup (a streaming upload holds its connection for the whole body). |
 | `routes/projects.py` | Everything under `/api/projects` except the file store's routes (`routes/files.py`) and the project's mail (`routes/mail.py`); its chat list carries each chat's waiting counts (`mail.waiting_counts`), every project shape its `files_changed_unseen`, and `PUT …/files-seen` (`FilesSeen`) marks the Files tab seen. |
@@ -424,12 +462,14 @@ Both modes end in the same uid-keyed upsert into `users` (renames are safe).
 | `routes/admin.py` | Everything under `/api/admin` (`AdminUser` dependency): endpoint CRUD (`EndpointCreate`/`EndpointUpdate`, the api_key kept unless replaced), the per-model `ModelSettingsUpsert` PUT/DELETE (a full replace but `tools`, kept when omitted; `reasoning.validate_struct`), the wizard routes and the context-probe routes with their in-flight claim (`_claim_in_flight`), the reasoning presets, the prompt presets, `GET`/`PUT /api/admin/settings` (`LimitsIn`, the ten limits) and `GET`/`PUT /api/admin/modes` (`ModesIn`, the Project Mode switch) — both PUTs wake the scheduler. Nothing here reads another user's conversations or prompts; the disk page is `routes/admin_disk.py`. |
 | `routes/admin_disk.py` | Everything under `/api/admin/disk` (`AdminUser`, every route mode-independent): the figures, the two cleanups (preview and run), the janitor on demand, Clear preview cache and the stray review; the two locks' refusals (`busy`, `cleanup_running`). |
 | `disk.py` | The disk page's arithmetic over the database: each person's space by mode (`people`), the one definition of idle (`idle_chats_sql`, `idle_projects_sql`, `idle`), what a cleanup frees (`freed_bytes`, `preview`), the cutoff (`cutoff_for`, `pinned_cutoff`) and `database_bytes`. Reads only. |
-| `deletion.py` | The one delete path for chats and projects, shared by the owners' delete routes and the admin's cleanup: `delete_chat_rows` (an unfinished turn's file changes taken back first, under `BEGIN IMMEDIATE`; the chats' open mail withdrawn before the rows go, `mail.withdraw_deleted_chats`, the mail it withdrew kept on `Deleted.withdrawn` for the caller's `scheduler.cancel_answering` after the commit), `delete_project_rows` (inside the caller's transaction, a `BEGIN IMMEDIATE` taken when it holds none; the owner's route takes it itself before the existence check) → `Deleted`, then `unlink_deleted` after the commit. |
+| `deletion.py` | The one delete path for chats and projects, shared by the owners' delete routes and the admin's cleanup: `delete_chat_rows` (an unfinished turn's file changes taken back first, under `BEGIN IMMEDIATE`; the chats' open mail withdrawn before the rows go, `mail.withdraw_deleted_chats`, the mail it withdrew kept on `Deleted.withdrawn` for the caller's `scheduler.cancel_answering` after the commit), `delete_project_rows` (inside the caller's transaction, a `BEGIN IMMEDIATE` taken when it holds none; the owner's route takes it itself before the existence check) → `Deleted`, then `unlink_deleted` after the commit. `sweep_removed_endpoints` (M16) deletes every removed endpoint no conversation references, after each chat and project delete and at startup; never a live one. |
 
 **config.** Every variable reads absent OR empty as its default (`_value`),
 because compose's bare pass-through and `NAME=` in an env file both hand the
-process `""` — except the three marked literal. `BUNGALOW_DATA_DIR` (literal;
-unset ⇒ `/data` when writable, else relative `data`); `BUNGALOW_UID_HEADER`,
+process `""` — except the two marked literal. `BUNGALOW_DATA_DIR` (unset or
+empty ⇒ `/data` when writable, else relative `data`; an explicit path never
+falls back — an empty one would put the database in the working directory,
+off the volume); `BUNGALOW_UID_HEADER`,
 `BUNGALOW_USERNAME_HEADER`, `BUNGALOW_GROUPS_HEADER`,
 `BUNGALOW_GROUPS_SEPARATOR` (`X-Forwarded-User`,
 `X-Forwarded-Preferred-Username`, `X-Forwarded-Groups`, `|`);
@@ -445,7 +485,8 @@ runtime (M8.7, `limits.py`);
 `BUNGALOW_PROXY_SECRET_HEADER` (`X-Bungalow-Proxy-Secret`);
 `BUNGALOW_PROJECTS_GROUP` (stripped; empty ⇒ everyone may create projects);
 `BUNGALOW_PROJECT_FILE_MAX_MB` (`1024`), `BUNGALOW_PROJECT_QUOTA_MB`
-(`10240`) and `BUNGALOW_MIN_FREE_DISK_MB` (`20480`) — the file store's
+(`10240`) and `BUNGALOW_MIN_FREE_DISK_MB` (unset: 20480, or a tenth of a
+smaller disk, `limits.default_of`) — the file store's
 per-file cap, per-person quota and free-disk floor, defaults an admin may
 override at runtime like the upload caps (`limits.effective` holds a
 default between its floor and its hard cap); `BUNGALOW_MAX_TOOL_STEPS`
@@ -477,7 +518,7 @@ is a display cache); `require_admin` → 403.
 `ALLOWED_CONTENT_TYPES` (`application/json`) → 415, bodyless DELETEs included.
 The exceptions are the two upload routes, `upload_route(method, path)` →
 `"multipart"` (a `MULTIPART_ROUTES` entry, `("POST", "/api/attachments")`)
-or `"stream"` (`STREAM_ROUTE.fullmatch`, `/api/projects/[^/]+/files`, POST
+or `"stream"` (`STREAM_ROUTE.fullmatch`, `/api/projects/[^/]+/(?:files|attachments)`, POST
 only), each with its own type in `_UPLOAD_TYPES`: that type must instead
 carry `UPLOAD_HEADER` (`x-bungalow-upload`) = `UPLOAD_HEADER_VALUE` (`1`) →
 403 "missing upload header" otherwise. At the multipart route anything else
@@ -528,8 +569,19 @@ ids, numbers, states and counts, never a message's text, a `to` value, a
 title or a candidate list (`tests/test_messaging.py` and
 `tests/test_mail_routes.py` watch for markers in each).
 
-**db.** `connect(path)`: `aiosqlite.Row`, `PRAGMA journal_mode=WAL`, `PRAGMA
-foreign_keys=ON`; `get_db` opens one per request. `run_migrations(path)`:
+**db.** `connect(path)`: `codec.Row`, `PRAGMA journal_mode=WAL`, `PRAGMA
+foreign_keys=ON`; `get_db` opens one per request, and the lifespan keeps one
+open for as long as the app runs (`app.state.keeper`), so that the `-wal` and
+`-shm` files, which a full disk has no room to make again, never go. So
+`bungalow.db` alone is never the whole database while the app runs.
+`diskfull.disk_full(exc, data_dir)` is the one rule for a full disk
+(SQLITE_FULL, an I/O or open error with under 1 MB free, ENOSPC, EDQUOT): 507
+`{error: "disk_full", message}` from any route, a turn's `error` terminal
+`disk_full`, with `draft_unsaved: true` when the rollback couldn't store the
+text. A start that meets one serves reads, holds the scheduler and tries the
+startup sweeps again every `SETTLE_AGAIN_S` (30 s; `start_unfinished`, the
+admin settings' `disk_full`, true too while nothing is left on the disk); one that can't open the database logs it and
+fails. `run_migrations(path)`:
 `NNN_name.sql` files in `MIGRATIONS_DIR`, filename order; each numbered above
 `PRAGMA user_version` runs inside one `BEGIN IMMEDIATE` transaction that also
 sets `user_version`, so a failed migration leaves the version untouched.
@@ -547,15 +599,17 @@ names), `origin` (`USER` `"user"` | `AUTO` `"auto"`, `ORIGINS`), `uid`,
 `project_id` and `endpoint_id` (None when the starter didn't say; the send,
 Compact and every automatic start pass them — the feed routes by `uid`) and
 `holder` (an automatic turn's `{for, kind, reply, targets, dispatching,
-chain}`, read by the detail, the feed and the cross-chat cancels; None for a
-person's); set on the way: `cancel_reason`, `first_event`
+chain, title}`, read by the detail, the feed and the cross-chat cancels; None for a
+person's) and `send_id` (the id a person's client gave its send or Compact,
+which a Stop can name before the generation id is known); set on the way: `cancel_reason`, `first_event`
 (`mark_first_event()`, at the upstream `started` event of every turn: once,
 firing `on_first_event`) and `inserting` (`begin_insert()`, called by an
 automatic turn just before its start row's INSERT; `preemptible` = automatic,
 not inserting, not done). `settle()` is the barrier at the ENTRY of every terminal path;
 `begin_persist()` implies it before the first DB write.
 `StreamHub.start(conversation_id, coro_factory, *, kind="send",
-origin="user", uid=None, project_id=None, endpoint_id=None, holder=None)`
+origin="user", uid=None, project_id=None, endpoint_id=None, holder=None,
+send_id=None)`
 raises `AlreadyGenerating` while one is active (a compaction takes the same
 slot) and `UserFirst` (its subclass) for an automatic start while a
 person's pre-flight is open here, fires `on_start` once registered,
@@ -565,7 +619,7 @@ guarantees `finish()` however the coroutine ends, and appends an `error` event
 when THIS call initiated it (False: nothing active, done, `settling`, or
 already cancelled); `reason` is one of `CANCEL_REASONS` (`stop`,
 `preempted`, `project_stop`, `drain`, `delete`, `request_withdrawn`,
-`mode_off`; anything else a `ValueError`), and a `generation_id` naming
+`mode_off`, `key`; anything else a `ValueError`), and a `generation_id` naming
 another than the one running raises `Stale` — every cross-chat cancel
 passes the id it captured, so none reaches a generation that started after
 it looked. It sets `generation.cancel_reason` and `generation.cancelled`
@@ -588,15 +642,16 @@ availability probe, fit check) and a compaction's run BEFORE `start`, so a
 cancel then has no generation to reach. Each registers a `Preflight` (an
 `asyncio.Event` with `automatic` and the first `reason` it was stopped
 with, `stop(reason)`): a person's send or Compact with
-`begin_user_preflight(conversation_id)` — registered, and every automatic
+`begin_user_preflight(conversation_id, *, send_id=None)` — registered, and every automatic
 pre-flight of the chat stopped `preempted`, in one synchronous step with its
 in-flight check, before the sweep's first await (`_claim_preflight`) — and
 the scheduler with `begin_preflight(conversation_id, automatic=True)` in the
 same sync block as its dispatch checks; `end_preflight` in a `finally`.
 `user_preflight(conversation_id)` says whether a person's is open.
-`stop_preflights(conversation_id, *, automatic_only=False, reason="stop")`
-sets every such event (only the automatic ones with `automatic_only`; True
-if any) — a person's Stop leaves `stop` (an automatic one's give-up), a
+`stop_preflights(conversation_id, *, automatic_only=False, reason="stop",
+send_id=None)` sets every such event (only the automatic ones with
+`automatic_only`, only the one with that `send_id` when given; True if
+any) — a person's Stop leaves `stop` (an automatic one's give-up), a
 person's send `preempted` (requeued), a delete `delete` — and the route,
 checking its own right before `start` with no await in between, answers
 cancelled instead: a send writes the message back to the draft
@@ -614,8 +669,11 @@ too. `generating(conversation_id)` is the first half alone — what a
 pre-flight's sweep leaves be (`turnrun.swept_notice`).
 A task cancelled before its first step never enters `_run`, so its `finally`
 never deregisters it: `_reap_unstarted` (a done-callback added by `start`)
-closes the unstarted coroutine, deregisters, and appends a plain `cancelled`
-terminal — nothing ran, so nothing was written. **Listeners**
+closes the unstarted coroutine, deregisters, and appends a `cancelled`
+terminal — nothing ran, so nothing was written; an automatic one's also
+carries `outcome` (`gave_up` for `stop`/`project_stop`, `paused` for
+`drain`/`mode_off`/`key`, else `requeued`), `reason` and `steps: 0`, as an
+automatic turn's cancels say. **Listeners**
 (`listen(on_start=, on_idle=, on_first_event=)` → an unlisten function):
 synchronous callbacks, `on_idle` fired from BOTH deregistration points
 (`_run`'s `finally` and `_reap_unstarted`), after the generation leaves the
@@ -626,18 +684,44 @@ whether a person's generation on that endpoint has no first event yet (a
 compaction counts for its whole run).
 
 **availability.** `AvailabilityReason` = `endpoint_unreachable` |
-`model_not_listed` | `model_disabled` (definitive); `InconclusiveReason` =
-`probe_timeout` | `upstream_timeout` | `upstream_error`.
+`model_not_listed` | `model_disabled` | `endpoint_removed` (definitive); `InconclusiveReason` =
+`probe_timeout` | `probe_interrupted` | `upstream_timeout` | `upstream_error`
+| `listed_nothing`.
 `classify_listing_failure(exc)`: `UpstreamRejected` 504 → `(None,
 "upstream_timeout")`, 502 → `(None, "upstream_error")`, any other status →
 `(False, "endpoint_unreachable")`; `UpstreamTimeout(connect=False)` → `(None,
-"probe_timeout")`; any other `UpstreamUnreachable` → `(False,
-"endpoint_unreachable")`. `probe_listing` → `Listing`; `Listing.live(model)` is
-the picker's tri-state. `check_availability(app, db, conversation)` →
-`Availability(available, reason, endpoint, settings)`: a missing or disabled
+"probe_timeout")`; `UpstreamInterrupted` (a reset, protocol or write error
+after connecting) → `(None, "probe_interrupted")`; any other
+`UpstreamUnreachable` → `(False, "endpoint_unreachable")`. `probe_listing` →
+`Listing`; `Listing.live(model)` is the picker's tri-state.
+
+`EndpointActivity` (the module's `activity`, registered as a hub `on_idle`
+listener): some servers list NOTHING on `/v1/models` while busy with a
+prefill, so an EMPTY listing is judged against Bungalow's own requests.
+`judge(app, endpoint_id, listing)` turns an empty listing into `(None,
+"listed_nothing")` while `ours(app, endpoint_id)` — a hub generation of any
+user on that endpoint (process-wide, compactions included), a wizard run or
+context probe on it (any `wizard_progress` key whose first element is the
+endpoint), or one of those ended (`ended()`: the hub's idle, the wizard
+route's and the probe task's `finally`) less than `LISTED_NOTHING_TAIL_S`
+(15 s) ago — and leaves it definitive otherwise, so a stopped endpoint
+still hides within the tail. A non-empty listing does not end the tail (a
+busy server's empty listings come and go); a listing that names other models
+but not this one is never judged
+(definitive `model_not_listed`). Changes of verdict are logged (endpoint id
+prefix and verdict), never each probe; `reset()` is for tests. In-process:
+a restart forgets every tail, which errs toward hiding. A generation that
+never ends (no timeout by default) keeps its endpoint's empty listings
+inconclusive until it is stopped. Applied by the picker (`/api/models`) and
+`check_availability`; the wizard's reachability step and the admin
+endpoint page report the raw probe.
+
+`check_availability(app, db, conversation)` →
+`Availability(available, reason, endpoint, settings)`: a removed endpoint
+(`removed_at` set) is `(False, "endpoint_removed")` first; a missing or disabled
 `model_settings` row is `(False, "model_disabled")` before any probe; then the
-listing verdict; then `(False, "model_not_listed")`; else `(True, None)`;
-`.wire()` is `{available, reason}`. Only `False` refuses a send.
+judged listing verdict; then `(False, "model_not_listed")`; else `(True,
+None)`; `.wire()` is `{available, reason}`. Only `False` refuses a send.
 
 **upstream.** Constants: `CLAMP_MARGIN_TOKENS` 256, `CLAMP_FLOOR_TOKENS` 16,
 `PROBE_TIMEOUT_S` 5.0, `CONNECT_TIMEOUT_S` 10.0, `DETAIL_MAX_CHARS` 200,
@@ -652,11 +736,15 @@ read/write/pool timeout (Stop is the escape), positive ⇒ per-phase, which on
 a stream bounds each gap between chunks; `connect` is always
 `CONNECT_TIMEOUT_S`. Errors: `UpstreamUnreachable`;
 `UpstreamTimeout(connect=)`, its subclass, `connect=True` only for
-`httpx.ConnectTimeout`; `UpstreamRejected(status, detail, code)` — `detail` is
+`httpx.ConnectTimeout`; `UpstreamRejected(status, detail, code, error_type)` — `detail` is
 dropped entirely if the body echoes any message text (raw or JSON-escaped), a
 replayed `reasoning_content` or the `api_key`, then truncated to
-`DETAIL_MAX_CHARS`; `code` is the body's `error.code` when it matches
-`_ERROR_CODE_RE`. Clamp: `_output_cap(model_settings, size)` =
+`DETAIL_MAX_CHARS`; `code` is the body's `error.code` and `error_type` its `error.type`, each
+only when it matches `_ERROR_CODE_RE` (`context_refusal` reads both against
+`CONTEXT_REFUSALS`); its subclass `UpstreamStreamFailed` is an error the
+endpoint reported inside a stream it opened with a success status
+(`_stream_error`: an `error` with no usable `choices`, a choice finishing
+`error`, or vLLM's top-level `object: error`), its `detail` generic. Clamp: `_output_cap(model_settings, size)` =
 `max(min(max_output_tokens, context_length - size - CLAMP_MARGIN_TOKENS),
 CLAMP_FLOOR_TOKENS)`, sent under the endpoint's `output_cap_param`
 (`max_tokens` when unset); an explicit `output_cap` bypasses it verbatim.
@@ -670,16 +758,17 @@ clamp, when no `size` is given, counts each picture at the row's
 `picture_cost` too. `fragment_for_level` returns the level's
 fragment (`None` ⇒ `{}`; unknown level ⇒ `ValueError`), which `_request_body`
 merges over the body (fragment keys win, the cap param included; `extra_body`
-last). `chat_completion` (buffered; only the
-compaction task calls it) → `{content, reasoning, finish_reason,
-prompt_tokens}`; `chat_completion_stream` (the send path) yields
+last). `chat_completion` (`chat_completion_stream` collected, so an idle bound is one
+there too; only the compaction task calls it) → `{content, reasoning,
+finish_reason, prompt_tokens}`; `chat_completion_stream` (the send path) yields
 `reasoning`/`content` events then one `done` with the assembled texts,
 `stream_options.include_usage` following the endpoint's `send_include_usage`.
 Reasoning channels: `choices[0].delta.reasoning_content` OR `.reasoning` (first
 non-empty wins); else a LEADING `<think>…</think>` block in content —
 `split_reasoning`, and `_ThinkStreamParser` for streams, which never emits a
-partial tag; a later `<think>` is content. `_SSEChunks`: `data:` lines until
-`[DONE]`, undecodable payloads skipped; `UpstreamRejected` on an error status,
+partial tag; a later `<think>` is content. `_SSEChunks`: `data:` lines (`_lines`: ended by a line feed alone, split as
+bytes; httpx would also end them at U+2028, U+2029 and U+0085, which engines
+send as they are) until `[DONE]`, undecodable payloads skipped; `UpstreamRejected` on an error status,
 a non-`text/event-stream` success, or zero `data:` frames — an endpoint
 ignoring `stream: true` fails loudly rather than persisting an empty reply.
 
@@ -693,8 +782,8 @@ different things per engine and parser). `chat_completion_stream(tools=,
 ticks=)` and `probe_stream(tools=)` pass it; `chat_completion` (the
 compaction) takes none. `_ToolCallAccumulator` reads
 `choices[0].delta.tool_calls` on every chunk, keyed by `index` (a delta
-without one joins the call with its id, else the last call unless it
-brings an id of its own, else starts one — engines that omit the index send
+without one joins the call with its id, else the last call unless the
+delta brings an id and that call already has one, else starts one — engines that omit the index send
 one call at a time): a name that starts with the kept one replaces it (llama.cpp re-sends
 the grown name), any other appends; the last non-empty id wins; arguments
 concatenate; at most `TOOL_CALLS_ACCUMULATED_MAX` (64) calls, and arguments
@@ -702,7 +791,8 @@ past `TOOL_ARGUMENTS_MAX_CHARS` (65,536) mark the call `oversize` (a
 2,000-character prefix kept). The stream yields an internal `started` at
 its first SSE chunk of any kind (the route releases the gate weight and
 cancels the wait-line timer there — a step can open with tool-call deltas
-alone) and, with `ticks`, an internal `tick` per chunk for the coalescer;
+alone) and, with `ticks`, an internal `tick` for every chunk that yields nothing
+else (tool-call deltas, the finish and usage chunks) for the coalescer;
 neither is ever relayed. `done` adds `finish_raw` (the engine's value,
 None when no finish chunk arrived — `finish_reason` keeps its `or "stop"`
 default for what is stored), `completion_tokens`, `output_cap` (read back
@@ -748,6 +838,7 @@ engine echoing part of one valid string, bounded by `DETAIL_MAX_CHARS` and
 never relayed to users.
 
 **Small routes.** `GET /api/models`: one entry per ENABLED `model_settings` row
+of an endpoint not removed
 — `{endpoint_id, endpoint_name, model, display_name, vision, tools,
 tool_pictures, tool_writes, picture_tokens, live, reasoning}` (`tools`: a
 project chat on the model is offered the file tools; `tool_pictures`:
@@ -789,7 +880,8 @@ reference versions with no ON DELETE; by the claim rule every such row is
 this project's own, so the space figures hold), then the project (its chats,
 messages, entries and versions, hidden ones included, cascade), then
 releases. Both return `Deleted {stored_paths: {path: size}, blobs: {id:
-size}, projects, chats, attachments, entries}` (`.bytes` the rows' sizes;
+size}, projects, chats, attachments, entries, withdrawn}` (`withdrawn`: the
+ids of the mail the delete withdrew) (`.bytes` the rows' sizes;
 `add` merges batches). `unlink_deleted(data_dir, deleted)` (synchronous,
 for a thread) removes the attachment files, then the blobs with their
 preview directories, best-effort, and returns `(bytes_freed,
@@ -844,12 +936,16 @@ never meets blobs between their commit and their unlink. `_cleanup`
 selects at the pinned cutoff (more than `count` → 409 `changed` with the
 preview's figures, nothing deleted); keeps busy work in `kept_in_use` — a
 chat `hub.busy`, a project with such a chat or an upload slot naming it
-(`_project_busy`); winds the rest down in one `gather` under
-`WIND_DOWN_TIMEOUT_S`; then runs `_batch`es: `BEGIN IMMEDIATE`,
+(`_project_busy`); for projects, first closes the doomed projects and
+their chats to the scheduler (`scheduler.close`) and stops their automatic
+pre-flights (`stop_preflights(automatic_only=True, reason="delete")`),
+forgetting them (`scheduler.forget`) when the run ends; winds the rest down
+in one `gather` under `WIND_DOWN_TIMEOUT_S`; then runs `_batch`es: `BEGIN IMMEDIATE`,
 `CHATS_PER_BATCH` (50) Simple chats or one project, re-selected through
 `disk.idle` narrowed to their ids (cutoff and owner) with busy checked
-again, the `deletion` helper, the commit, `unlink_deleted` in a thread, and
-only then counted (`_Tally`). Before each batch `_stopping` checks
+again, the `deletion` helper, the commit, the feed told (`chats_gone` /
+`project_gone`), `unlink_deleted` in a thread, and only then counted
+(`_Tally`). Before each batch `_stopping` checks
 `state.disk_stop`: once shutdown has set it the run ends at that boundary,
 logs `admin cleanup stopped for shutdown … left=N` and then its usual line.
 A failure, or a cancel of the task itself (`BaseException`), leaves the
@@ -867,10 +963,10 @@ name.
 | `contextprobe.py` | The opt-in context-length probe: a descending needle search that proposes `context_length`; writes nothing. |
 | `compaction.py` | The pure half of compaction: cutoff ladder, summary budget, summary block, the two refusal exceptions. |
 | `attachments.py` | Attachment storage: byte sniffing, image transcoding, text inlining, the uid-scoped layout, the row fragment every reader of attachment rows shares (with the project file version a row may reference) and the wire's `project`, a picture's per-model cost (`picture_cost`), the tool-origin mark and its startup check, the janitor (orphan uploads, crash leftovers, and through `filestore` and `copies` the project store, its preview cache and the attachment copies). |
-| `limits.py` | M8.7/M8.8: the runtime limits — `KEYS` (the two upload caps and, since M9.2a, the file store's `project_file_max_mb`, `project_quota_mb`, `min_free_disk_mb`, `max_tool_steps`, the tool steps one reply may take, `max_file_changes`, the file changes it may make, and `max_messages`, the messages to other chats it may send, each read once per send at its pre-flight; `hop_budget`, the automatic replies one chain may run, set on a chain at its creation and what Allow adds, and `auto_cap`, those running at once app-wide, read by the scheduler at every pass), `BOUNDS` (floor and hard cap: `max_upload_mb` 1–500, `pdf_max_pages` 4–200, `project_file_max_mb` 1–102400, `project_quota_mb` 1–10485760, `min_free_disk_mb` 4096–1048576, `max_tool_steps` 1–50 — low, since each step buffers its deltas for replay and re-reads the history — `max_file_changes` 1–200, each change a whole copy of a text file of at most 1 MiB, and `max_messages` 1–64, each message waiting in another chat's window until its next turn; `hop_budget` 1–100 and `auto_cap` 0–8, 0 holding every automatic turn), `MEMORY_KEYS` (the two whose ceiling follows memory), `ceilings(limit_bytes)` (what the container allows, for `MEMORY_KEYS` only: a sixteenth of memory in MiB for the upload, one page per 64 MiB, within the bounds), `ceiling_of(key, tops)` (a memory key's ceiling, else its hard cap — a disk key never follows memory), `stored` (the `app_settings` overrides; out-of-bounds or unparsable rows ignored and logged), `effective(db, settings)` → `{limits: {key: {value, saved, default, floor, ceiling, source, clamped}}, memory: {limit_bytes, source, send_budget_bytes, max_image_bytes}}` with `value` the saved-or-default held between the floor and the ceiling (logged once per clamp: "raised to its floor", "clamped … by the container's memory" for a memory key, "clamped to its most allowed" for a disk key; only an environment default can be out of bounds, a saved value is checked on PUT), `in_force` (the values alone, for the upload routes, the file store, the send, Allow and the scheduler), `write` (null deletes). M8.10, the memory envelope (the hub's replay buffer is outside it — see Process memory): `UPLOAD_CONCURRENCY` 4 (the upload read gate's count) and `UPLOAD_READ_FACTOR` 2, `IDLE_BYTES` 100 MiB, `DECODE_ENVELOPE_BYTES` 800 MiB, `RENDER_ENVELOPE_BYTES` 320 MiB, `fixed_envelope(upload_mb)`, `send_budget(limit_bytes, upload_mb)` (the container less the envelope, floored at `SEND_BUDGET_FLOOR_BYTES` 64 MiB — the floor means "does not fit"), `envelope_fits`, `WEIGHT_FACTOR` 3; `effective` remembers the upload cap in force (`upload_mb_in_force(limit)` — unknown yet: the ceiling, the conservative answer) so the send gate reckons its budget without a database read; `main.py` primes it at startup. |
+| `limits.py` | M8.7/M8.8: the runtime limits — `KEYS` (the two upload caps and, since M9.2a, the file store's `project_file_max_mb`, `project_quota_mb`, `min_free_disk_mb`, `max_tool_steps`, the tool steps one reply may take, `max_file_changes`, the file changes it may make, and `max_messages`, the messages to other chats it may send, each read once per send at its pre-flight; `hop_budget`, the automatic replies one chain may run, set on a chain at its creation and what Allow adds, and `auto_cap`, those running at once app-wide, read by the scheduler at every pass), `BOUNDS` (floor and hard cap: `max_upload_mb` 1–500, `pdf_max_pages` 4–200, `project_file_max_mb` 1–102400, `project_quota_mb` 1–10485760, `min_free_disk_mb` 4096–1048576, `max_tool_steps` 1–50 — low, since each step buffers its deltas for replay and re-reads the history — `max_file_changes` 1–200, each change a whole copy of a text file of at most 1 MiB, and `max_messages` 1–64, each message waiting in another chat's window until its next turn; `hop_budget` 1–100 and `auto_cap` 0–8, 0 holding every automatic turn), `MEMORY_KEYS` (the two whose ceiling follows memory), `ceilings(limit_bytes)` (what the container allows, for `MEMORY_KEYS` only: a sixteenth of memory in MiB for the upload, one page per 64 MiB, within the bounds), `ceiling_of(key, tops)` (a memory key's ceiling, else its hard cap — a disk key never follows memory), `stored` (the `app_settings` overrides; out-of-bounds or unparsable rows ignored and logged), `effective(db, settings)` → `{limits: {key: {value, saved, default, floor, ceiling, source, clamped}}, memory: {limit_bytes, source, send_budget_bytes, max_image_bytes}}` with `value` the saved-or-default held between the floor and the ceiling (logged once per clamp: "raised to its floor", "clamped … by the container's memory" for a memory key, "clamped to its most allowed" for a disk key; only an environment default can be out of bounds, a saved value is checked on PUT), `in_force` (the values alone, for the upload routes, the file store, the send, Allow and the scheduler), `write` (null deletes). M8.10, the memory envelope (the hub's replay buffer is outside it — see Process memory): `UPLOAD_CONCURRENCY` 4 (the upload read gate's count) and `UPLOAD_READ_FACTOR` 2, `IDLE_BYTES` 100 MiB, `DECODE_ENVELOPE_BYTES` 800 MiB, `RENDER_ENVELOPE_BYTES` 320 MiB, `KDF_ENVELOPE_BYTES` 256 MiB (one Argon2id derivation), `fixed_envelope(upload_mb)`, `send_budget(limit_bytes, upload_mb)` (the container less the envelope, floored at `SEND_BUDGET_FLOOR_BYTES` 64 MiB — the floor means "does not fit"), `envelope_fits`, `WEIGHT_FACTOR` 3; `effective` remembers the upload cap in force (`upload_mb_in_force(limit)` — unknown yet: the ceiling, the conservative answer) so the send gate reckons its budget without a database read; `main.py` primes it at startup. |
 | `memory.py` | M8.8: `limit_bytes()` → `(bytes, source)`: cgroup v2 `memory.max`, else v1 `memory.limit_in_bytes`, else the SMALLER of a quarter of host `MemTotal` and the assumed 2 GiB (`"host"` — inside a container `/proc/meminfo` is the host's, and `--cgroupns=host` or a limited parent slice shows no limit of its own, so the fallback must not scale with the host), else the assumed 2 GiB (`"unknown"`); read on each call, a `docker update` applies live. M8.10: the startup warning is `limits.envelope_fits` (the memory less the fixed envelope at the upload cap in force must leave the send floor), logged by `main.py` with the numbers; otherwise an INFO line states the send budget. |
-| `pdf.py` / `pdfworker.py` | PDF → page images (M8.6): `render_pages` runs `pdfworker` as a child process under `RLIMIT_AS` (512 MB), `RLIMIT_CPU` (`cpu_budget(max_pages)`: `RENDER_CPU_PER_PAGE_S` 0.3 per allowed page, at least `RENDER_CPU_SECONDS` 20 — M8.11; a 1 KB shading bomb pinned a slot for the whole minute, and a dense 200-page document needs more than 20) and a wall clock of twice that (`wall_budget`; `RENDER_TIMEOUT_S` is a test override, None by default), at most `RENDER_CONCURRENCY` (2) app-wide; the worker initialises forms (filled fields render), writes PNG per page or JPEG q85 when the PNG would pass `JPEG_THRESHOLD` (300 KB — scans and photos), and returns `RenderedPage(data, mime, extension)`; every failure but the worker's own verdicts (`encrypted`, `too_many_pages`, `unreadable`) is `PdfRefused("unreadable")`. M9.2a: `run_worker(source, out_dir, *, max_dim, max_pages, mode, cpu_s, wall_s, max_bytes=None)` is the one child run (a cancel kills the child) — `PdfRefused(code)` only for the worker's own verdicts, `PdfWorkerFailed` for a timeout, a kill by its limits, a crash, an unknown code or output that is not a verdict; `render_pages` maps both to `PdfRefused("unreadable")` as before. The worker takes an optional fifth argv `MODE` (`WorkerMode`: `strict`, the default — refuse past the page cap — or `first`: render the first `MAX_PAGES` pages whatever the length, verdict `{"pages": rendered, "total": n}`) and, in `first` mode only, a sixth `MAX_BYTES`: it stops after the page that takes the bytes written past it, `pages` counting what was rendered; `render_file_first(source, out_dir, *, max_dim, max_pages, max_bytes=None, cpu_s=None, wall_s=None)` → `(rendered, total)` reads a project file by path and writes its pages straight into a scratch directory (a preview's); the budget defaults to `max_pages`'s. A third mode, `pages` (a sixth argv `PAGES`: comma-separated 1-based numbers, at most `MAX_PAGES` of them), renders only those pages, each as `page-NNNN` under its own number, whatever the document's length — a page past the end is skipped — verdict `{"pages": [numbers written], "total": n}`; `render_file_pages(source, out_dir, *, max_dim, numbers, cpu_s, wall_s)` → `(written, total)` runs it and checks the verdict against the files written (`PdfWorkerFailed("malformed output")` otherwise). It serves `view_file`'s pictures and every copy remake (`copies.ensure_pages`), and never refuses past a page cap. The worker's per-page render is one `_write_page`, shared by the three modes. |
-| `routes/attachments.py` | `POST /api/attachments` (images, text, and PDFs via `_store_pdf`) and `GET /api/attachments/{attachment_id}`. |
+| `pdf.py` / `pdfworker.py` | PDF → page images (M8.6): `render_pages` runs `pdfworker` as a child process under `RLIMIT_AS` (512 MB), `RLIMIT_CPU` (`cpu_budget(max_pages)`: `RENDER_CPU_PER_PAGE_S` 0.3 per allowed page, at least `RENDER_CPU_SECONDS` 20 — M8.11; a 1 KB shading bomb pinned a slot for the whole minute, and a dense 200-page document needs more than 20) and a wall clock of twice that (`wall_budget`; `RENDER_TIMEOUT_S` is a test override, None by default), at most `RENDER_CONCURRENCY` (2) app-wide; the worker initialises forms (filled fields render), writes PNG per page or JPEG q85 when the PNG would pass `JPEG_THRESHOLD` (300 KB — scans and photos), and returns `RenderedPage(data, mime, extension)`; every failure but the worker's own verdicts (`encrypted`, `too_many_pages`, `unreadable`) is `PdfRefused("unreadable")`. M9.2a: `run_worker(source, out_dir, *, max_dim, max_pages, mode, cpu_s, wall_s, max_bytes=None, pages=None)` is the one child run (a cancel kills the child) — `PdfRefused(code)` only for the worker's own verdicts, `PdfWorkerFailed` for a timeout, a kill by its limits, a crash, an unknown code or output that is not a verdict; `render_pages` maps both to `PdfRefused("unreadable")` as before. The worker takes an optional fifth argv `MODE` (`WorkerMode`: `strict`, the default — refuse past the page cap — or `first`: render the first `MAX_PAGES` pages whatever the length, verdict `{"pages": rendered, "total": n}`) and, in `first` mode only, a sixth `MAX_BYTES`: it stops after the page that takes the bytes written past it, `pages` counting what was rendered; `render_file_first(source, out_dir, *, max_dim, max_pages, max_bytes=None, cpu_s=None, wall_s=None)` → `(rendered, total)` reads a project file by path and writes its pages straight into a scratch directory (a preview's); the budget defaults to `max_pages`'s. A third mode, `pages` (a sixth argv `PAGES`: comma-separated 1-based numbers, at most `MAX_PAGES` of them), renders only those pages, each as `page-NNNN` under its own number, whatever the document's length — a page past the end is skipped — verdict `{"pages": [numbers written], "total": n}`; `render_file_pages(source, out_dir, *, max_dim, numbers, cpu_s, wall_s)` → `(written, total)` runs it and checks the verdict against the files written (`PdfWorkerFailed("malformed output")` otherwise). It serves `view_file`'s pictures and every copy remake (`copies.ensure_pages`), and never refuses past a page cap. The worker's per-page render is one `_write_page`, shared by the three modes. |
+| `routes/attachments.py` | `POST /api/attachments` (images, text, and PDFs via `_store_pdf`), `GET /api/attachments/{attachment_id}`, and `POST /api/projects/{id}/attachments` (an encrypted project's attachment upload, raw body). |
 
 ### reasoning.py
 
@@ -1041,8 +1137,8 @@ reduced to `USAGE_KEYS` ints by `usage_counts`. Steps, in `STEP_IDS` order:
    `matrix` key so `stepMatrix` renders it; `overhead` (cold leg A's
    prompt tokens less the control's, beside `tools.reckoned_tokens`) is
    stored for revisiting the template allowance and not rendered;
-   `usage_seen` is true when any accepted sample, the control included,
-   carried usage, and the client words the no-usage caveat from it (the
+   `usage_seen` is true when the control or any trial's call (cold, warm
+   or the last) carried usage, and the client words the no-usage caveat from it (the
    detail doesn't repeat it). A `Trial`'s
    report never carries arguments, content, the code word or the returned
    name. `Sample` gains `code` (the router's error code) and `step` (what
@@ -1118,7 +1214,9 @@ reduced to `USAGE_KEYS` ints by `usage_counts`. Steps, in `STEP_IDS` order:
 9. `context_length` — `info`, asserted not tested; reports `room =
    context_length − max_output_tokens − upstream.CLAMP_MARGIN_TOKENS`.
 
-Steps 3–8 send `WIZARD_OUTPUT_CAP` (1024) under step 2's honoured name and
+Steps 3–8 send `WIZARD_OUTPUT_CAP` (1024) under step 2's honoured name —
+the tools and picture steps' controls and cost baseline send
+`TOOLS_BASELINE_CAP` (16), their retries twice the cap — and
 never read an existing row's fragments. A run is about 50 requests: 45
 before the tools step, then per level the control plus four (two when the
 model makes no call), plus any retries; the picture step adds per level
@@ -1253,11 +1351,16 @@ the budget.
 `sniff(data)` is phase one (cheap): `Image.open` over `IMAGE_FORMATS` only
 (`PNG`, `JPEG`, `GIF`, `WEBP`, `BMP`, `TIFF`, `AVIF` — an allowlist because
 EPS shells out to Ghostscript and text-encoded formats would become pixels),
-then `_check_pixel_cap` against `MAX_IMAGE_PIXELS` (25 MP, `ImageTooLarge` →
+then `_check_work` (before a decode: a JPEG's first picture may have at most
+`MAX_JPEG_SCANS`, 50, counted by `_jpeg_scans` as the decoder walks the file —
+stray bytes stepped over, segments skipped, nothing past its end marker — and
+a TIFF's tile at most the pixel cap; 413 `UNSAFE_IMAGE`) and `_check_pixel_cap` against `MAX_IMAGE_PIXELS` (25 MP, `ImageTooLarge` →
 413; `Image.MAX_IMAGE_PIXELS` is set to None so Pillow's tiering is not
 duplicated); an image returns open for `decode_image`. Otherwise: an ISO-BMFF
-`_HEIF_BRANDS` head, a `%PDF-` prefix (even when ASCII throughout), a NUL, or
-invalid UTF-8 → `UnsupportedType` (415) whose message names HEIC/HEIF, PDF,
+`_HEIF_BRANDS` head → `UnsupportedType` (415, "HEIC/HEIF images can't be
+decoded here…"); a `%PDF-` prefix (even when ASCII throughout) →
+`PendingPdf`, which the caller renders; a NUL or invalid UTF-8 →
+`UnsupportedType` (415) whose message (`_unsupported_message`) names
 Word/Excel/PowerPoint (`PK\x03\x04` plus `word/`, `xl/`, `ppt/`), ZIP or
 UTF-16 (`_UTF16_BOMS`, or NUL-interleaved text in the first
 `UTF16_PROBE_BYTES`); valid UTF-8 → `Processed(kind="text", mime="text/plain",
@@ -1296,9 +1399,10 @@ every reader takes its version branch first (the GET's `_version_response`,
 the history's `_version_part`), so none reaches it; `delete_files` skips `None`;
 `write_file` is temp + fsync + `os.replace`. `sanitize_filename` is
 display-only (Cc/Zl/Zp and `_BIDI_CONTROLS` dropped, `FILENAME_MAX_CHARS`
-255, `"file"` when empty). `inline_text_block(filename, text, *, preceding)`
+255, `"file"` when empty). `inline_text_block(filename, text, *, preceding="", longest_before=0)`
 fences the text with a backtick run one longer than any in `text` or
-`preceding` (min 3) and `text name="…"` as the info string, so neither the
+`preceding` — or `longest_before`, from a caller that tracks the longest run
+itself — (min 3) and `text name="…"` as the info string, so neither the
 file nor an open fence in the user's message can break out. `rows_out` is the
 `attachments` array on a message — `{id, kind, filename, mime, size,
 source_id, page, project}`, and on a tool's picture (`origin` =
@@ -1370,7 +1474,8 @@ when missing or the file is empty; 404 unless the pair is an enabled
 `MultiPartParser(max_files=1, max_fields=4)` at `cap + FORM_OVERHEAD_BYTES`;
 Content-Length is refused when honestly oversize but never trusted to
 accept; 413 over the effective byte cap (`limits.effective`, the admin's
-override or the env default), 400 for a malformed body or a
+override or the env default), 408 when no chunk arrives for
+`UPLOAD_IDLE_TIMEOUT_S` (30 s, `gates.BodyStalled`), 400 for a malformed body or a
 `ClientDisconnect` ("upload aborted"). `sniff` runs on the default pool; an
 image needs the row's `vision` (422 "This model can't see images" before any
 decode) and is decoded on `gates.TRANSCODE_POOL` (`TRANSCODE_CONCURRENCY` 2,
@@ -1423,7 +1528,9 @@ Each project holds files and folders; a file is a list of immutable
 versions; a version's bytes are a per-user content blob on disk. A project's
 chats attach versions to messages: such an attachment row references a
 version (`attachments.version_id`) and owns no bytes, and every delete path
-honours it. The invariants:
+honours it. In an encrypted project the store, copy and PDF functions take
+`project_id` and seal what they write (see "Backend modules: encrypted
+projects"); the signatures below leave that parameter out. The invariants:
 
 - **Upload bodies are streamed, never held.** The store upload is a raw
   `application/octet-stream` body under its own gates (one per person, four
@@ -1469,8 +1576,8 @@ honours it. The invariants:
   own project's rows.
 - **Readers are derived metadata.** A version's reader fields come from its
   bytes (and, for Office packages, its name) at upload, and may later be
-  completed — an unprobed PDF's page count at its first preview, or when a
-  `view_file` render learns it — or
+  completed — an unprobed PDF's page count at its first preview, its first
+  attach, or when a `view_file` render learns it — or
   re-derived by a newer classifier (`reader_rev`), never changing the bytes.
 - **The janitor never writes a project table** except through the one
   release in `attachments.sweep_orphans`; its store, cache and copies jobs
@@ -1503,7 +1610,7 @@ honours it. The invariants:
   deletes), and counts toward the owner's quota; an entry a turn created
   records the turn and where it put it (`created_turn_id`,
   `created_parent_id`, `created_name`). A tool write is a version with
-  `message_id` set; the user's uploads, Replace and Restore leave all six
+  `message_id` set; the user's uploads, Replace, Restore and hand edits leave all six
   NULL, and a revert's copy carries the chat and turn but no `message_id`.
   A version the owner made by applying a proposal is a tool write of the
   reply that proposed it (its turn, its tool row as `message_id`) with
@@ -1534,7 +1641,7 @@ honours it. The invariants:
   copy (`hidden_at`, `undone_at` NULL, `action` not `reverted`) — has a
   `turn_id` and was written after the project's `files_seen_at` (NULL:
   never looked, so every such version), and so is every folder above it.
-  An upload, Replace, Restore or applied proposal decides as the person's
+  An upload, Replace, Restore, hand edit or applied proposal decides as the person's
   own, so it marks nothing; an Undo leaves the version it went back to deciding. Only `PUT
   …/files-seen` moves the stamp (never backwards, never `updated_at`): to
   the visit's listing's `seen_upto` when given (the earlier of it and now),
@@ -1578,7 +1685,7 @@ identical re-uploads and empty files add rows but no bytes), `BATCH_MAX`
 to thousands of times its size).
 `READERS`, `READER_NOTES` and `ACTIONS` are the code-validated values of
 columns with no CHECK — `ACTIONS` the person's own `uploaded`, `replaced`,
-`restored`, a model's `created`, `written`, `edited`, `appended`, and
+`restored`, `hand_edited`, a model's `created`, `written`, `edited`, `appended`, and
 `reverted` (Undo or Stop putting a file back); `TEXT_CODECS` maps
 `text_encoding` to the codec that reads the bytes back. `LOW_DISK_MESSAGE`
 ("The server is low on disk space, so uploads and file changes are paused.
@@ -1622,7 +1729,7 @@ in its thread.
 
 **Readers.** `classify(part, sink, name, *, app, uid)` → `Reader`, first
 match wins: a `%PDF-` head → `pdf` with `pdf_pages` NULL (counted at the
-first preview); an image by magic bytes only (`image_magic`: PNG, JPEG, GIF,
+first preview or attach, or by a `view_file` render); an image by magic bytes only (`image_magic`: PNG, JPEG, GIF,
 WEBP, BMP, TIFF, AVIF) at most `IMAGE_READER_MAX_BYTES` → its header read on
 `gates.TRANSCODE_POOL` under the person's `decode_gate` (Pillow reads some
 crafted files whole at open, so nothing larger ever reaches it) → `image`
@@ -1698,7 +1805,7 @@ rows to the composer must keep it. Taking a turn's writes back holds no
 version either: a file it created goes through `delete_entries`.
 
 **Store writes** (the transaction bodies every writer shares — the upload
-route, a model's writes, the revert — each run in the caller's `BEGIN
+route, the hand edit, a model's writes, the revert — each run in the caller's `BEGIN
 IMMEDIATE`, committing nothing, with store-level refusals the caller words:
 `routes.files._refused` as today's HTTP shapes, `tools.commit_refusal` as
 tool results). `StoreRefused(code, **facts)`: `quota {used, quota,
@@ -1798,7 +1905,7 @@ turn's tool writes, not undone and not a `reverted` copy:
 | otherwise | `undo` | a `reverted` copy of B, or nothing when L holds B's bytes already |
 
 `by` is `{kind: "you"}` for a version with no `turn_id` (an upload,
-Replace, Restore) or with `applied_from_message_id` (a proposal the owner
+Replace, Restore, hand edit) or with `applied_from_message_id` (a proposal the owner
 applied, `_author`), else `{kind: "chat", conversation_id, title}` (the
 owner's own title; both null for a deleted chat). The rule reads bytes and
 liveness, never who wrote what, so Stop then Undo, two Undos, another
@@ -1840,7 +1947,7 @@ number (owner-scoped) and `previous_id`, the nearest older visible
 version. It adds `writer` (`{conversation_id, title, number}` when the
 version has a `turn_id` — a tool write, or a revert's copy, naming the
 chat whose turn was taken back; all three null once that chat is deleted;
-null for the person's own upload, Replace or Restore), `applied`
+null for the person's own upload, Replace, Restore or hand edit), `applied`
 (`applied_from_message_id` set: the person applied it from a proposal of
 `writer`'s reply), `undone` (`undone_at` set), `previous_id`,
 `parent_version_id` and `turn_base_version_id` (a diff's two ends).
@@ -1989,7 +2096,10 @@ or counted on through at most `LINE_COUNT_TAIL_BYTES` (16 MiB) past the
 window, a line too long for the carry left out whole after the window
 counted as one; `deadline` and `cancel` checked per chunk (`ReadStopped`). The
 whole-blob `read_text` is never used by a tool — a project file can be a
-gigabyte. `search_text(sources, needle, *, max_bytes, deadline,
+gigabyte. `normal(text)` is NFC for text a person or model wrote: a line with
+more than `MARKS_MAX` (64; UAX #15's stream-safe limit is 30) combining marks
+in a row stays as stored, because sorting them is quadratic in one call that
+no deadline or Stop can interrupt. `search_text(sources, needle, *, max_bytes, deadline,
 max_matches, per_file, cancel, context=100)` → `SearchResult {matches,
 searched, unreadable, files_with_matches, stopped}`: literal and
 case-insensitive — an ASCII needle found in the lowered raw chunks (ASCII
@@ -2375,7 +2485,7 @@ Moved out of `routes/attachments.py` so the memory envelope
 asks: `TRANSCODE_CONCURRENCY` 2 and `TRANSCODE_POOL` (the Pillow decodes and
 the store's header reads), `decode_gate(app, uid)` (a `Semaphore(1)`
 per uid on `app.state.decode_gates`), `render_gate(app)`
-(`pdf.RENDER_CONCURRENCY` app-wide). `bounded_stream(request, limit,
+(`pdf.RENDER_CONCURRENCY` app-wide). An attachment upload holds one of `UPLOAD_CONCURRENCY` places from its first byte until it is stored (`_upload_place`: one per person, 503 after `UPLOAD_WAIT_S`), so bodies waiting for a decode are bounded; `floor_bps` ends one that trickles. `bounded_stream(request, limit,
 idle_s)` yields the body's non-empty chunks, raising `BodyOverLimit` past
 `limit` and `BodyStalled` after `idle_s` without a chunk; both upload
 routes read through it. `TOOL_CONCURRENCY` 2 and `TOOL_POOL`: the file
@@ -2420,14 +2530,14 @@ told the reply's changes are used up. The invariants:
   `tool_calls`), their tool rows (`role = 'tool'`, one per call, carrying
   the call's id) and one final row — save a turn the change limit ended,
   which has no answer and ends on tool rows, the last carrying `turn_end`
-  (`changes_limit`): a turn ending on a step or tool row without it was
+  (a kept end, `KEPT_END_CODES`): a turn ending on a step or tool row without it was
   never finished, and the sweeps take it back. Every row carries the starting row's
   id as `turn_id`, the starting row its own, and deleting the starting row
   cascades the rest. A call and its results commit in one transaction
   (engines reject orphans), and a turn is removed whole or not at all.
 - **Only the final answer is behind the persistence barrier.** Steps commit
   as they run and go with a Stop; `begin_persist` is taken at the final
-  answer (or at the change limit's kept end: at the kept step's commit,
+  answer (or at a kept end: at the kept step's commit,
   which carries its `turn_end`, or before the belt's own mark), after
   which a cancel is a no-op as before — a Stop never lands on a turn
   already marked kept.
@@ -2540,6 +2650,12 @@ told the reply's changes are used up. The invariants:
   keeps what it made (the change limit's end, above), and the loop guard
   or the step limit on a write once the changes are used up keeps it too —
   never a removal.
+- **Regenerate is Undo, then the same send** (M20): never a message tree —
+  the old reply, its file changes and its mail go as Undo takes them; to
+  keep it, fork first. What is replayed is the message (text, uploads,
+  level); the model, tools, limits and system prompt are the chat's now.
+  The draft is never touched by either half; any exit after the take-back
+  returns the text to it.
 - **Undo reaches beyond its conversation**: the project's chats share its
   files, so a revert changes what other chats read. Undo takes the store's
   write lock before it reads, and its file digest (`GET …/file-changes`)
@@ -2548,8 +2664,13 @@ told the reply's changes are used up. The invariants:
 - **Write content rides the wire once.** The detail clips a write call's
   arguments to `TOOL_PREVIEW_CHARS` (`arguments_chars`; `GET
   …/messages/{id}` serves them whole), `tool_result` carries no content,
-  and a path only in a proposal, and every later request replays a committed `write_file` content or
-  `append_file` text as a short stand-in (`toolloop.replayed_call`); one
+  and a path only in a proposal, and a committed `write_file` content or
+  `append_file` text replays as sent only within its own reply, up to
+  `toolloop.WRITE_REPLAY_CAP` characters (32,000; `toolloop.replays_raw`),
+  so the model can see what it just wrote, while the request fits that
+  way (else its ok writes go as stand-ins, and each step's room counts
+  them so); longer, in every later reply and in a summary, as a short
+  stand-in (`toolloop.replayed_call`); one
   that failed or didn't run replays as stored (its result asks for the
   same content again), save one refused for want of room, whose whole
   replay couldn't fit ("[N lines, X KB; not saved]"), and a write kept as
@@ -2563,7 +2684,8 @@ told the reply's changes are used up. The invariants:
   refused write replays as "not saved" too (`replayed_call(refused=True)`),
   and within the reply now running its refused writes, proposals included,
   replay as sent, newest first within `toolloop.PROPOSAL_RAW_BUDGET`
-  characters (`toolloop.raw_calls`, under `toolloop.RAW_ARGUMENTS`).
+  characters (`toolloop.raw_calls`, under `toolloop.RAW_ARGUMENTS`), while
+  its ok writes keep their stand-ins.
   The stored row never changes. A finished turn that called a tool
   the chat isn't offered now — `view_file` without pictures, a write tool without
   usage — is flattened whole, a write call as a line saying what it asked
@@ -2682,7 +2804,7 @@ told the reply's changes are used up. The invariants:
   (`tools.RELAYED_CARRIED`) only when it is automatic or its claim took
   something (a piece gone before the claim renders nothing). Otherwise
   `mail.relayed_context` — a mail row still linked to a start row of the
-  chat and no longer in flight (not `delivered`), the running turn's own
+  chat, whatever its state, the running turn's own
   excluded — makes it `context` (`RELAYED_CONTEXT`). That link is the
   database's record of what the history and the summary hold: compaction
   deletes no row, Undo is refused behind a summary, and taking the carrying
@@ -2861,7 +2983,8 @@ told the reply's changes are used up. The invariants:
   cancels the turn around the hub; its project's slot is freed by its task's
   done-callback however it ends; `stop()` leaves running turns to the drain.
 - **A lone automatic start row is taken back only where no live turn can
-  own it**: at startup; by the scheduler's clock sweep, for a chat no
+  own it**: at startup; at its encrypted project's unlock, for a chat
+  nothing holds; by the scheduler's clock sweep, for a chat no
   generation or pre-flight holds (asked again with the write lock held —
   a start row is written only by a generation already registered); and by
   any sweep when this process holds that turn's pending end. A pre-flight
@@ -2920,7 +3043,8 @@ caller's transaction, before the messages are deleted — whose SET NULL
 would otherwise leave them unsent, indistinguishable by their link from the
 person's own uploads — and hands back whose versions to release.
 `return_turn(conn, conversation_id, turn_id, *, draft, reason,
-carried=RETURNED, data_dir=None, release=(), settle=None)` → `Returned` is
+carried=RETURNED, data_dir=None, release=(), settle=None, seen=None,
+swept=None)` → `Returned` is
 THE rollback — every way a turn is taken back goes through it, never a
 fork; `draft` None is an automatic turn's (the draft is never touched),
 `carried` what becomes of the mail it carried (`RETURNED`, held for the
@@ -2929,15 +3053,20 @@ again — an automatic turn's end), and `settle(conn)` whatever else the end
 does, in the same transaction once that mail waits again (an automatic
 turn's give-up, a chain pause, Undo's take-back) — and
 `return_to_draft(conn, conversation_id, user_message_id, content, *,
-data_dir=None, release=(), reason="returned")` is it with the start row's
-text as the draft. It takes a turn out in one
+data_dir=None, release=(), reason="returned", seen=None, swept=None)` is it
+with the start row's text as the draft (`seen`, the client's last-saved
+draft, and `swept`, the text the pre-flight's sweep put back, let
+`unclaimed_draft` tell the send's own autosave from a newer draft when the
+start row was never persisted). It takes a turn out in one
 transaction — the caller's, or a `BEGIN IMMEDIATE` it takes when the
 connection holds none (rolled back there on a failure, and re-raised) —
 and commits. `Returned` is the list of dropped top-level rows `[{id,
 filename, why}]`, as callers have always read it (they JSON-encode it and
 take its `len`), with `.dropped` the same, `.files` the turn's file
-revert (`filestore.RevertReport`, None when it names nothing) and `.mail`
-(`MailBack {withdrawn, returned}`, the mail ids, None likewise). First, when
+revert (`filestore.RevertReport`, None when it names nothing), `.mail`
+(`MailBack {withdrawn, returned}`, the mail ids, None likewise) and
+`.draft`, the draft as the merge stored it (None when there is none, and
+for an automatic turn's). First, when
 a turn id is given, `filestore.revert_turn` for the chat's owner
 — keyed on the plain turn id, so the order against the deletes is not
 load-bearing, but first so the report names paths before anything goes —
@@ -2950,10 +3079,10 @@ requests, and the answers it gave still `queued` at their askers,
 recording `reason` — the end's code (`stopped`, a failure's, `undone`,
 `swept`) — and `mail.return_carried` then puts what it carried
 (`delivered` or `read`) back to `queued` (held `returned` unless
-`carried` is `REQUEUE`; a reminder withdrawn instead), then `settle`, and
-a request it answered whose answer was just withdrawn back to wait —
+`carried` is `REQUEUE`; a reminder withdrawn instead), putting a request
+it answered whose answer was just withdrawn back to wait —
 `queued`, held `returned`, when this turn carried it, `read` when an
-earlier turn did; then `drop_tool_pictures` over every
+earlier turn did — and then `settle`; then `drop_tool_pictures` over every
 row of the turn (`turn_id` or the start's own id), never returned; the
 turn's other rows deleted explicitly, then the starting row (its attachment
 links SET NULL, the cascade a belt); the returned uploads — `origin IS
@@ -2965,7 +3094,9 @@ picture, and of `release` (the owners of pictures a caller already dropped:
 Undo deletes its `after` rows by id, their pictures first, before calling
 this), in the same transaction; unless `draft` is None, the draft merged as before (a persisted user row: prepend over
 a newer draft, equal content plain-written, empty content leaving it; none
-persisted: a stored prefix overwritten, anything else merged); after the
+persisted: what `unclaimed_draft` calls the send's own autosave — NULL,
+equal to `seen`, a trimmed prefix of the text, or `swept` over one —
+overwritten, anything else merged); after the
 commit the released blobs unlinked when `data_dir` is given (else the
 janitor's). The send's rollback (`reason` = the turn's end, else
 `stopped`), Undo (`undone`) and the sweep (`swept`) all use it
@@ -2974,11 +3105,13 @@ janitor's). The send's rollback (`reason` = the turn's end, else
 `[(conversation_id, turn_id)]`: conversations whose last row is a tool row
 or an assistant row with `tool_calls` and no `turn_end` (with `lone_auto`,
 or an automatic start row alone) — a turn a hard kill left without its
-answer, or one whose rollback's own cleanup failed, never one the change
-limit ended and kept — of the given chats or of all (a row with no turn id
+answer, or one whose rollback's own cleanup failed, never one a kept end
+ended — of the given chats or of all (a row with no turn id
 left out); `deletion.delete_chat_rows` reads it too.
-`sweep_unfinished(conn, data_dir, conversation_id=None, *, running=())` →
-`Swept {count, files, mail}` returns each such turn to its draft with the
+`sweep_unfinished(conn, data_dir, conversation_id=None, *, running=(),
+lone_auto=False)` → `Swept {count, files, mail, text, withdrawn,
+draft_text}` (`text`: a person's turn's text came back to the draft,
+`draft_text` that text; `withdrawn`: orphaned mail withdrawn) returns each such turn to its draft with the
 starting row's text — an automatic one with no draft, what it carried
 requeued (its chain paused at startup with every other, by the lifespan's
 `mail.pause_waiting`) — each in its own `BEGIN IMMEDIATE` (`conn` holds no
@@ -2988,11 +3121,16 @@ pre-flights pass `hub.generating`), so a turn a generation started or
 finished since the read is left alone; its file changes taken back,
 `files` the reverts merged (None when they name nothing); a lone user row
 is left alone (it wrote nothing: writes commit with a step), and a lone
-automatic start row is taken back only by the startup call
-(`unfinished_turns(…, lone_auto=True)`, the `_LONE_AUTO` clause), where
-nothing can still be writing it — the pre-flights of a send, a compaction
-and an automatic turn never count one; nothing is generated; it logs a
-count. It then runs the mail belt,
+automatic start row is taken back by the startup call, by the
+scheduler's tick (`lone_auto=True`, with `running` naming every chat a
+generation or pre-flight holds, asked again under the write lock — a start
+row is written only by a generation already registered), and by any sweep
+when that turn's end is pending here (`unfinished_turns(…, lone_auto=…)`,
+the `_LONE_AUTO` clause) — a send's or compaction's pre-flight never
+counts one otherwise; nothing is generated; it logs a count. For one
+conversation with nothing live there, its `pending` mail whose sending
+turn is gone is withdrawn next (`mail.has_orphaned`, then under the write
+lock `mail.withdraw_orphaned`, `withdrawn` the count). It then runs the mail belt,
 `mail.sweep_stranded` for the same scope and `running` (`mail`, the count
 settled; a failure is raised for one conversation and logged by type
 across all; outside a transaction it reads first and takes the write lock
@@ -3006,7 +3144,9 @@ rest still go back — one bad turn never keeps another chat's; for one
 conversation (the pre-flights of a send, a compaction and an automatic
 turn, once the in-flight 409 has passed) the failure is raised:
 `turnrun.swept_notice` (`sweep_back`, which also returns the text put
-back, `Swept.draft_text`, for the send's draft clear) refuses 503 `busy` (a `Refusal`), and a revert is the `earlier_reply_undone` notice, said on
+back, `Swept.draft_text`, for the send's draft clear) refuses 503 `busy` (a `Refusal`), and a revert is the `earlier_reply_undone` notice
+(also for text alone coming back: `files: []`, `turns.EARLIER_TEXT_BACK`
+"Your earlier unfinished message was put back in the composer."), said on
 every answer that follows (the stream's first notice, or `notices` on a
 refusal or an early terminal — `_refused_after_sweep`), so no send
 replays a half turn, no compaction seams on one, and no file changes
@@ -3206,7 +3346,8 @@ path through `resolve_path(want="file")` and its latest visible version
 a text file; use read_file to read it.", a stored-only one → "No reader can
 open … (<note>)." (`not_a_picture`); then the room — no reply pictures
 left (`reply_used_up_result`: `REPLY_PICTURES_TEXT`, "Not shown: this
-reply's pictures are used up") sets `exhausted` to `REPLY_LIMIT`, no bytes
+reply has shown 32 pictures, the most one reply may. Answer from what you
+have.", its chip "Not shown: this reply's pictures are used up") sets `exhausted` to `REPLY_LIMIT`, no bytes
 (`exhausted_result`: `PICTURES_EXHAUSTED_TEXT`, "Not shown: this
 conversation's pictures have reached what one send can carry. Answer from
 what you have.") to `BYTE_ROOM`; none left in the step
@@ -3501,7 +3642,8 @@ that ran after all (a deferred one never ran, so its repeat is not the
 same call again) and records the calls that ended `error:changed` in
 `retries`. `markers(step, limit, repeated, *, writes=False)`: the last-step
 marker on every result of step `limit`, the repeat marker on a repeated
-call — their `_WRITES` wording, "… and undoes its file changes", where the
+call — their `_WRITES` wording (`tools.LAST_STEP_MARKER_WRITES`,
+`tools.REPEAT_MARKER_WRITES`), "… and undoes its file changes", where the
 chat is offered writes. `Allocation(room_left, room, tails, floors=None)`:
 `reserve = max(RESERVE_MIN_TOKENS 2048, room // 10)` stays
 unallocated so the next request fits; every call's minimum (its floor —
@@ -3543,9 +3685,17 @@ clipped to `EDIT_TEXT_CHARS` 300), "[Called append_file on P: 12 lines]",
 or "[Called write_file with arguments that weren't valid]" — and a
 `send_message` call as whom it addressed with its text clipped: `[Called
 send_message to #2, asking for an answer: "…" (1,234 characters)]`.
+`replays_raw(call, *, running)` is whether a call whose result was `ok`
+replays as sent: in the running reply, when its `content` / `text` is at
+most `WRITE_REPLAY_CAP` characters (an arm, `BUNGALOW_ARM_WRITE_REPLAY_CAP`,
+default 32,000; `edit_file` never); decided by the call alone, so a raw
+write stays raw for the rest of its reply. The default was chosen, not
+measured: the next reply's first request sends those writes as stand-ins,
+so the engine processes the conversation again from the first of them,
+and that cost grows with the cap.
 `replayed_call(call, *, number=None, saved=True, written=True)` is a
-committed call as every later request replays it (the history applies it
-to a call whose result was `ok`, with `saved=False` to one refused for want
+committed call as later requests replay it once it doesn't replay as sent
+(the history applies it to a call whose result was `ok`, with `saved=False` to one refused for want
 of room, and with `written=False` to every write kept as a proposal or
 found proposed, whose `edit_file` `new_text` is replaced too, `_REFUSED_OF`;
 any other failed or unrun call replays as stored, its result asking for
@@ -3571,7 +3721,14 @@ the line an applied proposal's replayed result adds (the version applying
 made, the path clipped like a call line). `room_left(room, prompt, message)`: the room less
 the request's prompt and the step's own message as the next request
 replays it — `replayed_step(calls)`, each write at its longest stand-in
-(`LONGEST_NUMBER`), since a write that commits replays only that; one
+(`LONGEST_NUMBER`), since a write that commits replays at most that once
+the raw replay of its reply's writes doesn't fit (the caller subtracts what
+those took beyond their stand-ins from the prompt, `raw_excess`, so a write
+is never refused room its stand-in would have — an estimate, chars // 4,
+taken off the engine's measurement: where the written text tokenises
+lighter than 4 characters a token the remainder can sit a little below the
+engine's true count of the stand-in payload, a gap main's max(measured,
+estimate) didn't have); one
 that fails is charged its whole replay as its result is spent
 (`unsaved_tokens`), and a refused one replays as "not saved". The early ends: `STEP_LIMIT`,
 `LOOP_GUARD`, `OUT_OF_ROOM`, `CUT_OFF` (`LIMIT_ENDS`) and
@@ -3608,9 +3765,10 @@ changes proposes nothing. A step ending kept on `PROPOSAL_REPEATED` or
 before it the same way, never a removal. The measurement's arms are module switches
 read once through `tools.arm` (`BUNGALOW_ARM_<name>`), defaulting to the
 shipped choice: `RAW_ARGUMENTS`, `PROPOSAL_RAW_BUDGET`, `KEPT_ENDS`,
-`PROPOSAL_REPEAT_END`, `MESSAGES_KEPT_END` (and `tools.PROPOSAL_NAMES_FILE`).
-A value set that is no integer in the arm's range (0–1 for a switch,
-`RAW_BUDGET` 0–1,000,000, `REPEAT_END` 2–100) raises `tools.ArmInvalid` at
+`PROPOSAL_REPEAT_END`, `MESSAGES_KEPT_END`, `WRITE_REPLAY_CAP` (and
+`tools.PROPOSAL_NAMES_FILE`). A value set that is no integer in the arm's
+range (0–1 for a switch, `RAW_BUDGET` and `WRITE_REPLAY_CAP` 0–1,000,000,
+`REPEAT_END` 2–100) raises `tools.ArmInvalid` at
 import, so the app does not start; the values in force are in
 `tools.ARMS`, logged in one INFO line at startup ("measurement arms: …").
 `end_detail(reason, steps, limit, *, pictures=None, viewed=False,
@@ -3653,18 +3811,20 @@ per request; merges `reasoning`/`content` deltas into one event when
 `DELTA_FLUSH_S` (0.1) has passed since the last, when `DELTA_FLUSH_CHARS`
 (2048) are pending, when the kind changes, before any other event and at
 `done`; the first delta goes out at once, and `tick` (fed by the stream's
-internal `tick` on every chunk, tool-call deltas and the usage frame
-included) runs the time check, so a stalled engine holds back at most the
+internal `tick` on every chunk that yields no delta — tool-call deltas
+and the usage frame included) runs the time check, so a stalled engine holds back at most the
 last 0.1 s. Applied to every generation, tools or not.
 
 ### The loop (`run_turn` and `_run_step`, `turnrun.py`)
 
 **The pre-flight.** `plan_turn(app, db, conversation, stop, *, uid,
 content="", attachment_ids=(), carry=(), reasoning_level=None,
-streamed=False, dispatch=None)` → `TurnPlan` is every turn's pre-flight,
+streamed=False, dispatch=None, draft_seen=None, keep_draft=False,
+taken_back=None)` → `TurnPlan` is every turn's pre-flight,
 whoever starts it, with its `Preflight` (`stop`) registered by the caller:
-`swept_notice` first (the sweep; its notice becomes `earlier`, set on any
-refusal after it), then the mail plan (`_mail_plan` → `mail.plan`) and the
+`sweep_back` first (the sweep; its notice becomes `earlier`, set on any
+refusal after it, and the text it put back, with `draft_seen`, tells the
+send's own autosave from a newer draft — `turns.unclaimed_draft`), then the mail plan (`_mail_plan` → `mail.plan`) and the
 claimable uploads (`_claimable_attachments`), the availability probe, the
 reasoning level, the tools and limits in force, the fit check with the
 mail chosen to ride, and the copies — before anything is written. Every
@@ -3705,7 +3865,7 @@ next turn. The pre-flight hands it all to the task as its `TurnPlan`
 = its id; the mail it carries claimed in that insert's transaction, see
 "mail.py") the task sets `generation.turn_id`, and the `ToolContext` gets
 `mail_fit` = `_mail_fit` bound to the generation's connection, the owner,
-the data dir and the turn, `targets` = the plan's `target_ids`, and
+the data dir and the turn, `targets` = `plan.mail_plan.target_ids`, and
 `relayed` / `relayed_reason`: `carried` when `plan.relayed` and the turn
 is automatic or its claim took something (what the claim took is what
 renders), else `context` when `mail.relayed_context(conn, chat,
@@ -3722,8 +3882,14 @@ chat's words, else not relayed. Then, per request:
    `running_turn_id` (the steps so far, traces replayed, a view's pictures
    as content parts); `size = prompt_size(history, previous prompt_tokens,
    reckoned, picture_tokens=)` — the same tools array, so no delta inside a
-   turn — over `room` → `out_of_room`, decided here, or from the engine's
-   own refusal (2).
+   turn — over `room` with the reply's ok writes replayed raw
+   (`laid.raw_writes`) is assembled again with `raw_writes=False`, then,
+   still over with its proposals replayed raw (`laid.raw`), with
+   `raw_arguments=False` too (stand-ins, reckoned whole), so no reply ends
+   for room the raw replay alone took. The smaller shape (`shapes`,
+   `_smaller_shape`) stays to the reply's end, and a count measured in one
+   shape is never the prefix of another; still over `room` → `out_of_room`,
+   decided here, or from the engine's own refusal (2).
 2. `chat_completion_stream(tools=offered, ticks=True, size=size)`:
    `started` releases the gate weight and cancels the wait-line timer;
    deltas go through the `Coalescer`. From the second request on, a
@@ -3732,9 +3898,15 @@ chat's words, else not relayed. Then, per request:
    `exceed_context_size_error`; the wording is never read) ends the turn as
    `out_of_room`, not `upstream_rejected` — what the steps read didn't fit
    after all. A vLLM refusal names nothing and stays `upstream_rejected`.
+   First, though, either (any 400) sends the same step's request once more
+   as stand-ins, when it held raw replays (`again`: no new step, no second
+   wait at the gate).
 3. `step_calls(done, used_ids)` — only when tools were offered; a chat
-   without them ignores any calls an engine sends. `final` → the answer
-   (below); `cut` → `tool_call_cut_off`; then `belt` = the turn's changes
+   without them ignores any calls an engine sends. A stream that just ended
+   (`finish_reason` `upstream.CUT`: no finish reason, no `[DONE]`, no error)
+   → the text so far is the answer, marked, its calls never run; with no
+   text and no earlier step, or in an automatic turn, `UpstreamStreamFailed`
+   instead. `final` → the answer (below); `cut` → `tool_call_cut_off`; then `belt` = the turn's changes
    were already used up (`turn.changes_exhausted`) and the request called
    a write tool, and `kept` = `belt` once an earlier step's stored results
    told the model so (`turn.changes_told`) — the change limit's end
@@ -3746,10 +3918,11 @@ chat's words, else not relayed. Then, per request:
    may only answer; its calls neither run nor are stored — a turn makes at
    most `limit + 1` requests; `pictures` = `turn.pictures_exhausted` when
    the refused request called `view_file`; `relayed` =
-   `turn.relayed_refusals` when it called a write tool, so the end names the
-   rule only when the model was still asking to write), unless `belt`: then
-   the turn
-   ends kept, without this request's step; Project Mode read again before
+   `turn.relayed_refusals` whenever the reply holds a proposal
+   (`turn.proposals`), so the end is put down to the rule), unless the turn
+   ends kept instead, without this request's step: on `belt` (the change
+   limit's end), when it is `kept` already (the messages limit's), or with
+   `KEPT_ENDS` on when the reply holds a proposal (kept as `step_limit`); Project Mode read again before
    any call runs.
 4. `_run_step(…, per_picture=, ends_kept=)`: in a `relayed` turn every
    well-formed write (`tools.proposable`) among the first `STEP_CALLS_MAX`
@@ -3839,10 +4012,13 @@ chat's words, else not relayed. Then, per request:
    `version_id`, `copy_dim`, `origin` `tool`, `token_estimate` the
    picture cost; a render that learned a PDF's count fills `pdf_pages` on
    the owner's versions of those bytes that had none; when `ends_kept`,
-   `turn_end = 'changes_limit'` on the step's last tool row, the landing
-   (`mail.land_turn` with the plan's targets: the turn's sends go, what it
-   carried is read, the requests it targets answered with the kept end's
-   stand-in once nothing holds them) and
+   `turn_end` = the kept end's code (`kept_end`, one of `KEPT_END_CODES`)
+   on the step's last tool row, the landing (`land`, the runner's
+   `landing`: `mail.land_turn` with `plan.mail_plan.target_ids`, and for an
+   automatic turn its chain and `mail.charge`; `mail.land_turn` alone when
+   none is passed — the turn's sends go, what it carried is read, the
+   requests it targets answered with the kept end's stand-in once nothing
+   holds them) and
    `begin_persist` (a Stop from here is refused); commit — a
    cancel or failure anywhere in it rolls back, leaving nothing, and in a
    `finally` `_release_placed` unlinks every blob the step's writes placed that no
@@ -3940,16 +4116,19 @@ chat's words, else not relayed. Then, per request:
    `file_proposals.applied_number` and its path).
 
 The answer: `begin_persist`, the final row with `turn_id` and the stamp,
-`mail.land_turn(…, targets=plan.target_ids)` (the landing, also on the
-belt's kept end below; a kept step's own commit already made it: the
+`landing` (`mail.land_turn(…, targets=plan.mail_plan.target_ids, chain=,
+budget=, changes_allowed=)`, plus `mail.charge` for an automatic turn; also
+on the belt's kept end below; a kept step's own commit already made it: the
 answers go to their askers in this same commit), the title (only from typed text or an
 attachment's name — a send that only carries notes titles nothing, so the
 first one the user writes titles the chat),
-`updated_at`, commit, `done {…, turn_id, steps}`. **The change
-limit's end** (`kept`, after its step committed, or before it when the
-guard or the step limit tripped on the write): `begin_persist` (already
+`updated_at`, commit, `done {…, turn_id, steps}`. **A kept end**
+(`kept`, with `kept_end` one of `KEPT_END_CODES`: the change limit, the
+messages limit, a repeated proposal, or the step limit in a reply holding
+a proposal; after its step committed, or before it when the guard or the
+step limit tripped): `begin_persist` (already
 taken by the kept step, just before its commit), no answer row — the kept
-step's own commit carried `turn_end = 'changes_limit'` on its last tool
+step's own commit carried `turn_end` = `kept_end` on its last tool
 row, so `turns.unfinished_turns` never takes it for a half turn, not even
 after a crash straight after that commit, and no Stop can reach it once
 it is marked; after the belt (no step stored) `unmarked` writes it here
@@ -3957,8 +4136,10 @@ on `turn.last_row`, the previous step's last tool row — the title and
 `updated_at` as for an answer, commit, then `done {type, content: "",
 reasoning: null, finish_reason (the last request's,
 "tool_calls"), prompt_tokens (the last stored step's), turn_id, steps,
-notices: [kept_notice(changes_max, proposed=)]}` (`proposed` when the turn
-was relayed); `turn.end` = `changes_limit` for the
+notices: [notice]}` — `kept_notice(changes_max, proposed=)` for the change
+limit (`proposed` when the turn was relayed; `auto_kept_notice` for an
+automatic turn), `kept_end_notice(kept_end, step_limit, automatic=)` for
+the others; `turn.end` = `kept_end` for the
 log, and the buffered 201 carries `assistant_message: null` with the
 notice appended to `notices`. `TurnEnded`
 is caught beside the other handlers: `settle`, `rollback_to_draft(relayed=)`
@@ -3976,13 +4157,18 @@ counting; an unanswerable question counts as yes), then the `error` terminal
 `{error, status (403 for project_mode_off, else null), code: null,
 detail: end_detail(…, files, pending), steps, limit? (step_limit),
 pictures_exhausted? (`"byte_room"` | `"reply_limit"`), pictures_viewed?
-(true, on an `out_of_room` end after the reply showed pictures), repeated?
+(true, on an `out_of_room` end after the reply showed pictures),
+only_wrote? (true, on one whose steps read nothing), repeated?
 (`loop_guard`: `"file_call"` | `"message"` | `"list_chats"`),
 relayed_refusals? (`step_limit`: `TurnEnded.relayed`, when above 0), draft,
 dropped_attachments?, files?, files_pending?}`. Every other handler (a
-Stop, an upstream failure, `OverBudget` at a later step, `IntegrityError`,
-the attachment race, the internal catch-all) removes the whole turn the
-same way and adds `steps`, `files` and `files_pending`. A terminal
+Stop, an upstream failure, `OverBudget` at a later step, an
+`IntegrityError` with the conversation row still present, the attachment
+race, the internal catch-all) removes the whole turn the same way and adds
+`steps`, `files` and `files_pending` — except an `IntegrityError` once the
+conversation is provably gone (`_conversation_row_gone`, the delete race):
+the terminal is `error: conversation_gone` with no rollback, its writes
+0-row no-ops against deleted rows. A terminal
 appended before the sweep's `earlier_reply_undone` notice was (a Stop
 while queued, `conversation_changed`, and the errors that can come
 before the user row is stored) carries `notices: [that notice]`
@@ -4007,8 +4193,9 @@ Every gate acquire passes `automatic=True` and every request
 fires at each turn's upstream `started`, a person's included (the
 scheduler's endpoint rule). Its history renders the start row with
 `mail.render_turn_text(…, automatic=True)`. Its landing is the same commit
-plus `mail.charge` (and the chain pause at `changes`), and a kept end's
-notice is `auto_kept_notice(changes_max, proposed=True)` ("This automatic
+plus `mail.charge` (and the chain pause at `changes`), and a change
+limit's kept end's notice is `auto_kept_notice(changes_max, proposed=True)`
+(the other kept ends take `kept_end_notice(…, automatic=True)`) ("This automatic
 reply stopped at its limit of 32 file changes. The changes it proposed are
 kept for you to apply."): an automatic turn is always relayed, so its
 changes are proposals, which take the chain's changes and the reply's
@@ -4016,7 +4203,8 @@ limit as writes would. Every end
 short of a landing goes through `rollback_auto(outcome, code)`:
 `_auto_end` maps the cancel reason or the end's code — `stop` and
 `project_stop` → `gave_up` / `stopped`, `drain` → `paused` / `restart`,
-`mode_off` and `project_mode_off` → `paused` / `mode_off`, `preempted`,
+`mode_off` and `project_mode_off` → `paused` / `mode_off`, `key` →
+`paused` / `key`, `preempted`,
 `delete` and `request_withdrawn` → `requeued`, a step-limit end put down
 to writes kept as proposals (`relayed`) → `failed` / `relayed_read_only`, any other
 failure code → `failed` / itself (`internal` when not in
@@ -4035,10 +4223,10 @@ committed; a rollback that fails sets `pending` and keeps the settle —
 `outcome` in place of `draft` (`returned_fields`): `cancelled {outcome,
 reason, steps, files? | files_pending?}` (`reason` the generation's
 `cancel_reason`: `stop`, `project_stop`, `preempted`, `request_withdrawn`,
-`delete`, `drain` or `mode_off`; null on `aborted`), `error {…, outcome}`;
+`delete`, `drain`, `mode_off` or `key`; null on `aborted`), `error {…, outcome}`;
 a generation the hub reaped before its first step gets `cancelled
 {outcome, reason, steps: 0}` from the hub (`gave_up` for `stop` /
-`project_stop`, `paused` for `drain` / `mode_off`, else `requeued`). Once
+`project_stop`, `paused` for `drain` / `mode_off` / `key`, else `requeued`). Once
 the insert commits what it claimed, it refreshes the owner's feed for its
 chat and project. After the landing
 or the rollback it wakes the scheduler (`_wake`; every landing does, a
@@ -4110,7 +4298,9 @@ checks against it, and a test parses this module and holds every `UPDATE
 mail SET state` to a row whose actor is the function making it, and every
 row of the parts built back to a function that makes it.
 
-**Rendering** (`render_turn_text(pieces, content, *, attached=False)`,
+**Rendering** (`render_turn_text(pieces, content, *, attached=False,
+automatic=False)` — `automatic` renders an automatic start row: the blocks
+and `auto_line`, or `AUTO_TEXT` with no pieces —
 called by `_history_message` for every start row from one `carried_by`
 query, and for the new turn from the pieces the send chose, `attached`
 whether the row has attachments): with no pieces exactly `content`;
@@ -4161,7 +4351,11 @@ its label alone. The labels:
   (N characters), so it was left out.]`; one stored with no text (pointing
   at a request still in view) `[Reminder (from the app, not the user):
   request R7 from chat #3 “Planner”, earlier in this conversation, is still
-  waiting for your answer.]`.
+  waiting for your answer.]`;
+- taken back — `[About chat #4 “Researcher”'s answer to your request R7
+  (from the app, not the user): the user took it back. What you already
+  did with it stands; the request waits in Researcher for an answer
+  again.]` (an automatic answer the asker already had, undone).
 
 A notice's sender snapshot names the chat it is about (the request's
 recipient; for a reminder, its asker), with `sender_id` NULL. Every
@@ -4192,15 +4386,19 @@ snapshot's title: whitespace runs made one space, controls, format
 characters and separators dropped (`upstream.clean_model_text`), then
 `“ ” " [ ] \``, clipped to `TITLE_MAX_CHARS` 60 ("Untitled" when nothing
 is left). `rendered_tokens(pieces)` is what they add to a turn counted
-with `upstream.result_tokens` per block plus the longest of the three
-tails (0 for none); `run_tokens(pieces)` that of each leading run (a
+with `upstream.result_tokens` per block plus the longest line that can
+follow them — the larger of the fixed tails (`_TAIL_TOKENS`), the
+`auto_line` and, when there is one, the `answer_line` (0 for none); `run_tokens(pieces)` that of each leading run (a
 block's bytes never depend on what follows it), which Compact's plan
 reads; `select_fitting(pieces, room)` the longest leading run that fits;
 `unsent_note(..., kind=)` sizes a note or a request before it is stored (a
 request numbered `UNSENT_NUMBER`, 9,999,999, so it is never sized shorter
-than the number it gets), and `unsent_reminder(request, *, restate=True)`
+than the number it gets), and `unsent_reminder(request, *, restate=True, unanswered=())`
 the reminder `remind` would store, byte for byte (with no text when not
-`restate`).
+`restate`). `unanswered(conn, request_id)`: the numbers of the request's own
+questions that the person stopped or took back (held `returned`), which
+nothing else tells their asker; the reminder keeps them in `call_id`
+(`unanswered:4,7`) and its label says that no answer came.
 
 **Addressing.** `resolve(conn, *, owner_uid, project_id, sender_id, to)`
 → `Chat(id, number, title)` or `Unresolved(code, message, candidates)`,
@@ -4274,7 +4472,8 @@ never left out, it is the question) — then as much of `riding`, in arrival
 order, as still fits; with no targets it is `select_fitting`.
 
 **Landing and the answering rule.** `land_turn(conn, conversation_id,
-turn_id, *, targets=())` → `Landed {queued, withdrawn, read, answered,
+turn_id, *, targets=(), chain=None, budget=HOP_BUDGET,
+changes_allowed=CHANGES_ALLOWED, now=None)` → `Landed {queued, withdrawn, read, answered,
 answers, waiting, notices, chain}` is the one landing hook, inside the
 commit that lands the turn (the answer's, or the kept step's), after its
 last row is written. The turn's `pending` mail → `queued` (`queued_at`)
@@ -4329,7 +4528,8 @@ reminder takes its request's. An automatic turn starts no chain:
 in the chain of the piece that dispatched it. A chain's other columns are
 the automatic replies' accounting: `used` (automatic turns landed),
 `requests`, `changes` and `seconds` (their cost, for the banner), `paused`
-(NULL, `budget`, `changes`, `stopped`, `restart` or `mode_off`, `PAUSES`;
+(NULL, `budget`, `changes`, `stopped`, `restart`, `mode_off` or `key`,
+`PAUSES`; `key` an encrypted project's chain whose key left the server;
 `stopped` is accepted by Resume but set by nothing now: a chat's Stop gives
 up instead) and `banner_hidden_at` (Leave paused).
 
@@ -4372,8 +4572,9 @@ and the caller rolls the whole insert back. `carried_by(conn, chat)`
 groups every linked piece by its start row, in arrival order, whatever
 its state. `relayed_context(conn, chat, *, excluding=None)` is whether the
 chat's history or summary holds another chat's words: a piece still linked
-to one of its start rows (`delivered_in_message_id`) and no longer in
-flight (`state` not `delivered`), `excluding` the running turn's — the
+to one of its start rows (`delivered_in_message_id`), `excluding` the
+running turn's — whatever its state, so one a kill left `delivered` counts;
+the detail excludes the live turn's — the
 link stays while the carrying turn does (compaction deletes no row; Undo
 is refused behind a summary) and taking the turn back clears it. The
 conversation detail's `relayed_context` and `run_turn`'s `context` reason
@@ -4520,7 +4721,7 @@ of a paused chain rides. `claim_dispatching(conn, chat, start_row_id,
 dispatching)` is the guarded claim inside the start row's insert
 transaction (still `queued` here, no hold, chain not paused, project not
 stopped; the caller checks the mode and the epoch in the same
-transaction). `give_up(conn, chat, *, dispatching, targets, code)`, in
+transaction). `give_up(conn, chat, *, dispatching, targets=(), code, carried=None)`, in
 the rollback's transaction once what the turn carried waits again: each
 target request held `failed:<code>` here for the user (queued, or taken up
 earlier and still `read` — its carrying row stays in the history) with a
@@ -4528,7 +4729,7 @@ notice to its asker; the dispatching piece held likewise; a re-run with no
 target holds every answer and failure notice it would have folded, so none
 starts it again. `return_dispatching` (the epoch moved: a request held
 `returned`). `charge(conn, chat, turn_id, *, owner_uid)` → `(charged,
-paused)`, in the landing commit: one hop to each chain `_charged` names
+paused)`, in the landing commit: one hop to each chain `charged_chains` names
 (the start row's, and each chain whose request, answer or dispatching
 notice it carried — never one it merely touched with a note), with its
 `turn_cost` (requests = assistant rows, seconds = its first row to its
@@ -4577,6 +4778,20 @@ for its length, named by title); `_tools_changed` answers `messaging` when the l
 tools is what the latest reply carried; `mail_left_waiting_notice(count,
 *, notes_only)` ("notes", or "messages" when answers or notices are among
 those left).
+
+**Frozen copies (M18).** A fork copies the mail its copied turns carried
+into `mail_copies` (`copy_carried`): the snapshots and text as they were,
+no live ids, keyed to the copied row. `carried_by` returns them as pieces
+with every id None, so they render byte-identical; `relayed_context` counts
+them, so a fork of a chat holding other chats' words proposes its writes.
+No lifecycle query reads the table. `fork_open_mail` works out whether a
+note was sent or received in the source, for the fork note; `owned_copy`
+serves one copy to `GET /api/mail/{id}` when `owned` finds no live piece
+(a Dismiss of a copy's id is 404: `dismiss` reads only `mail`), and
+`carried_by` reads `mail` then `mail_copies` (`_copies`). Every assembly
+takes its system message from `fork.system_prompt(conversation)`: the
+snapshot prompt, then — when `fork_note_sent` or `fork_note_received` is
+set — a blank line and `fork.note`.
 
 ### scheduler.py
 
@@ -4707,7 +4922,7 @@ chat and project of theirs. **The snapshot** (`snapshot(conn, uid)`, the
 stream's first frame and `GET /api/projects/activity`'s answer;
 `snapshot(conn, uid, settings, *, exclude=None)`) is
 `{type: "snapshot", projects: {id: {running, queued, cause, auto_paused,
-paused, needs_you}}, chats: {id: {project, busy, generation_id, kind,
+paused, needs_you, key_until}}, chats: {id: {project, busy, generation_id, kind,
 for, work, since, unread, waiting_requests, waiting_answers}}}`, listing
 only projects and chats with something to show (the rest have the
 defaults). `running` is the project's running automatic turn, `{chat,
@@ -4747,7 +4962,7 @@ an automatic turn) and `turn_ended
 cancelled | error, error?}` from the hub's listeners (a generation with no
 `uid` publishes nothing); `chat {project, chat, unread, waiting_requests,
 waiting_answers}` — a chat's marks, whole — and `project {project,
-auto_paused, paused, needs_you}` — a project's pauses, whole — by
+auto_paused, paused, needs_you, key_until}` — a project's pauses, whole — by
 re-reading the database (`refresh(uid, *, project_id=None, chats=())`,
 `refresh_project`: coalesced per person by one worker task, and nothing at
 all while the person has no stream open; a turn's start refreshes its chat
@@ -4791,6 +5006,204 @@ project chat 403 while the mode is off, a Simple chat's always served):
 it stamps `seen_at` — never `updated_at` — answers `{seen_at}` and
 refreshes that chat's marks on the owner's streams.
 
+## Backend modules: encrypted projects
+
+An encrypted project's text is sealed at rest; the server holds its key in
+memory only while a browser has it unlocked. Rollout: creation is offered
+to the uids in the `app_settings` row `encrypted_projects` (`{"mode":
+"allow", "uids": [...]}`; `{"mode": "all"}` for everyone; no row, no one;
+always only to those with `may_create_projects`).
+Files, attachments and the file tools work (E2); so do mail and automatic
+replies, under chain keys (E3, below).
+
+**Keys.** At creation a random 256-bit project key K is wrapped under a KEK
+from Argon2id (256 MiB, t=5, p=1, a random salt; the parameters stored as
+JSON in `projects.kdf`) with AES-256-GCM, AAD `bk1/wrap|<pid>`
+(`projects.wrapped_key` = `BKW‖ver‖nonce‖ct`). One derivation at a time
+(`encryption._kdf_gate`); its 256 MiB is in `limits.fixed_envelope`. Five
+failed passwords per user and project in a minute, then 429 `too_many_attempts`, checked
+before the derivation. A password is 12–1024 characters after NFC.
+
+**Sealed values.** `crypto.seal_text`: AES-256-GCM under HKDF(K,
+`bk1/text`), stored as a BLOB `BK1‖ver‖len(pid)‖pid‖nonce‖ct‖tag`, AAD
+`BK1‖ver‖pid` — a value moved to another project fails to open. Sealed:
+a chat's title, draft, system prompt and its name, summary and fork
+titles; a message's content, reasoning, tool calls and tool summary. Not
+sealed: ids, timestamps, counts, models, token numbers, roles, sizes, and
+(E4, migration 032) the project's name, so a locked project shows it; a
+name sealed before 032 is rewritten plain at the next unlock
+(`routes/projects._unseal_name`, after the password verifies, `updated_at`
+untouched; one that does not open is logged and left sealed, and the
+unlock still succeeds; the project routes then give it as a null name). Writers call `codec.seal(pid, value)` /
+`codec.seal_for(conn, cid, value)`, which pass a plain project's values
+through. Migration 029's triggers (less the two 032 drops for
+`projects.name`) refuse a plain value in an encrypted project's sealed column and a sealed value anywhere else, so a missed
+writer fails loudly instead of leaking.
+
+**Reading.** `db.connect` sets `row_factory = codec.Row`: a BK1 value
+opens on access with the key the request holds (`keyring.key_for`), cached
+per row; without one it raises `keyring.ProjectLocked`, answered 423
+`{"detail": "project_locked", "project_id"}`. `codec.peek` returns None
+instead (the projects list's name), `codec.raw` the stored bytes (copies:
+fork, the draft's compare-and-set). SQL that reads a sealed column's text
+(`length()`, `LIKE`) measures by `typeof` instead (`turnrun._METER_COLUMNS`).
+
+**Unlocks.** `POST …/unlock` derives the KEK, unwraps K and opens a
+session: the server keeps `S` (a random per-session key) and K in memory;
+the browser gets `__Host-bk_<pid>` (Secure, HttpOnly, SameSite=Strict,
+Path=/) = K sealed under S with AAD `ver‖pid|uid|sid`. Neither half alone
+opens anything, and a restart forgets every S. A session ends after 2 h
+with no request in the project or 12 h after unlock; at most 4 per project
+and 16 per user (the oldest evicted); at most 8 key cookies per browser
+(the least recently used cleared). Lock and a password change end every
+session of the project; an owner's delete and an admin's cleanup forget it
+(`encryption.forget_project`), but its id stays marked encrypted
+(`codec._encrypted`) until a restart, so work that outlives it seals or
+fails, never writes plain. A request that uses the key refreshes the idle
+clock unless it carries `X-Bungalow-Background: 1`, whatever its method: the
+client marks every read of an open chat but the first, its stream follows,
+`…/seen` and `…/files-seen`, so a page left open does not stay unlocked. The
+project shapes read `locked` from the session's expiry and refresh nothing.
+
+Derivations run one at a time for the app (`_kdf_gate`); one user has at most
+`DERIVATIONS_PER_USER` (4: creates, unlocks and changes, waiting or running),
+else 429. The five-failures-a-minute limit is checked again, and a failure
+recorded, inside the gate, so guesses sent together count one by one. An
+unlock reads the project's password epoch before its row and compares it just
+before issuing, with no await between; a password change bumps it
+(`end_unlocks`) in the same step that ends the sessions, after its commit, so
+no unlock with the old password outlives it. The change's UPDATE names the
+wrap it opened: of two at once, one gets 403 `wrong_password`.
+
+A Lock or a password change publishes the feed's `locked {project}`. The
+shell asks about the project (`checkUnlock`, background) a second after it,
+each minute while one of its pages is open, when the unlock is due to end and
+on a return to the tab; only a clear answer locks the page. A buffered send
+or Regenerate whose unlock ended meanwhile answers 423; the reply is stored.
+
+**Scope.** `KeyScopeMiddleware` (innermost) opens a `keyring.Scope` per
+request; `resolve_identity` binds the uid and the request's key cookies.
+`key_for` takes a refcounted `Lease` on first use; the scope releases its
+leases after the response body is sent, and a lease zeroes K when its last
+reference goes. Work that outlives the request (a reply's generation)
+takes references for the named projects only, before the task exists
+(`keyring.spawn(coro, [pid])`), so a Lock mid-reply lets that reply finish.
+Its streams are another matter: the send's SSE and `GET …/stream` take the
+key first (`conversations._stream_guard`, 423 without this browser's
+unlock) and check `keyring.still_unlocked` before each frame, so a stream
+ends, without a terminal frame, at its first event after the browser's
+unlock is gone; the client's reattach then meets the 423. Expired sessions
+go at every `lease` and in `keyring.run_sweeper`, a lifespan task (each
+minute). A request carrying a key cookie with
+`Sec-Fetch-Site` other than `same-origin`/`none` is refused 403
+`cross_site_key`.
+
+**Keyless work.** Startup's unfinished-turn sweep, the scheduler and the
+feed run without a key: they skip encrypted chats (logged as a count and
+ids), and `POST …/unlock` runs the sweep for that project's chats. The feed
+drops an encrypted project's holder title, the title of the chat an
+automatic reply is for (`feed.holder_for`; the detail and the refusals keep
+it for a request with the key) and a paused run's
+`first_words`. The stranded-mail sweep reads sealed columns as stored, so a
+locked project never stops it for the rest. The scheduler reads mail's plain columns only, and
+dispatches an encrypted project's work only under its chain's key (E3). Validation errors on the
+password routes drop `input`/`ctx` so a password is never echoed; compose
+sets `ulimits: core: 0`.
+
+**Files (E2, migration 030).** Stored bytes are BKF (`blobcrypt`):
+a header `BKF‖ver‖salt` then 64 KiB chunks, each AES-256-GCM under the
+file key HKDF(K, `bk1/file`‖salt), its nonce the chunk index and a
+last-chunk flag and its AAD the header, so truncation, reordering and
+splicing fail.
+`SealedWriter` creates only (`O_EXCL`); `open_file(path, project_id)` and
+`file_size` are told the project by the caller (`filestore.sealing(pid)`,
+None for a plain one) and never guess from the bytes — a plain read of a
+file with a whole valid BKF header and a consistent size is refused, and a
+plain file that merely starts with `BKF` stays readable. Everything that
+stores or reads project bytes takes the project: `StreamSink`,
+`write_text_blob`, the readers (`read_text_preview`, `read_text`,
+`iter_utf8`, `read_lines`, `SearchSource`), `copies` (renditions and
+attachment copies), `pdf` and attachment files (`attachments.write_file`,
+`sealed_for`). Names, created names, attachment filenames and proposal
+paths are BK1 values; `name_key` is a keyed digest (`filestore.stored_key`,
+HMAC under HKDF(K, `bk1/names`), `\x01`-prefixed) and `file_blobs.sha256`
+likewise (`stored_digest`, `bk1/blob-id`), so dedup and name clashes still
+work by equality, inside one project only. Listings sort in Python by the
+plain `name_key` (`plain_rows`, `TreeEntry.name_key`). 030's triggers
+refuse a plain name or key in an encrypted project and a sealed one
+elsewhere, a version whose blob's digest is of the wrong kind
+(`blob_project_mismatch`), and an attachment joining a chat or copying a
+version of another project (`attachment_project_mismatch`).
+Serving: `serving.file_response` (FileResponse for plain; for sealed a
+`StreamingResponse` holding only the file key, one range served as 206,
+several or `If-Range` as the whole 200, 416 past the end or for any suffix
+range of an empty file, no ETag, and `keyring.still_unlocked` checked per
+chunk so a Lock ends a download: the body stops short, one INFO line, no
+traceback (`_SealedStream`; uvicorn still logs its own one-line "returned
+without completing response").
+Background work keeps its key via `keyring.spawn` (upload finalize, hand
+edits, `gates.shared` renders with `projects=`), and pool threads via
+`gates.in_pool`, which copies the request's context (`run_in_executor`
+alone drops it). PDFs: `pdf.sealed_job` gives the worker, on stdin, the
+source's file key and a (salt, key) pair per page it may write — never K;
+the worker sets `RLIMIT_CORE` 0; `pdf.render_sealed` renders a sealed chat
+PDF beside its document. An encrypted chat's attachments come from its
+project's Files (the composer's path for every project chat) or
+`POST /api/projects/{id}/attachments` (raw body, no multipart spool; 409
+`use_plain_upload` for a plain project); `sealed_for` names the project,
+and only that project's chats may claim them. Sizes on disk (quota, cache
+budget) count ciphertext. The attachments janitor (`sweep_partials`) also
+removes a sealed render's `.tmp-*` scratch folder left over an hour under
+`attachments/<uid>/`.
+
+**Mail (E3, migration 031).** `mail.text`, `sender_title` and
+`recipient_title`, their fork copies in `mail_copies`, and
+`mail_chains.first_words` are BK1 in an encrypted project (`mail._insert`,
+`_start_chain`, `copy_carried` seal with the piece's project); 031's
+triggers refuse a plain value there and a sealed one elsewhere, the project
+taken from the row (a copy's from its message's chat). Its chats are
+offered `list_chats` and `send_message` as in any project. Automatic
+replies run with no request behind them, so they hold a **chain key**: a
+reference to K per chain (`keyring.arm_chain(chain, pid)`, from the
+current scope's lease), its deadline `CHAIN_SECONDS` (30 min) after the
+arming. Armed at the landing of a person's turn that sends or answers in
+a chain (`turnrun.arm_chain`; never an automatic turn's landing, so a hop
+never moves the deadline; a key it newly armed is dropped if that commit
+fails), and by Resume, a chain's Resume and Allow (`routes/mail._arm`,
+after the commit). Arming needs the lease's unlock
+session to be alive still (`Lease.origin`, `Keyring.session_alive`): a
+Lock that lands during the turn leaves the new chain paused `key`. The
+scheduler dispatches an encrypted item only when `chain_key` holds that
+project's key, the delivery wrapped in `under_chain` (a scope with that
+key alone); a ready item without one pauses its chain `key`
+(`_pause_keyless`). A chain key is never reachable from a request:
+`key_for`'s lookup sees only the request's own leases, so a request
+without the cookie is 423 even mid-chain. Dropped at the end of each
+scheduler pass when `mail.chains_with_work` says nothing automatic can
+carry the chain on (no piece `ready` would dispatch now or later —
+`chains_waiting`: a second question waiting for the same chat counts, a
+paused chain's never does — no piece `pending` or
+`delivered`; an id with no row yet counts as work) and none of it runs
+(`_drop_idle_keys`); at its deadline (`_expire_keys`, on a timer); and at
+Lock, a password change or the project's delete
+(`routes/projects._key_gone`, `drop_project_chains`). Each of those but
+the idle drop cancels the running automatic turn with reason `key`
+(`scheduler.stop_key`; `turnrun._CANCEL_ENDS["key"]` = paused/`key`: the
+turn removed, its question put back, its chain paused) and pauses the
+project's chains `key` (`mail.pause_waiting`). `key` is in `mail.PAUSES`
+and `mail.RESUMABLE`. The feed carries `key_until` per project: the latest
+deadline among its armed chains, ids and times only. Every content route of
+an encrypted project takes the key up front (`projects.owned_project` and
+`conversations.usable_conversation` call `key_for`; `keyless=True` on
+unlock, lock, password, get, delete and the delete summary, a chat's delete
+and Stop), so "locked" never depends on whether a row needed opening. A
+chat's delete still tells the askers of its open requests with no key: the
+notice takes the titles as stored (`Piece.from_row(sealed=True)`;
+`codec.seal` passes a value already sealed for the project through). With
+the key the asker's title is sanitized as usual; locked, it is stored as
+is, and `wire` sanitizes the recipient title on read (no model-facing text
+renders a notice's recipient title).
+
 ## API surface
 
 Every route requires identity (`CurrentUser`); `/api/admin/*` requires
@@ -4825,10 +5238,11 @@ routes) and fails on a route in none of them or in two:
   resolves identity and the mode before it streams. Refused by the routers' `require_project_mode`, after
   identity (no identity is still 401) and before the ownership lookup. A
   route added to any of them is covered by the dependency.
-- **Conversation-scoped** — the fifteen `/api/conversations/{id}` routes
+- **Conversation-scoped** — the twenty `/api/conversations/{id}` routes
   (meta, detail, rename, draft, delete, availability, stream, cancel, undo,
   messages, a tool or step row whole, the file changes, the mail summary,
-  seen, compact) resolve their row through `usable_conversation`:
+  seen, compact, fork, regenerate, one proposal, applying one, and Apply all for a
+  turn) resolve their row through `usable_conversation`:
   `owned_conversation` first, so another user's chat stays a plain 404, then
   403 for a project chat. A Simple chat never notices the switch.
 - **Conversation create** — `POST /api/conversations` naming a `project_id`
@@ -4866,8 +5280,8 @@ past `begin_persist` still lands.
 
 | route | what it does |
 |---|---|
-| `GET /api/me` | `{uid, username, is_admin, may_create_projects, modes: {project}}` — `may_create_projects` the `BUNGALOW_PROJECTS_GROUP` result alone, `modes.project` whether Project Mode is on (false on a new install); creating a project needs both. |
-| `GET /api/models` | Picker source: `[{endpoint_id, endpoint_name, model, display_name, vision, tools, tool_pictures, tool_writes, picture_tokens, live, reasoning: {shape, levels, default}}]`, one per ENABLED `model_settings` row (`tools`: a project chat on it is offered the file tools; `tool_pictures`: `view_file` is offered too — the row's box AND tools AND vision, as `tools.pictures_offered`, so no client promises pictures a chat won't get; `tool_writes`: the write tools are offered too — tools AND the endpoint's `send_include_usage`, as `tools.writes_offered`; `picture_tokens`: what one picture counts for on it, `attachments.picture_cost` — never below 1024, the figure actually counted, not the raw column). `live` is one `/v1/models` probe per endpoint (`probe_listing`): true when listed, false when absent or the listing failed definitively, null for every model of an inconclusive endpoint. Never an error. |
+| `GET /api/me` | `{uid, username, is_admin, may_create_projects, may_encrypt, modes: {project}}` — `may_create_projects` the `BUNGALOW_PROJECTS_GROUP` result alone, `modes.project` whether Project Mode is on (false on a new install); creating a project needs both. |
+| `GET /api/models` | Picker source: `[{endpoint_id, endpoint_name, model, display_name, vision, tools, tool_pictures, tool_writes, picture_tokens, live, reasoning: {shape, levels, default}}]`, one per ENABLED `model_settings` row of an endpoint not removed (`tools`: a project chat on it is offered the file tools; `tool_pictures`: `view_file` is offered too — the row's box AND tools AND vision, as `tools.pictures_offered`, so no client promises pictures a chat won't get; `tool_writes`: the write tools are offered too — tools AND the endpoint's `send_include_usage`, as `tools.writes_offered`; `picture_tokens`: what one picture counts for on it, `attachments.picture_cost` — never below 1024, the figure actually counted, not the raw column). `live` is one `/v1/models` probe per endpoint (`probe_listing`): true when listed, false when absent or the listing failed definitively, null for every model of an inconclusive endpoint. Never an error. |
 | `GET /api/settings` | `{color_scheme, font, text_size, default_streaming}`; `DEFAULT_SETTINGS` (`lavender-light`, `system`, `m`, true) when the user has no row — none is created. |
 | `PUT /api/settings` | The full body, `extra="forbid"`, strict booleans, each of the three ids matching `SCHEME_ID_PATTERN` (`[a-z][a-z0-9-]{0,31}`) → 422 otherwise; upserts, returns the body. |
 | `GET /api/prompts` | `{presets: [PromptOut], mine: [PromptOut]}`, each sorted by name, at most `PROMPTS_PER_OWNER_MAX` (100). `PromptOut = {id, name, body, shared, updated_at}`. |
@@ -4884,21 +5298,25 @@ past `begin_persist` still lands.
 | `GET /api/conversations/{id}/meta` | The list shape of one own conversation, Simple or in a project (404 otherwise) — for a client meeting an id in neither list it holds. Like every route below, 403 `project_mode_off` for a project chat while Project Mode is off (`usable_conversation`, after the ownership 404). |
 | `GET /api/conversations/{id}` | The detail (below). Reads the hub BEFORE the rows, so a generation that finishes in between shows as finished with its writes visible — never `generating: false` beside a pre-commit row (the compaction poll's race, closed with M8.9). |
 | `PUT /api/conversations/{id}` | `{title}`, stripped, 1–`TITLE_MAX_CHARS` (60) → the list shape; 422 empty or over. Sets `title_origin` to `user`. |
-| `PUT /api/conversations/{id}/draft` | `{draft: str \| null, composer_prefs?: {reasoning_level?, streaming}}` → `{draft, composer_prefs}` as stored. Draft ≤ `DRAFT_MAX_CHARS` (64000); null and `""` both clear it. Prefs are `extra="forbid"` (a `long_response` key is tolerated and dropped), `reasoning_level` unchecked against the row; omitted or null leaves stored prefs untouched. |
+| `GET /api/conversations/{id}/draft` | `{draft, latest}` as stored, `latest` the last message's id or null, for a page coming back to the chat (marked background by the page, so it doesn't refresh an unlock). |
+| `PUT /api/conversations/{id}/draft` | `{draft: str \| null, composer_prefs?: {reasoning_level?, streaming}, seen?: str}` → `{draft, composer_prefs}` as stored. With `seen` (the client's last-saved draft, `""` = none), 409 `{error: "draft_changed", draft}` and nothing written when the stored draft is neither it nor the new one: compared opened, written on the raw stored value, so a sealed draft works and a write in between is seen. Without it the last writer wins. Draft ≤ `DRAFT_MAX_CHARS` (64000); null and `""` both clear it. Prefs are `extra="forbid"` (a `long_response` key is tolerated and dropped), `reasoning_level` unchecked against the row; omitted or null leaves stored prefs untouched. |
 | `DELETE /api/conversations/{id}` | 204. `scheduler.close(id)` first (nothing automatic starts in it; an automatic pre-flight there stops), `hub.stop_preflights(…, automatic_only=True, reason="delete")`, then `hub.wind_down` (bounded by `WIND_DOWN_TIMEOUT_S`, 5 s), then, under `BEGIN IMMEDIATE` taken after the wind-down (rolled back on an exception), `deletion.delete_chat_rows` — an unfinished turn's file changes taken back, the chat's open mail withdrawn (`mail.withdraw_deleted_chats`: everything addressed to it still `pending`, `queued` or `delivered`, a request to it in `read` too — each request's asker sent a `recipient_deleted` notice — and what it sent that nothing carried, and its requests other chats are answering; the rows stay with their snapshots, `sender_id`/`recipient_id` SET NULL), linked attachments collected, the row (messages cascade) and the attachment rows deleted, a project chat's project stamped, the hidden or detached versions nothing references any more released — commit, THEN `deletion.unlink_deleted`: the files and freed blobs, best-effort. The lock holds from the look for an unfinished turn to the delete, so a leftover step whose wind-down timed out can't commit in between (it fails on the chat's foreign key afterwards, and its own rollback finds nothing left to take back). After the commit, `scheduler.cancel_answering(deleted.withdrawn)` cancels, by id, an automatic answer another chat is writing to a request the delete withdrew; `scheduler.forget(id)` in a `finally`. |
-| `GET /api/conversations/{id}/availability` | `check_availability(...).wire()`: `{available: true \| false \| null, reason}` — false with `model_disabled`, `endpoint_unreachable` or `model_not_listed`; null (inconclusive) with `probe_timeout`, `upstream_timeout` or `upstream_error`; true with null. |
-| `GET /api/conversations/{id}/stream` | SSE reattach: replays every buffered event, then follows live to the terminal. 404 when nothing is generating. Closing it never affects the generation. |
+| `GET /api/conversations/{id}/availability` | `check_availability(...).wire()`: `{available: true \| false \| null, reason}` — false with `model_disabled`, `endpoint_unreachable` or `model_not_listed`; null (inconclusive) with `probe_timeout`, `probe_interrupted`, `upstream_timeout`, `upstream_error` or `listed_nothing`; true with null. |
+| `GET /api/conversations/{id}/stream` | SSE reattach: replays every buffered event, then follows live to the terminal; `?after=<generation id>:<index>` (a frame's `id`, ≤ 128 chars) resumes after that event when it names the running generation and an event it buffered, otherwise replays from 0. 404 when nothing is generating. Closing it never affects the generation. |
 | `POST /api/conversations/{id}/cancel` | Optional body `CancelIn {generation_id?, send_id?}` (each ≤ 64 characters, `extra="forbid"`; no body, or `{}`, as before). With `send_id` and no `generation_id`: the generation started from that send or Compact is cancelled, else its pre-flight alone is stopped (`hub.stop_preflights(…, send_id=)`), else 409 `nothing_to_cancel` — another device's send is never stopped. With neither id, a pre-flight is stopped only while at most one of the person's own is open in the chat (`hub.user_preflights`); with more, 409 `{error: "stale"}` (no `generation_id`) and nothing is stopped. 200 `{cancelled: true}` when this call aborted the task (`hub.cancel(…, reason="stop", generation_id=)`), or — with no `generation_id` — when no task holds the slot but a send, compaction or automatic turn for the conversation is still in its pre-flight (`hub.stop_preflights(…, reason="stop")`, consulted only then — a settling or already-cancelled generation is refused, never redirected at another device's send; that route answers cancelled instead of starting, and an automatic one gives its question up); on an automatic generation named by `generation_id` the Stop gives its question up (`gave_up`). 409 `{error: "stale"}` when `generation_id` names another than the generation holding the chat (left alone), and 409 `{error: "stale", generation_id, for}` when no `generation_id` is given while an automatic generation holds it (an unnamed Stop — a page's own reply, as it last saw it — never reaches one; its pre-flight, which has no id, is still stopped unnamed); 409 `{error: "nothing_to_cancel"}` when idle, done, settling, or already being cancelled, and when the named generation is no longer running (a pre-flight is never stopped in its place). |
-| `POST /api/conversations/{id}/undo` | `undo_last_exchange`, body `UndoIn {user_id?, reply_id?, files?, mail?}` (what the reader confirmed; `files` the digest of `GET …/file-changes` the dialog was worded from, `mail` its `mail_digest`, each at most 64 characters): `hub.bump`, then `BEGIN IMMEDIATE` before any read (503 `{error: "busy"}` when the lock can't be had; every refusal after it rolls back — the checks and writes are `_undo_rows`), so the stale and seam checks, the digest, the deletes and the revert see one state; the last TURN comes out (`turns.last_turn`: the last row that starts one and every row after it — a reply, a tool turn's steps and results) — the rows after the start deleted by id (a legacy row the backfill couldn't place is in the turn by position; their tool pictures first, in the same transaction — `turns.drop_tool_pictures`, whose owners go on to `return_to_draft(release=)`), the starting row through `turns.return_to_draft` (attachments unlinked and their `created_at` re-stamped for the orphan janitor, a row whose project-file version was hidden or detached since dropped and its space freed, the text merged above a newer draft), the title reset to `NEW_CONVERSATION_TITLE` when nothing is left and it is automatic (`title_origin` `auto`; a typed title stays) — → 200 `{draft, attachment_ids, attachments: [upload shape], dropped?: [{id, filename, why}]}` (`attachments` with `project`: a returned chip still references the version it was sent with, never silently the latest; the dropped ones are left out of both lists; `dropped` only when non-empty). `hub.bump` first, so a send that passed its pre-flight check before this refuses to insert (`conversation_changed`), and an automatic turn dispatched before it never inserts. **An automatic turn** (its start row `origin` `auto`) is taken back the same way with no draft: when it landed (`mail.landed`), `mail.refund` first (its hop, requests, time and changes off its chains, read before its rows go), then `turns.return_turn(draft=None, reason="undone", settle=mail.take_back)` — each request it answered whose answer the asker already has waits here again (`returned` when it carried it, `read` when an earlier turn did) and its asker gets a `taken_back` notice; one that never landed (a failed rollback's leftover) is refunded nothing and taken back with `carried=REQUEUE` and its pending end as the settle (`turns.pending_end`: the give-up or pause its end meant), or, with none known here, `RETURNED` and no settle; the answer body carries the stored draft unchanged, `attachment_ids: []`, `attachments: []`. After the commit, `scheduler.cancel_answering` stops, by id, an automatic answer another chat is writing to a request this Undo withdrew, the scheduler is woken, and the owner's feed re-reads the project (`feed.refresh_project`; a Simple chat's `refresh(chats=)`), with `files_changed` when the revert did anything. 409 `{error: "already_generating"}` while a person's generation holds the conversation, `{error: "automatic_busy", generation_id, for, work}` while an automatic one does, 409 `{error: "stale"}` when the body names a turn that is no longer the latest (`user_id` its first row, `reply_id` its LAST row, null when the turn is the user row alone — so an old client's user-plus-next-row pair on a tool turn is stale); 422 `{error: "nothing_to_undo"}` (no row starts a turn) and `{error: "behind_summary"}` (the turn is at or before `_active_summary`'s cutoff — the ladder's lowest rung); 409 `{error: "files_changed"}` when `files` no longer matches `filestore.changes_digest(turn_changes(…))` (checked after `stale`; nothing is undone and the conversation is untouched), and 409 `{error: "mail_changed"}` likewise when `mail` no longer matches the turn's mail (`_undo_mail`'s digest). The turn's file changes are taken back first, inside `return_to_draft` in the same transaction (`reason` `undone`), then its mail — what it sent that is still waiting withdrawn, what it carried back to wait, what was already carried or read left — and the answer adds `files` (`RevertReport.out()`) when that did anything; what became of the mail is not in the answer (the question named it). One level, owner-scoped; the log line adds `steps`, `dropped`, `files`, `mail_withdrawn` and `mail_returned`. |
+| `POST /api/conversations/{id}/undo` | `undo_last_exchange`, body `UndoIn {user_id?, reply_id?, files?, mail?}` (what the reader confirmed; `files` the digest of `GET …/file-changes` the dialog was worded from, `mail` its `mail_digest`, each at most 64 characters): `hub.bump`, then `BEGIN IMMEDIATE` before any read (503 `{error: "busy"}` when the lock can't be had; every refusal after it rolls back — the checks and writes are `_undo_rows`), so the stale and seam checks, the digest, the deletes and the revert see one state; the last TURN comes out (`turns.last_turn`: the last row that starts one and every row after it — a reply, a tool turn's steps and results) — the rows after the start deleted by id (a legacy row the backfill couldn't place is in the turn by position; their tool pictures first, in the same transaction — `turns.drop_tool_pictures`, whose owners go on to `return_to_draft(release=)`), the starting row through `turns.return_to_draft` (attachments unlinked and their `created_at` re-stamped for the orphan janitor, a row whose project-file version was hidden or detached since dropped and its space freed, the text merged above a newer draft), the title reset to `NEW_CONVERSATION_TITLE` when nothing is left and it is automatic (`title_origin` `auto`; a typed title stays) — → 200 `{draft, attachment_ids, attachments: [upload shape], dropped?: [{id, filename, why}]}` (`attachments` with `project`: a returned chip still references the version it was sent with, never silently the latest; the dropped ones are left out of both lists; `dropped` only when non-empty). `hub.bump` first, so a send that passed its pre-flight check before this refuses to insert (`conversation_changed`), and an automatic turn dispatched before it never inserts. **An automatic turn** (its start row `origin` `auto`) is taken back the same way with no draft: when it landed (`mail.landed`), `mail.refund` first (its hop, requests, time and changes off its chains, read before its rows go), then `turns.return_turn(draft=None, reason="undone", settle=mail.take_back)` — each request it answered whose answer the asker already has waits here again (`returned` when it carried it, `read` when an earlier turn did) and its asker gets a `taken_back` notice; one that never landed (a failed rollback's leftover) is refunded nothing and taken back with `carried=REQUEUE` and its pending end as the settle (`turns.pending_end`: the give-up or pause its end meant), or, with none known here, `RETURNED` and no settle; the answer body carries the stored draft unchanged, `attachment_ids: []`, `attachments: []`. After the commit, `scheduler.cancel_answering` stops, by id, an automatic answer another chat is writing to a request this Undo withdrew, the scheduler is woken, and the owner's feed re-reads the project (`feed.refresh_project`; a Simple chat's `refresh(chats=)`), with `files_changed` when the revert did anything. 409 `{error: "already_generating"}` while a person's generation holds the conversation, `{error: "automatic_busy", generation_id, for, work}` while an automatic one does, 409 `{error: "stale"}` when the body names a turn that is no longer the latest (`user_id` its first row, `reply_id` its LAST row, null when the turn is the user row alone — so an old client's user-plus-next-row pair on a tool turn is stale); 422 `{error: "nothing_to_undo"}` (no row starts a turn), 409 `{error: "copied"}` for a fork's copied turn (undone in the chat it came from; checked after `stale`, before the summary), and `{error: "behind_summary"}` (the turn is at or before `_active_summary`'s cutoff — the ladder's lowest rung); 409 `{error: "files_changed"}` when `files` no longer matches `filestore.changes_digest(turn_changes(…))` (checked after `stale`; nothing is undone and the conversation is untouched), and 409 `{error: "mail_changed"}` likewise when `mail` no longer matches the turn's mail (`_undo_mail`'s digest). The turn's file changes are taken back first, inside `return_to_draft` in the same transaction (`reason` `undone`), then its mail — what it sent that is still waiting withdrawn, what it carried back to wait, what was already carried or read left — and the answer adds `files` (`RevertReport.out()`) when that did anything; what became of the mail is not in the answer (the question named it). One level, owner-scoped; the log line adds `steps`, `dropped`, `files`, `mail_withdrawn` and `mail_returned`. |
+| `GET /api/conversations/{id}/sends/{send_id}` | What became of a send whose answer never came, by the id its page gave it: `{state}` `running` (its pre-flight included), `landed`, `back` (nothing of it is in the chat) or `unknown` (`hub.send_state`: in memory, the last `SENDS_PER_CHAT` of each chat). Owner-scoped, needs no key. A POST repeating a known id starts nothing: 409 `{error: "already_sent", state}` (`_already_sent`, in `_claim_preflight`) — browsers repeat a POST whose connection dropped |
+| `POST /api/conversations/{id}/regenerate` | `regenerate_reply` (M20), body `RegenerateIn {user_id, reply_id, files?, mail?, stream?, send_id?}` — both ids required (the turn identity is the only guard against a retried request regenerating twice): the send's pre-flight claim (`_claim_preflight`, held through `plan_turn`), the availability probe (409 `model_unavailable` when definite; a Stop meanwhile answers `{cancelled: true, kept: true}` with nothing changed), Undo's held check (`_held_by`: 409 `already_generating` / `automatic_busy`) with no await before `hub.bump`, `BEGIN IMMEDIATE`, then `_regenerate_rows`: `stale` first, then 422 `not_regenerable` (no reply row, a fork's copied turn, an automatic turn, or one that would send nothing — no text, no uploads, nothing that waits again per `mail.turn_mail`), `behind_summary`, Undo's `files_changed` / `mail_changed`, 409 `attachment_gone` (`{dropped}`: the predicate `return_turn` drops by, run first), 422 `images_not_seen`, and the old row's `reasoning_level` mapped to the row's default when no longer offered; then Undo's take-back, the text put on top of the draft in the same transaction as the delete, so there is no moment when only memory holds it. The re-send is `plan_turn` with the old text, its uploads, `carry` = the requests it answered or carried that are `queued`/`read` again (`_waiting_again`), `keep_draft=True` (`turns.unclaimed_draft(claim=False)`: the stored draft is never the send's own, on the insert or a rollback), `taken_text` = the message (the insert takes it out of the draft again as whole lines, `turns.without_text`; a draft that no longer holds it is left) and the `reply_regenerated` notice `{code, detail, files, mail: {withdrawn, returned}}` as `taken_back`, which rides as a sweep's `earlier_reply_undone` does (every answer and refusal after it). Every exit after the take-back before the generation starts (a `turnrun.Refusal`, a Stop, `AlreadyGenerating`) is `_regenerate_refused`: the text merged back into the draft (`_store_text`, one retry on the write lock), the body `{detail, draft, attachment_ids, attachments, notices}`; anything else raised there (`_regenerate_after`, which ends at `hub.start`: `_answer` runs outside it, the turn owning the text from then) finds the text in the draft already (merged back if another device's save replaced it, `turns.holds_text`) and answers 500 `regenerate_failed` with the same body; an Undo landing in the re-send's probe ends `conversation_changed` with the text stored (`run_turn`, `keep_draft`). The response is otherwise a send's (`_answer`, shared with `send_message`). Log: `regenerate conversation=… uid=… attachments= files= mail_withdrawn= mail_returned=` (counts) |
 | `GET /api/conversations/{id}/messages/{message_id}` | A tool row's whole result, `{id, content}` — the detail serves it clipped to `TOOL_PREVIEW_CHARS` — or a step row's calls whole, `{id, tool_calls}` (the detail clips a write call's and a `send_message` call's arguments). Owner-scoped like every conversation route (another user's chat: 404 `conversation not found`; 403 `project_mode_off` for a project chat while off); 404 `message not found` for a row of another conversation or any row that is neither. |
-| `GET /api/conversations/{id}/file-changes` | What taking a turn back would do to each file it wrote — the running send's turn while one is generating (`Generation.turn_id`), else the last turn (`turns.last_turn`): `{turn_id, running, files: [{file_id, path, created, outcome, why?, by?, to_number?}], digest, mail: {withdrawn, kept, returned, answered, replies}, mail_digest}` from `filestore.turn_changes` (by path; `outcome` `undo` \| `to_later` \| `remove` \| `keep` \| `lost`), `digest` `filestore.changes_digest` — what Undo sends back as `files`; `mail` the turn's mail in the wire shape (`mail.turn_mail` grouped by `_undo_mail`: `withdrawn` sent and still `pending`/`queued` — an answer among them still waiting at its asker — or a request another chat has taken up (`delivered`/`read`), `kept` sent and already `delivered`/`read`/`answered` save those, `returned` carried by the turn, never a reminder, a closing piece with `closing_for: {id, number, from}` naming the question it goes back to wait for, `answered` the requests it answered, `replies` the answers and notices waiting here about requests it sent), `mail_digest` what Undo sends back as `mail` (the empty set has one too). `files` and `mail`'s lists are `[]` when the turn has none, `turn_id` null when there is no turn. Reads only; owner-scoped, 403 `project_mode_off` for a project chat while off. |
+| `GET /api/conversations/{id}/file-changes` | What taking a turn back would do to each file it wrote — the running send's turn while one is generating (`Generation.turn_id`), else the last turn (`turns.last_turn`): `{turn_id, running, files: [{file_id, path, created, outcome, why?, by?, to_number?}], digest, mail: {withdrawn, kept, returned, answered, replies}, mail_digest}` from `filestore.turn_changes` (by path; `outcome` `undo` \| `to_later` \| `remove` \| `keep` \| `lost`), `digest` `filestore.changes_digest` — what Undo sends back as `files`; `mail` the turn's mail in the wire shape (`mail.turn_mail` grouped by `_undo_mail`: `withdrawn` sent and still `pending`/`queued` — an answer among them still waiting at its asker — or a request another chat has taken up (`delivered`/`read`), `kept` sent and already `delivered`/`read`/`answered` save those, `returned` carried by the turn, never a reminder, a closing piece with `closing_for: {id, number, from}` naming the question it goes back to wait for, `answered` the requests it answered, `replies` the answers and notices waiting here about requests it sent), `mail_digest` what Undo sends back as `mail` (the empty set has one too). `files` and `mail`'s lists are `[]` when the turn has none, `turn_id` null when there is no turn; 409 `{error: "copied"}` when nothing is generating and the last turn is a fork's copy. Reads only; owner-scoped, 403 `project_mode_off` for a project chat while off. |
 | `GET /api/conversations/{id}/mail-summary` | What deleting the chat would do to the mail between chats, for the delete confirm (`mail.delete_summary`, read ahead of `withdraw_deleted_chats`): `{unsent, asked, questions, waiting}`, each a list in the wire shape — `unsent` the notes and requests it sent that nothing carried yet, `asked` its requests other chats are answering, `questions` the requests to it in any open state (their askers told), `waiting` the notes, answers and notices waiting for it. All empty for a chat with no live mail, a Simple chat included. Reads only; owner-scoped, 403 `project_mode_off` for a project chat while off. A conversation route rather than a mail one, so the mail router's mode gate never refuses a Simple chat's. |
 | `PUT /api/conversations/{id}/seen` | The seen mark (`routes/feed.py`), body `{}` or none → 200 `{seen_at}`: `conversations.seen_at` = now, never `updated_at`; the owner's streams hear the chat's marks. Owner-scoped (another user's chat 404 `conversation not found`); 403 `project_mode_off` for a project chat while off, a Simple chat always served. |
 | `POST /api/conversations/{id}/messages` | The send (below): 201 buffered JSON, or a 200 `text/event-stream`. |
+| `POST /api/conversations/{id}/fork` | M18. `ForkCreate {at_message_id, endpoint_id, model, title?, leave_out_oldest?}`: a new chat in the same project (the next number) holding copies of the whole turns through `at_message_id`, or before it with that person's message as the draft. Stored uploads are hard-linked (a byte copy across filesystems), made before the write lock and removed if it doesn't commit. The fit is reckoned on the inserted rows inside the transaction; too long gives 422 `too_long` with the numbers and `can_leave_out`, and with `leave_out_oldest` the app writes a summary at the seam that fits. `?check=1` runs the same reckoning, rolls back and writes nothing; it takes the write lock and inserts the whole copy before rolling back, so its cost grows with the chat (39 ms worst measured on a 160-message chat), and the dialog runs it on opening and on every model change. The target must be an enabled model on an endpoint not removed; it is not probed (`check_availability`), so a fork onto a model that is down is made and its own banner says so. 201 with the chat; 404 `message_not_found`, 409 `unfinished` / `changed`, 422 `bad_point` / `model_unavailable`, 507 `low_disk`. `?check=1` answers 200 `{fits, estimate, room, context_length, reserved, leave_out: {left_out, kept, estimate} | null, copied_turns, draft_attachments, other_endpoint: {id, name} | null, replays_reasoning}`; `too_long` is 422 `{error, message: "Too long for that model", estimate, room, context_length, reserved, can_leave_out}`. The title is stripped; blank or absent takes the source's title plus `FORK_SUFFIX` " (fork)", cut to 60 characters with "…" (`_fork_title`), `title_origin` `user`. A Simple source forks to a Simple chat (no number, no counter bump). Logs ids and counts only. Every copied row that is not a person's carries `copied_model` in the new chat's detail. |
 | `POST /api/conversations/{id}/compact` | Compaction (below), optional body `CompactIn {send_id?}` as a send's: 202 `{ok: true}` once the task is registered, or 202 `{cancelled: true}` when a Stop landed during its pre-flight (nothing registered or written). |
 | `GET /api/conversations/{id}/proposals/{proposal_id}` | A proposal against the file as it is now (`routes/proposals.py`, "Proposals" below): `{id, path, action, file_id, reason, new_file, current, proposed, applied, can_apply, why_not, changed_since}` (`why_not` `bad_arguments` when the stored call can't be read back; `changed_since` true too when no file is at the path where one was, `current` null and `new_file` false). 404 `proposal not found` for a missing or foreign one. |
-| `POST /api/conversations/{id}/proposals/{proposal_id}/apply` | `ApplyIn {confirm_changed?}` (strict bool, `extra="forbid"`; no body as `{}`) → 200 `{proposal, change}`; 409 `{error, message?, gone?}` `changed_since` (a `write_file` over a file changed since, or an `append_file` whose file is gone; `gone` true when no file is at its path now, the one it was proposed against renamed, moved or deleted) \| `edit_no_match` (with the runner's words) \| `applied` \| `turn_running`; 422 `{error, message?}` with the write's own refusal code (`bad_arguments` when the call can't be read back); 503 `{error: "busy"}`; 404. The owner's feed gets `files`. |
-| `POST /api/conversations/{id}/turns/{turn_id}/proposals/apply` | Apply all: the turn's open proposals in call order, each one apply, passing over `no_change` and one applied meanwhile (`applied`), stopping at the first that can't → 200 `{applied: [{proposal_id, change}], stopped: {proposal_id, error} \| null}`; 404 `turn not found` unless `turn_id` starts a turn of the chat (or it was taken back meanwhile). `files` once when anything applied. |
+| `POST /api/conversations/{id}/proposals/{proposal_id}/apply` | `ApplyIn {confirm_changed?}` (strict bool, `extra="forbid"`; no body as `{}`) → 200 `{proposal, change}`; 409 `{error: "copied"}` first for a fork's copied proposal; 409 `{error, message?, gone?}` `changed_since` (a `write_file` over a file changed since, or an `append_file` whose file is gone; `gone` true when no file is at its path now, the one it was proposed against renamed, moved or deleted) \| `edit_no_match` (with the runner's words) \| `applied` \| `turn_running`; 422 `{error, message?}` with the write's own refusal code (`bad_arguments` when the call can't be read back); 503 `{error: "busy"}`; 404. The owner's feed gets `files`. |
+| `POST /api/conversations/{id}/turns/{turn_id}/proposals/apply` | Apply all: the turn's open proposals in call order, each one apply, passing over `no_change` and one applied meanwhile (`applied`), stopping at the first that can't → 200 `{applied: [{proposal_id, change}], stopped: {proposal_id, error} \| null}` (a fork's copied proposal stops it with `error: "copied"`, never a 409); 404 `turn not found` unless `turn_id` starts a turn of the chat (or it was taken back meanwhile). `files` once when anything applied. |
 
 **Last interaction.** A chat's is its `updated_at`: the Simple list's
 order and what the admin's Simple cleanup reads. It is written at creation,
@@ -4927,7 +5345,7 @@ still has it, else the row's default — `reasoning.effective_level`),
 `reasoning_level_stale` (true when a stored id was overridden), `summary`
 (`{text, upto_message_id, created_at}` while `_active_summary` applies —
 text stored AND its cutoff message still present — else null), `context`,
-`compact`, `project` (`{id, name, number}` for a project chat, null for a
+`compact`, `project` (`{id, name, number, encrypted}` for a project chat, null for a
 Simple one), `tools` (the definitions the next request will carry, exactly
 as sent — `tools.offered`, with the write and message tools where the endpoint reports
 usage — else null: every Simple chat, and a project chat whose model lacks
@@ -4948,10 +5366,12 @@ state `dismissed`, so a Dismiss stays in view until the next message),
 closing pieces that have arrived for it and its sub-requests still open),
 `relayed_context` (`mail.relayed_context`: the chat's history or summary
 holds another chat's words, so its replies keep their writes as
-proposals), `generating`, `generating_kind` (`"send"` | `"compaction"` |
+proposals), `forked_from` (a fork's `{id, number, title, at}` — `id` null
+once the source chat is deleted — else null), `generating`, `generating_kind` (`"send"` | `"compaction"` |
 `"automatic"` — a turn the app started, whatever its kind — | null),
 `generation_id` (the running generation's id, any origin: what a Stop may
-name; null when idle), `generating_for` (an automatic generation's
+name; null when idle), `sending` (a person's send or Compact is in its
+pre-flight: no reply runs yet), `generating_for` (an automatic generation's
 `{id, number, title, kind}` from its holder — the chat whose question it
 answers, `kind` `answering`, or whose answer it reads, `continuing` — else
 null), `automatic` (`{queued: true, cause}` while the scheduler's last pass
@@ -4962,9 +5382,12 @@ generating, `generating_since` (`Generation.started_at`). `messages` is chronolo
 reasoning, reasoning_enabled, reasoning_level, streamed, long_response,
 prompt_tokens, created_at, turn_id, tool_calls, tool_call_id, tool_name,
 tool_status, tool_summary, turn_end, finish_reason?, attachments: [{id, kind,
-filename, mime, size, source_id, page, project}]}` (`turn_end` on every row:
+filename, mime, size, source_id, page, project}], copied, copied_model?}`
+(`copied` on every row: a fork's copy of a source row, `copied_from` set;
+`copied_model`, only when non-null, the model that wrote a copied row that
+is not a person's; `turn_end` on every row:
 the kept end's code on a kept turn's last row, else null; `finish_reason`
-on assistant rows only: `length`, `content_filter` or null) (`attachments.rows_out`; on a tool row, the
+on assistant rows only: `length`, `content_filter`, `cut` or null) (`attachments.rows_out`; on a tool row, the
 pictures its `view_file` call showed, each adding `origin: "tool"` and a
 PDF's document row `page_total`), attachments in upload order from ONE
 query (`_conversation_attachments(latest=True)`; the
@@ -4984,7 +5407,8 @@ path now (for a deleted file whose version a sent attachment keeps, the
 path its call named, with `file_id` and `latest_number` null), `gone` the
 file deleted, `version_gone` that version deleted or hidden — null once
 the version row is gone, and on every other tool row — an applied
-proposal's row carries the version applying made. A write tool row kept
+proposal's row carries the version applying made; a fork's copied row adds
+`copied: true`. A write tool row kept
 as a proposal adds `proposal` (`_tool_proposals`: `{id, path, action,
 file_id, reason, new_file, applied}` — `id` the row's, `path` as the store
 spelled it, `action` `write` | `edit` | `append`, `file_id` the file
@@ -4992,7 +5416,7 @@ applying it would change now, or once applied the file it changed, null
 for none, `reason` `carried` | `context`, `new_file` no file was at its
 path when it was proposed (`file_proposals.file_id` null; unchanged by
 applying, so an applied new file still reads "Create"), `applied`
-`{version_id, number}` or null;
+`{version_id, number}` or null, and `copied: true` on a fork's copy;
 the owner's only), null on every other tool row, and `proposal_duplicate`,
 true on a write answered as proposed already (its `proposal` null), false
 on every other. Every tool row adds `sent` — the piece its `send_message` call stored, as it stands now
@@ -5045,8 +5469,9 @@ assembly's row → payload-index map (`Layout.positions`), right for
 structured and flattened payloads alike; `fits_now` is `prompt_size(whole,
 measured, reckoned) + NEXT_TURN_ALLOWANCE_TOKENS <= context_length −
 reserved` — the allowance plus `mail.rendered_tokens(waiting)`, the mail
-waiting to ride the next turn, which `plan`'s result ceiling holds back
-too (`next_turn_tokens`) — and the result ceiling's `system_tokens` adds `reckoned` too —
+waiting to ride the next turn (`mail.run_tokens(waiting)[-1]`, the whole
+of it) — while `plan`'s result ceiling holds back the longest leading run
+of that mail (`mail_runs`) that still leaves `SUMMARY_MIN_TOKENS` — and the result ceiling's `system_tokens` adds `reckoned` too —
 every send after the compaction carries the tools block. A covered turn
 that carried mail adds `compaction.MAIL_CLAUSE` to the instruction, and one
 that carried a request `compaction.REQUESTS_CLAUSE` after it.
@@ -5129,7 +5554,8 @@ question it answers no longer waits", the insert rolled back, nothing
 written) in one transaction (`turn_id` = its own id; `generation.turn_id` set after the
 commit), clears the draft when it is the send's own autosave
 (`turns.unclaimed_draft`: NULL, equal to the body's `draft_seen`, or a
-trimmed prefix of the sent text; when this send's sweep put text back on
+trimmed prefix of the sent text; never with `keep_draft`, which Answer and
+Send now set because the typed text stays in the composer; when this send's sweep put text back on
 top of such an autosave, only the swept text stays; another device's
 draft stays; a compare-and-set on the value read),
 appends any `notice`, streams
@@ -5140,7 +5566,7 @@ tools") — and after `begin_persist` inserts the final assistant row with
 `prompt_tokens` from usage, `turn_id` and the tools stamp (or, at the
 change limit's end, marks the turn's last tool row `turn_end` instead:
 the turn kept without an answer), lands the turn's mail
-(`mail.land_turn(…, targets=plan.target_ids)`, in the same commit: its
+(`mail.land_turn(…, targets=plan.mail_plan.target_ids)`, in the same commit: its
 sends go, what it carried is read, and each target is answered with this
 text, its answer queued to its asker, once nothing holds it), titles the first
 message the user wrote or attached to (no earlier user row has content or
@@ -5231,7 +5657,8 @@ the bare sent text, which a following tab would take for the server's draft. `_u
 reason token or null; a read timeout is `upstream_timeout` (the model was
 reached), a connect timeout `upstream_unreachable`.
 
-**Compact.** No body. 409 `already_generating` (or `automatic_busy`, the
+**Compact.** Optional body `CompactIn {send_id?}` (≤ 64 characters,
+`extra="forbid"`), as a send's. 409 `already_generating` (or `automatic_busy`, the
 pre-flight claimed as the send's is, `_claim_preflight`);
 `turns.sweep_unfinished` for the conversation through
 `turnrun.swept_notice` (no seam may fall on a half
@@ -5250,9 +5677,9 @@ still missing the task's first event is the `attachments_missing` notice.
 The task sends the REAL assembly
 (attachments read; tool turns flattened into text, no `tools` sent; the
 final instruction `compaction.summary_instruction(used_tools=)`) through
-`upstream.chat_completion`, non-streaming, at
+`upstream.chat_completion`, streamed but relayed to no one, at
 `reasoning.lowest_level` with `output_cap=budget`. Empty content or
-`finish_reason == "length"` is an `error` with `upstream_rejected` and
+`finish_reason` `length` or `cut` is an `error` with `upstream_rejected` and
 `status: 200`; nothing is written. Success writes `summary`,
 `summary_upto_message_id` and `summary_created_at` in one transaction, then
 emits `compacted`. No message row is touched.
@@ -5317,10 +5744,13 @@ a 404, never a 403), after the router's `modes.require_project_mode` (403
 
 | route | what it does |
 |---|---|
-| `GET /api/projects` | Own projects, most recently active first (`last_active` = `projects.LAST_ACTIVE`, below), at most `PROJECTS_PER_OWNER_MAX` (100): `[{id, name, created_at, updated_at, last_active, chat_count, files_changed_unseen}]` — the last the files marked in its Files tab (`filestore.changed_unseen_counts`, one query for the list). |
-| `POST /api/projects` | `{name}` (1–`NAME_MAX_CHARS` 80 after strip) → 201, the list shape. 403 `{error: "projects_not_allowed"}` without `may_create_projects`; 422 at 100 own projects (counted and inserted in one statement); a lone surrogate in the name is `security.refuse_surrogates`' 422 `bad_character`, before the name's own validation could echo it into a response that cannot encode it. |
+| `GET /api/projects` | Own projects, most recently active first (`last_active` = `projects.LAST_ACTIVE`, below), at most `PROJECTS_PER_OWNER_MAX` (100): `[{id, name, created_at, updated_at, last_active, chat_count, files_changed_unseen, encrypted, locked}]` — `files_changed_unseen` the files marked in its Files tab (`filestore.changed_unseen_counts`, one query for the list). An encrypted project's `locked` is whether this browser's unlock stands (its session's expiry, read without refreshing it; never a chain key); `name` is null only for a name still sealed from before migration 032 while locked. Unlocked, `unlock_idle_at` and `unlock_ends_at` (ISO UTC). |
+| `POST /api/projects` | `{name, encrypted?, password?}` — with `encrypted: true`, a password (12–1024 after NFC; 422 `password_length`/`password_required`) and `may_encrypt` (403 `encryption_not_allowed`); the project is created unlocked in this browser. `{name}` (1–`NAME_MAX_CHARS` 80 after strip) → 201, the list shape. 403 `{error: "projects_not_allowed"}` without `may_create_projects`; 422 at 100 own projects (counted and inserted in one statement); a lone surrogate in the name is `security.refuse_surrogates`' 422 `bad_character`, before the name's own validation could echo it into a response that cannot encode it. |
 | `GET /api/projects/{id}` | The list shape. |
-| `PUT /api/projects/{id}` | `{name}` → the list shape (the same name rules). |
+| `POST /api/projects/{id}/unlock` | `{password}` → `{unlock_idle_at, unlock_ends_at}` and this browser's key cookie; a name still sealed from before 032 is rewritten plain; then that project's unfinished turns are swept. 403 `wrong_password`, 429 `too_many_attempts`, 409 `not_encrypted`. |
+| `POST /api/projects/{id}/lock` | 204: every browser's unlock of the project ends (a running reply of the person's finishes); its chain keys go, the automatic reply running is cancelled `key` (put back) and its chains pause `key`; this browser's cookie is cleared. 409 `not_encrypted`. |
+| `PUT /api/projects/{id}/password` | `{old, new}` → the expiries: K rewrapped under the new password (no chat rewritten), every other browser's unlock ended, a fresh cookie here. 403 `wrong_password` for `old`. |
+| `PUT /api/projects/{id}` | `{name}` → the list shape (the same name rules); stored plain, encrypted or not, and 423 while locked. |
 | `PUT /api/projects/{id}/files-seen` | `FilesSeen {seen_upto?}` (extra keys 422, a stamp through `filestore.iso_stamp`) → `{files_seen_at, previous}`: the Files tab shown. With no `seen_upto`, now; with one (the visit's listing's), the earlier of it and now, so a write committed after that listing stays marked; `null`, nothing moves. Under `BEGIN IMMEDIATE`, `files_seen_at = MAX(COALESCE(files_seen_at, ''), ?)` — never backwards, and never `updated_at`, since looking is not activity; 503 `{error: "busy"}` when the lock can't be had. `previous` is the stamp before (null: never looked), the `since` of the visit's later listings. After the commit, `feed.files_changed`, so every device's views and cards re-read. |
 | `DELETE /api/projects/{id}` | 204. `scheduler.close(project, *chats)` first (nothing automatic starts in it; a delivery in its pre-flight stops), each chat's automatic pre-flights stopped (`delete`), every chat's generation wound down concurrently; then `deletion.delete_project_rows` in one transaction — the doomed attachment rows (the chats' linked rows plus any row referencing one of the project's file versions) deleted FIRST, since attachments reference versions with no ON DELETE, then the project (its chats, messages, entries and versions, hidden ones included, cascade), then the release; commit, THEN `deletion.unlink_deleted`; `scheduler.forget` in a `finally`. Logs counts only (chats, attachments, entries, blobs). |
 | `GET /api/projects/{id}/delete-summary` | `{chats, files, folders, versions, bytes_freed}` for the confirm (`filestore.project_summary`): visible versions, and the distinct stored bytes no version outside the project uses. |
@@ -5393,6 +5823,7 @@ that shape rather than `invalid_name`.
 | `GET /api/projects/{pid}/folders/{id \| root}` | `{folder: {id, name, path}, project_entries, entries: [Entry], seen_upto}` — `path` the folder's ancestors root down (itself excluded), `project_entries` the project's count against its cap, `entries` folders first, then files, each by `name_key`, and `seen_upto` the newest committed model version's stamp (`filestore.seen_upto`, read before the entries; null with none), what a `files-seen` PUT after it may record. `?since=` as for `…/folders`. |
 | `POST /api/projects/{pid}/folders` | `{parent_id (null = the root), name, on_conflict: ask \| keep_both \| merge}` → 201 FolderEntry. A taken name: `ask` → 409 `name_conflict {existing}`; `keep_both` → a free name (`docs (2)`); `merge` → the folder already there with 200 (how a dropped tree's folders are made, parents first), or 409 `kind_conflict` when a file has the name. 404 `folder not found` for a bad parent; 422 `invalid_name`, `too_deep {max: 16}`, `too_many_entries`. |
 | `POST /api/projects/{pid}/files/check` | A dry run creating nothing: `{folder_id, dirs: [path], files: [{dir, name}]}` — raw relative paths from the drop target separated by `/`, a file's `dir` `""` for the target — at most `BATCH_MAX` (500) items (422 `too_many_items {max}`). → `{dirs: [DirPlan], files: [FilePlan], new_entries, project_entries}` by index. Every segment goes through `clean_name` + `name_key`, so a raw NFD or trailing-space name maps to its entry. A dir is `new`, `exists` (a folder has it: merge), `conflict` (a file has it), `invalid` (a name reason, `empty` for `""`, or `too_deep`, counted from the target) or `blocked` (under one that is conflict, invalid or blocked, or under an empty segment); a file is `new`, `conflict` (any entry has it), `invalid` or `blocked`. `existing` (the entry shape) rides `exists` and `conflict`; `reason` rides `invalid`. `new_entries` counts each new path once. |
+| `GET /api/projects/{pid}/files/recent?limit=6` | `{files: [FileEntry + {path}]}` — the files whose newest visible version is newest, newest first (ties by id); `path` the parent folders `/`-joined, `""` at the top. A rename or move makes no version and so does not reorder; a hidden newest version falls back to the one before. `limit` 1–20 (`RECENT_FILES_MAX`, else 422). Declared before `files/{fid}`, so `recent` is never read as an id. The sidebar's Recent files. |
 | `GET /api/projects/{pid}/files/{fid}` | `{entry: FileEntry, path}` — `path` the folders root down to the file's own (root excluded). For the viewer and deep links. |
 | `PUT /api/projects/{pid}/entries/{eid}` | `{name}` → the Entry renamed in place (moving is `entries/move`). 409 `name_conflict {existing}` when another entry of its folder has the name key; a change of case alone is allowed; the same name writes nothing. 422 `invalid_name`. |
 | `POST /api/projects/{pid}/entries/move` | `{ids, to (a folder id, null = the root), on_conflict?: {file?, folder?, dir?: keep_both \| skip, merge?: merge \| keep_both \| skip}, decisions?: {<moved id>: merge \| keep_both \| skip}}` → 200 `MoveResult`. All or nothing, and stateless: each send is planned afresh (`_MovePlan`) against the database as it stands, so the client resends the same request with its answers. A move never replaces; any other choice, `replace` included, is FastAPI's 422, and a valid choice that does not fit its clash (`merge` for a file) is unused, so asked again. A clash is settled by its own decision when that fits, else by its kind's standing choice. An unresolved clash → 409 `move_conflicts {conflicts: [MoveConflict], counts: {file, folder, dir, merge}}`, nothing moved: the first `BATCH_MAX`, top level first, then by the destination's path, folders before files; `counts` every one. A clash inside a merged folder is found only once Merge is chosen, so it comes back in the next 409. 404 `folder not found` for `to`; 422 `too_many_items {max}` (over 5000 ids or 500 decisions), `into_itself` (`to` is a moved folder or inside one), `too_deep {max, id}`, `duplicate_names` (two moved items with one name key — hand-made requests only), `invalid_name {reason: "no_free_name"}` — any of them before a 409. Never refused for the entry caps, the quota or the disk floor: no bytes are written and no entry is added. Moved rows get `updated_at`; a merged-away folder left empty is deleted, one still holding a skipped item stays; the project's activity is bumped once when anything changed (a row moved, or an emptied folder deleted). A merge that changed nothing — everything inside it skipped — is not counted as `merged`. |
@@ -5404,6 +5835,7 @@ that shape rather than `invalid_name`.
 | `GET …/files/{fid}/versions/delete-summary?older_than={vid}` | `{versions, bytes, bytes_freed, chats_keeping}` (`filestore.older_versions_summary`) for the file's visible versions numbered below `vid`'s: `bytes` their distinct blobs' size, freed or not (0: they are all empty), `bytes_freed` the distinct blobs only those of them no sent attachment references use, against every other version the person has. 404 `version not found` unless `vid` is a visible version of this file; a missing `older_than` is FastAPI's 422. |
 | `DELETE …/files/{fid}/versions?older_than={vid}` | 200 `{removed}`. In one `BEGIN IMMEDIATE`, the unsent rows referencing those versions deleted, then every visible version numbered below `vid`'s deleted, or hidden where a (sent) attachment references it (the single delete's rule); `release_versions` and the project's activity only when something changed (nothing older: `{removed: 0}`, no write); commit, unlink. The client sends the version it showed as current, so one uploaded after the confirm stays. The same 404; numbers are never reused, since the latest stays. |
 | `POST …/files/{fid}/versions/{vid}/restore` | `{}` → 201 `{entry}`: a new latest version on the same blob, action `restored`, `restored_from` its number, the reader fields copied — no bytes, so it passes even over the quota; checked against both version caps (422 `too_many_versions`); 422 `unchanged` when the blob is already the latest's; a hidden version is 404. |
+| `PUT …/files/{fid}/text` | `{text, base_version_id}` → 201 `{outcome: "edited", entry}`, 200 `{outcome: "unchanged", entry}` when the bytes equal the base's (M17). The base must be the latest visible version, before and again under `BEGIN IMMEDIATE`: else 409 `changed_since` with the `entry` as it is now. The text is normalised as a textarea's value (CRLF, then a lone CR, to LF; nothing else) and stored in the base's encoding, BOM byte order and whole-file majority line ending (`decode_for_edit`). 422 `not_text`, `too_large` (over `TEXT_PREVIEW_MAX_BYTES` before or after), `damaged`, `bare_cr` (a file with CR-only breaks is not editable), `bad_text`; Replace's gates otherwise (507 `low_disk` before, the quota and both version caps in the transaction). Bytes placed first (`write_text_blob`) in a shielded task with its own connection, unlinked when no row names them; action `hand_edited`, reader fields from `text_reader`. An edit stamps the entry's and the project's `updated_at` (project activity); `unchanged` stamps nothing. |
 | `DELETE …/files/{fid}/versions/{vid}` | 204. 422 `latest_version` for the latest (delete the file instead). The unsent rows referencing it go first; then deleted when no attachment references it, else hidden (`hidden_at`) — 204 either way; then `release_versions`, commit, unlink. Bumps the project's activity, not the entry's. |
 | `POST …/files/{fid}/versions/{vid}/attach` | `{conversation_id}` (a chat of this project) or `{endpoint_id, model}` → 201 the upload shape plus `project` (`pages` for a PDF): the version attached to a message not sent yet, as rows that reference it and own no bytes (`attach_version`, above, for the order of the checks). 404 `version not found` / `file not found` / `conversation not found` / `model not found`; 422 `bad_target`, `not_readable {reader_note}`, `no_vision`, `too_big_for_model {tokens, room, context_length, reserved}`, `too_big_to_attach {size, max_bytes}`, `too_many_pages {pages, max_pages}`, `attach_failed`, `images_over_budget {image_bytes, max_image_bytes}`, `too_many_staged {max}`; 507 `low_disk`. Not project activity. |
 | `GET …/versions/{vid}/download` | `FileResponse` as `application/octet-stream`, always `Content-Disposition: attachment` (never a declared or sniffed type) — the entry's name for the latest, `stem (version N)ext` for an older one; Range served; `Cache-Control: private, no-store`. A missing blob file is 404 `file not found`. |
@@ -5424,7 +5856,7 @@ created_at, reader, reader_note, format, text_encoding, text_chars,
 pdf_pages, image_width, image_height, parent_version_id,
 turn_base_version_id, writer, applied, undone, previous_id,
 same_as_current, frees_bytes}` — `action` ∈ `uploaded` | `replaced` | `restored` |
-`created` | `written` | `edited` | `appended` | `reverted`
+`hand_edited` | `created` | `written` | `edited` | `appended` | `reverted`
 (`restored_from` set for a Restore and a revert's copy), `writer`
 `{conversation_id, title, number}` or null and `applied` true for a
 version applied from that chat's proposal (`filestore.version_out`) — plus
@@ -5452,18 +5884,19 @@ standing choice.
 | route | what it does |
 |---|---|
 | `POST /api/attachments` | `multipart/form-data` with `file`, `endpoint_id`, `model` (an ENABLED row → 404 otherwise; missing field or empty file 422). A project chat's composer never calls it (its files go through the project upload and the attach route); a byte-owning row stays claimable by any of the uploader's chats. M8.11: the body is read under a per-user `_upload_slot` (Semaphore(1) per uid on `app.state.upload_slots`) inside the app-wide `_upload_gate`, and `gates.bounded_stream` waits at most `UPLOAD_IDLE_TIMEOUT_S` (30 s) for each chunk — a stall is `gates.BodyStalled` → 408 `upload stalled…`. M8.6: a PDF (`%PDF-` head, `attachments.PendingPdf`) needs `vision` (422), renders under the per-user `gates.decode_gate` and the app-wide `gates.render_gate` via `pdf.render_pages` (password 415, unrenderable 415, past the effective page cap — `limits.effective`, 20 by default — → 413 without quoting the count, which a header can fake), is charged the model's `attachments.picture_cost` per page by the fit check (an image likewise), and is stored as one `document` row (the original, `application/pdf`) plus one `image` row per page (`source_id`, `page`, PNG or JPEG at `max_image_dim`) — 201 with the document's shape plus `pages: [{id, page}]`. Body counted in chunks against the effective byte cap (`limits.effective`: the admin's override or `BUNGALOW_MAX_UPLOAD_MB`) (an oversize `Content-Length` is refused unread, but acceptance counts received bytes) → 413; malformed body or client abort → 400. Bytes sniffed (`attachments.sniff`): the body is read under `_upload_gate` (`UPLOAD_CONCURRENCY` 4 app-wide, M8.8 — a body peaks at ~2× its size while read); an image needs `vision` (422), decodes on `gates.TRANSCODE_POOL` (`TRANSCODE_CONCURRENCY` 2) one per user at a time (`gates.decode_gate`); `ImageTooLarge` 413; `UnsupportedType` 415. `token_estimate` must fit `context_length − (max_output_tokens + CLAMP_MARGIN_TOKENS)` → 422 naming the numbers. M9.2a: 507 `{error: "low_disk", message}` (the only structured detail here; every other refusal is a string) when writing the file twice over — as much again as a margin — would leave less than the free-disk floor. File written before the row; 201 `{id, kind, filename, mime, size, source_id, page, project (null), token_estimate, context_length}`. Unlinked (`message_id IS NULL`) until a send claims it. |
+| `POST /api/projects/{id}/attachments` | E2, an encrypted project's attachment upload: the body raw (`application/octet-stream` with the upload header, like the project file upload — no multipart parser, so no temporary file), the multipart route's fields as headers `X-Bungalow-Filename`, `X-Bungalow-Endpoint`, `X-Bungalow-Model`; then that route's rules and shape, the file sealed and the row's `sealed_for` the project, so only its chats may claim it. 404 for another's project, 409 `use_plain_upload` for a plain one, 423 while locked. The UI doesn't call it (project chats attach from Files). |
 | `GET /api/attachments/{id}` | Stored bytes, owner only (unknown, foreign, path outside the root, missing file: all 404). Image: its mime, `Content-Disposition: inline`; text and a PDF document: `attachment`. `Cache-Control: private, no-store`. While Project Mode is off, after the ownership 404: 403 `project_mode_off` for a row sent in a project chat and for any row with a `version_id`. A `version_id` row — a tool's picture included — is served from its version (hidden and detached included): an image or page as its copy, inline, remade when missing, a page with its document's other missing pages in one render (404 if it can't be, 507 `low_disk` below the floor); text as the UTF-8 the model saw, streamed, `text/plain; charset=utf-8`, as an attachment; a PDF's document as `application/octet-stream`, as an attachment. |
 
 ### Admin
 
 | route | what it does |
 |---|---|
-| `GET /api/admin/endpoints` | All endpoints, creation order, via `scrub_endpoint`: `{id, name, base_url (a password in it masked `****`, `log.mask_userinfo`; the username kept), api_key (masked: `****` + last 4), output_cap_param, send_include_usage, created_at}`. httpx's request lines are masked the same way (`log.UserinfoFilter` on its logger). |
+| `GET /api/admin/endpoints` | All endpoints, creation order, via `scrub_endpoint`: `{id, name, base_url (a password in it masked `****`, `log.mask_userinfo`; the username kept), api_key (masked: `****` + last 4), output_cap_param, send_include_usage, created_at, chats}` (`chats`: conversations on it, no upstream call; the removal confirm re-counts from here). httpx's request lines are masked the same way (`log.UserinfoFilter` on its logger). |
 | `POST /api/admin/endpoints` | `EndpointCreate {name, base_url, api_key?, output_cap_param="max_tokens", send_include_usage=true}` → 201; `base_url` must parse (`httpx.URL`) → 422. |
-| `GET /api/admin/endpoints/{id}` | Scrubbed fields + `reachable` + `models: [{model, status, enabled, settings, runs}]` — the union of live-listed and configured models, sorted; `status` ∈ `new` \| `ok` \| `not_listed`; `settings` is the row plus the derived `verified` badge `{status: verified \| partial \| unverified, unmeasured, ran_at}`; `runs: {wizard: {running, started_at, ran_at}, probe: {…}}`. Unreachable → `reachable=false`, still 200; rows are never auto-deleted. |
+| `GET /api/admin/endpoints/{id}` | Scrubbed fields + `reachable` + `key_unusable` (the stored key holds a character no header carries, `upstream.bad_key`: refused at save, and `UpstreamUnreachable` where one is stored) + `chats` (how many conversations use it) + `models: [{model, status, enabled, settings, runs}]` — the union of live-listed and configured models, sorted; `status` ∈ `new` \| `ok` \| `not_listed`; `settings` is the row (`max_output_is_default` served as a bool) plus the derived `verified` badge `{status: verified \| partial \| unverified, unmeasured, ran_at}`; `runs: {wizard: {running, started_at, ran_at}, probe: {…}}`. Unreachable → `reachable=false`, still 200; rows are never auto-deleted. |
 | `PUT /api/admin/endpoints/{id}` | `EndpointUpdate`: replace the fields; `api_key: null` keeps the stored key, `""` clears it. A `base_url` equal to the stored one's mask keeps the stored URL (a rename round-trips the GET's value); any other URL with a `****` password is 422 "Enter the endpoint's password again." 404 unknown. |
-| `DELETE /api/admin/endpoints/{id}` | 204; `model_settings`, `wizard_runs`, `context_probes` cascade. 409 while conversations reference it. |
-| `PUT /api/admin/endpoints/{id}/models/{model:path}` | `ModelSettingsUpsert {enabled, context_length (required, >0), vision, tools?, tool_pictures?, picture_tokens?, max_output_tokens?, display_name?, reasoning_shape, reasoning_levels, reasoning_default, reasoning_fragments, resend_reasoning}` upsert → the settings dict with `verified` (and `tools`, `tool_pictures` and `picture_tokens`, as every settings dict the admin routes serve). `tools: bool \| None` — omitted (None) keeps the stored value, false on a new row, so an older admin tab or a headless recipe can't switch a model's tools off; since the column is NOT NULL, the upsert uses named parameters, `COALESCE(:tools, 0)` in `VALUES` and `CASE WHEN :tools IS NULL THEN model_settings.tools ELSE excluded.tools END` in the update (a bound NULL would fail before the conflict resolves). `tool_pictures: bool \| None` the same way; `picture_tokens: int \| None` (`IMAGE_TOKEN_ESTIMATE`–`PICTURE_TOKENS_MAX` 1,000,000, else 422) `COALESCE(:picture_tokens, model_settings.picture_tokens)` — omitted or null keeps it (NULL on a new row), so it can't be cleared back to NULL, which counts the same as 1024, and the wizard's proposal passes through with `null` meaning keep. Every other field is a full replace. Cap: omitted → `default_output_cap` (a quarter of the window within [`OUTPUT_CAP_DEFAULT_MIN` 1024, `OUTPUT_CAP_DEFAULT_MAX` 16384], then ≤ half, ≥ 1); explicit → 422 below `CLAMP_FLOOR_TOKENS` (16) or above `context_length // 2`. Struct validated by `reasoning.validate_struct` (422); defaults to the always-on shape. `{model:path}` because engines list `org/name` ids; an empty segment is 422. |
+| `DELETE /api/admin/endpoints/{id}` | 204. Tries the hard delete (`model_settings`, `wizard_runs`, `context_probes` cascade); on the conversations' foreign key it removes instead (M16, `_remove_endpoint`, one `BEGIN IMMEDIATE`): `removed_at` set, `base_url` `''`, `api_key` NULL, those three tables' rows deleted, `name` kept. After the commit: a context probe or wizard run on it is stopped (the wizard POST answers 409 `{error: "endpoint_removed"}`), and for a removal every generation and pre-flight of its chats is stopped as a Stop (`_stop_endpoint_turns`). Every admin route answers 404 for a removed endpoint, and the list omits it. After each chat or project delete (and at startup) `deletion.sweep_removed_endpoints` deletes a removed endpoint no conversation uses any more. |
+| `PUT /api/admin/endpoints/{id}/models/{model:path}` | `ModelSettingsUpsert {enabled, context_length (required, >0), vision, tools?, tool_pictures?, picture_tokens?, max_output_tokens?, display_name?, reasoning_shape, reasoning_levels, reasoning_default, reasoning_fragments, resend_reasoning}` upsert → the settings dict with `verified` (and `tools`, `tool_pictures` and `picture_tokens`, as every settings dict the admin routes serve). `tools: bool \| None` — omitted (None) keeps the stored value, false on a new row, so an older admin tab or a headless recipe can't switch a model's tools off; since the column is NOT NULL, the upsert uses named parameters, `COALESCE(:tools, 0)` in `VALUES` and `CASE WHEN :tools IS NULL THEN model_settings.tools ELSE excluded.tools END` in the update (a bound NULL would fail before the conflict resolves). `tool_pictures: bool \| None` the same way; `picture_tokens: int \| None` (`IMAGE_TOKEN_ESTIMATE`–`PICTURE_TOKENS_MAX` 1,000,000, else 422) `COALESCE(:picture_tokens, model_settings.picture_tokens)` — omitted or null keeps it (NULL on a new row), so it can't be cleared back to NULL, which counts the same as 1024, and the wizard's proposal passes through with `null` meaning keep. Every other field is a full replace. Cap: omitted or null → `default_output_cap` (a quarter of the window within [`OUTPUT_CAP_DEFAULT_MIN` 1024, `OUTPUT_CAP_DEFAULT_MAX` 16384], then ≤ half, ≥ 1) and `max_output_is_default` 1 (`cap_is_default`), a number → the flag 0; the insert runs only while the endpoint is live (`WHERE EXISTS`), else 404; the flag is recomputed on every save, so a blank cap stays blank in the form; explicit → 422 below `CLAMP_FLOOR_TOKENS` (16) or above `context_length // 2`. Struct validated by `reasoning.validate_struct` (422); defaults to the always-on shape. `{model:path}` because engines list `org/name` ids; an empty segment is 422. |
 | `DELETE /api/admin/endpoints/{id}/models/{model:path}` | 204; 404 without a row. The model's `wizard_runs` row stays. |
 | `POST …/models/{model:path}/wizard` | `run_wizard` (with the app's `max_image_dim`) → 200 `{ran_at, report, proposed, unmeasured}` (nine steps; `proposed` with `vision`, `tools`, `tool_pictures` and `picture_tokens`), upserted into `wizard_runs` (a proposal-less run keeps the previous `proposed`/`unmeasured`). Never writes `model_settings`. 404 unknown endpoint, 422 empty model, 409 `{error: "already_running"}` while a wizard or probe holds the `(endpoint_id, model)` slot (`_claim_in_flight`). Slot released AFTER the store. |
 | `GET …/models/{model:path}/wizard` | `{running, started_at, steps: [{id, status, detail}], run}` — finished steps while running; `run` is the stored POST shape when idle (null while running or when only a `ran_at IS NULL` placeholder exists). |
@@ -5488,8 +5921,18 @@ standing choice.
 
 Both SSE routes (`POST …/messages` with `stream: true` and `GET …/stream`)
 relay the hub's buffer verbatim (`_sse_frames`): one frame per event,
-`event: <type>` then `data: <json>`, `Cache-Control: no-store`
-(`SSE_HEADERS`), no `[DONE]` sentinel. The events, as `streamhub.py`
+`id: <generation id>:<index>`, `event: <type>` then `data: <json>`,
+`Cache-Control: no-store` (`SSE_HEADERS`), no `[DONE]` sentinel; a stream
+opens with a `: ping` comment and sends another when it has nothing to say for
+`PING_S` (20 s). The id is
+what a reattach names in `?after=` to resume after the last event it
+applied; the client reads it with `sse.frameId` (a non-enumerable property
+on the parsed event, so payloads are unchanged). `after` is an optimisation
+with a correctness fallback: anything the server doesn't recognise as one
+of the running generation's buffered events replays from 0, and the client
+rebuilds at that first frame. Ids are per generation and in-process only —
+a restart ends the generation, leaving nothing to resume. Only
+`_sse_single` (an answer that never started a generation) has no id. The events, as `streamhub.py`
 defines them:
 
 - `{type: "reasoning", text}` / `{type: "content", text}` — deltas, merged
@@ -5517,7 +5960,7 @@ defines them:
   and `deferred: true` (with `ok: false`, never a failure) for a read,
   list, search or view held to the next step after a write; a write kept
   as a proposal carries its row's `proposal` (`{id, path, action, file_id,
-  reason, applied: null}`), one proposed already in the reply `proposal:
+  reason, new_file, applied: null}`), one proposed already in the reply `proposal:
   null, proposal_duplicate: true` (both `ok: false`, never a failure).
   Neither tool event carries arguments, results or content, and only a
   proposal a path, since everything here is buffered for replay — `sent`
@@ -5558,7 +6001,7 @@ defines them:
   "Generating…" (`queuedAtGate`), since nothing has been sent. `_pending_noter` is the timer, cancelled at the first event and
   in the task's finally, and silent once the outcome is settling (a failure
   landing as it expires shows no line during its rollback); compaction's
-  non-streamed request runs the same timer around `chat_completion`.
+  request runs the same timer around `chat_completion`.
   Before a tool turn's second or later request the gate and the timer run
   again, and the line carries `step` (the request about to go out, 2 or
   more) and the continue wording (`sendgate.wait_notice`: "Waiting to
@@ -5603,7 +6046,7 @@ defines them:
   An automatic turn's carries `outcome` in place of `draft` — `gave_up`
   (a Stop, of the chat or the project: its question held `failed:stopped`,
   the asker told), `requeued` (a person's send pre-empting it, a delete, a
-  withdrawn request), `paused` (the drain or Project Mode off: its chain
+  withdrawn request), `paused` (the drain, Project Mode off or the key leaving the server: its chain
   paused) or `aborted` (the guarded claim missed or an Undo moved the chat:
   nothing written, `steps` 0) — and never `draft`.
 - `{type: "error", error, status, code, detail, draft, steps}` — `error` ∈
@@ -5673,7 +6116,7 @@ The stream's internal `started` and `tick` events are never relayed.
 **The activity feed** (`GET /api/projects/activity/stream`, "feed.py") is
 a second SSE vocabulary, per person rather than per generation: `event:
 <type>` / `data: <json>` frames of `snapshot`, `turn_started`,
-`turn_ended`, `chat`, `project`, `queue`, `files` and `resync`, with `:
+`turn_ended`, `chat`, `project`, `queue`, `files`, `locked` and `resync`, with `:
 ping` comments while quiet; nothing in it is replayed, and a stream that
 falls behind is told `resync` and ends. The client parses it with the same
 `parseSSE`, handed the feed's vocabulary (`FEED_EVENT_TYPES`).
@@ -5834,11 +6277,13 @@ an empty URL under `estimate_only` — weighed and collected like
 attachments; one that can't be read adds its own note to the text
 (`_missing_picture_note`: "[page 3 of docs/report.pdf couldn't be shown
 again: its picture couldn't be made]"). **A write call's content** — a
-committed `write_file`'s `content` or `append_file`'s `text` — is replayed
-in every later request, in the running turn and later turns alike until
-Compact, as its stand-in (`toolloop.replayed_call`, the version number
-from `_saved_versions`, while that version exists), whenever that makes
-the arguments shorter; a write that failed or didn't run replays as
+committed `write_file`'s `content` or `append_file`'s `text` — replays as sent in the rest of its own turn
+when it is at most `toolloop.WRITE_REPLAY_CAP` characters
+(`toolloop.replays_raw`; never in a turn under the relayed rule), and
+otherwise — in later turns until Compact, in a summary, and over the cap —
+as its stand-in (`toolloop.replayed_call`, the version number from
+`_saved_versions`, while that version exists), whenever that makes the
+arguments shorter; a write that failed or didn't run replays as
 stored, since its result asks for the same content again — save one
 refused for want of room ("[N lines, X KB; not saved]"), whose whole
 replay would overflow the room its refusal found, and a write kept as a
@@ -5857,7 +6302,9 @@ texts total at most `toolloop.PROPOSAL_RAW_BUDGET` characters
 owner applied replays its result with `toolloop.applied_line` after it
 (`_applied_lines`), so the model knows the version applying made. The
 meter, the send gate and each step's room count what is sent: a step's
-room charges each write call at its longest stand-in, a write that fails
+room charges each write call at its longest stand-in, counting the reply's
+ok writes replayed as sent at their stand-ins too (`Layout.raw_write_excess`
+off the prompt: the request falls back to them when it doesn't fit), a write that fails
 its whole replay once its result is known, and a proposal what its
 stand-in replays beyond that (`proposed_tokens`; a refused write in a
 relayed reply `refused_tokens`, raw while the step's share of the budget
@@ -5922,7 +6369,12 @@ request no longer replays (`resend_reasoning` off, a flattened payload, or
 that turn among the assembly's `Layout.flat_turns` — a turn calling a
 tool that isn't offered now), less those traces
 (`chars // 4`) — the ones before L: a turn the change limit ended has its
-last step row as L, and a reply's own trace is not in its count; floored at 0; never dropped,
+last step row as L, and a reply's own trace is not in its count; once L's
+reply has ended, less `WRITE_EXCESS_SHARE` (3) quarters of `L.raw_write_excess` (migration 033): what L's own
+request carried of the reply's ok writes as sent beyond their stand-ins,
+stamped only when it did carry them (0 after a fit fallback, so the gate
+is never made optimistic), since the next request replays those writes as
+stand-ins — an estimate (chars // 4) taken off a measurement, and chars // 4 overstates prose's tokens, so only that share comes off and the meter errs high; floored at 0; never dropped,
 and `prompt_size`'s max with the whole estimate keeps an under-count from
 making the gate optimistic. Inside a turn the loop sizes each later
 request from the previous request's `prompt_tokens` directly (the same
@@ -5939,11 +6391,11 @@ an empty URL counts the same, and a text attachment is charged its stored
 One SQLite file, `bungalow.db` under the data dir (`db_path` in
 `bungalow/db.py`). `connect` opens every connection with the invariants each
 query relies on: `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, rows as
-`aiosqlite.Row`. `get_db` is the FastAPI dependency (`DbConnection`): one
+`codec.Row`. `get_db` is the FastAPI dependency (`DbConnection`): one
 connection per request, closed when the request ends; routes commit
 explicitly, and an unhandled exception drops uncommitted work.
 
-### Schema (`PRAGMA user_version` = 24)
+### Schema (`PRAGMA user_version` = 33)
 
 The uid-keying rule: every per-user row keys on `users.uid`
 (`conversations.user_uid`, `attachments.user_uid`, `prompts.owner_uid`,
@@ -5959,7 +6411,13 @@ with their conversation) (the README's departed-user procedure; a test runs it).
 - `users` — `uid` PK, `username`, `is_seen_admin` (default 0), `last_seen`.
 - `endpoints` — `id` PK, `name`, `base_url`, `api_key` (nullable),
   `output_cap_param` (default `'max_tokens'`), `send_include_usage`
-  (default 1), `created_at`.
+  (default 1), `created_at`. (026) `removed_at` (nullable TEXT): set when the
+  endpoint was removed while chats used it; such a row has `base_url` `''`,
+  no key and no model rows, and is deleted once no conversation references
+  it (`deletion.sweep_removed_endpoints`: after a chat delete, a project
+  delete, and at startup). Every statement naming `endpoints` filters on
+  `removed_at` except `check_availability`, the sweep, the create and the
+  live-row delete (`tests/test_endpoint_removal.py` scans for it).
 - `model_settings` — `id` PK, `endpoint_id` → `endpoints(id)` ON DELETE
   CASCADE, `model`, `enabled` (default 0), `context_length`, `vision`
   (default 0), `max_output_tokens` (default 4096; the single output cap),
@@ -5976,11 +6434,14 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   confirmed by an admin; `picture_tokens` (nullable): what one picture at
   the page copy size costs the model in prompt tokens, as the wizard
   measured it — NULL until measured, counted as `IMAGE_TOKEN_ESTIMATE`,
-  never below it (`attachments.picture_cost`).
+  never below it (`attachments.picture_cost`). (026)
+  `max_output_is_default` (NOT NULL, default 0): the admin left the cap blank,
+  so the upsert stored `default_output_cap(context_length)` and recomputes it
+  on every save; readers keep reading `max_output_tokens`.
   `UNIQUE(endpoint_id, model)`.
 - `conversations` — `id` PK, `user_uid` → `users(uid)`, `endpoint_id` →
-  `endpoints(id)` (no cascade: an endpoint with conversations cannot be
-  deleted), `model`, `title`, `title_origin` (`'auto'` | `'user'`, CHECKed,
+  `endpoints(id)` (no cascade: an endpoint with conversations is removed,
+  not deleted — `endpoints.removed_at`), `model`, `title`, `title_origin` (`'auto'` | `'user'`, CHECKed,
   default `'auto'`: whether the title was typed — at creation or by a rename —
   or set from the first message; only `auto` is replaced by the first send
   or reset by Undo), `created_at`, `updated_at`; `draft` (NULL =
@@ -6003,6 +6464,11 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   owner last saw the chat — only `PUT …/seen` moves it, never `updated_at`;
   set to `updated_at` for every chat at the upgrade, so nothing read as
   unread then; NULL (a chat made since) counts as seen at `created_at`.
+  (027) `forked_from` (plain id), `forked_from_number`, `forked_from_title`,
+  `forked_at`: the source of a fork, kept as text after the source is
+  deleted; `fork_note_sent`, `fork_note_received` (NOT NULL DEFAULT 0):
+  whether the copied history held mail sent or received, for the note the
+  system message carries.
 - `messages` — `id` PK, `conversation_id` → `conversations(id)` ON DELETE
   CASCADE, `role`, `content`, `created_at`; `reasoning` (stored separately,
   never concatenated into `content`); the toggle snapshots
@@ -6040,15 +6506,25 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   TEXT): `'auto'` on the start row of a turn the scheduler started (its
   `content` `''`), NULL on a person's — the wire reads NULL as `"user"`.
   (025) `finish_reason` (nullable TEXT): on an answer row, `'length'` (cut
-  off at the output cap) or `'content_filter'`
+  off at the output cap), `'content_filter'` or `'cut'` (its stream just ended)
   (`turnrun.STORED_FINISH_REASONS`); NULL for `stop`, `tool_calls` and rows
-  before 025.
+  before 025. (027) `copied_from` (plain id): on a fork's copied row, the
+  original row, through any chain of forks (a fork of a fork names the
+  first chat's row, where `project_file_versions.message_id` points); read
+  only by display (`copied`) and by the replay's and the detail's version
+  lookups (owner-scoped). (028) `copied_model` (nullable TEXT): on a
+  fork's copied reply row, the model that wrote it (kept through a fork of
+  a fork; a chat's model never changes in place, so it is the source chat's
+  model); NULL on a person's row and on rows never copied. Display only;
+  the label compares the model id alone, so a copy from the same model id
+  on another endpoint shows none. (033) `raw_write_excess` (nullable
+  INTEGER): see the migrations table.
 - `attachments` — `id` PK, `message_id` → `messages(id)` ON DELETE SET NULL
   (NULL between upload and send: uploads happen first, the send links them),
   `user_uid` → `users(uid)`, `kind` CHECK IN (`'image'`, `'text'`, `'document'` since 011),
   `filename` (display only), `mime`, `size`, `stored_path` (relative to the
-  data dir, server-named), `token_estimate` (nullable), `created_at`. Index
-  `idx_attachments_message(message_id)`. SET NULL, not CASCADE, because a
+  data dir, server-named), `token_estimate` (nullable), `created_at`. Indexes
+  `idx_attachments_message(message_id)` and, since 011, `idx_attachments_source`. SET NULL, not CASCADE, because a
   rollback-to-draft deletes the user message and must leave its attachments
   for the client to re-send; `bungalow.attachments.sweep_orphans` is the
   backstop for rows never re-linked, and a conversation delete removes its
@@ -6072,6 +6548,8 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   row per page shown under its real `page` — never claimable (both claim
   belts require `origin IS NULL`) and deleted wherever it is found unsent.
   `idx_attachments_orphans` stays absent (005 dropped it on purpose).
+  (030) `sealed_for` (nullable TEXT): the encrypted project an attachment
+  was uploaded into; it may only join that project's chats.
 - `app_settings` — `key` PK, `value` (text; parsed by `bungalow.limits`),
   `updated_at`. M8.7: the admin's overrides of the limits; no row means
   the environment's default. `project_mode` (`on` | `off`, read by
@@ -6089,7 +6567,9 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   at the Files tab — only `PUT …/files-seen` moves it, never backwards and
   never `updated_at`; set to the migration's time on every project at the
   upgrade, so nothing read as changed then; NULL, a project made since,
-  never looked, so every model write marks). Index
+  never looked, so every model write marks), (029) `encrypted` (NOT NULL,
+  default 0, fixed at insert by a trigger), `kdf` (JSON), `wrapped_key`
+  (BLOB), `key_version`. Index
   `idx_projects_owner(owner_uid, updated_at)`; `idx_projects_id_owner(id,
   owner_uid)` UNIQUE since 016, the target of the file store's composite FKs
   (a child carries its project's owner, and the database checks it).
@@ -6127,7 +6607,8 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   deleted or hidden, so no number is reused — a revert's copy and a
   model's write add on top too), `blob_id`, `size`, `action`
   (`uploaded` | `replaced` | `restored`; since 020 also `created` |
-  `written` | `edited` | `appended` | `reverted`), `restored_from` (the
+  `written` | `edited` | `appended` | `reverted`; M17 also `hand_edited`,
+  no CHECK so no migration), `restored_from` (the
   number a Restore or a revert copied), `hidden_at` (deleted by the user but kept for an
   attachment that references it), `reader` (`text` | `image` | `pdf` |
   `stored`), `reader_note` (why stored only), `reader_rev` (default 1: the
@@ -6167,7 +6648,7 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   `project_id`, `owner_uid` → `users(uid)`, `number` (per project, never
   reused; `UNIQUE(project_id, number)`), `kind` (note | request | answer |
   notice), `state` (pending | queued | delivered | read | answered |
-  dismissed | withdrawn), `hold` (NULL, `returned` or `failed:<code>`) and
+  dismissed | withdrawn), `hold` (NULL, `returned`, `left_out` or `failed:<code>`) and
   `reason` (the last outcome's code) — all validated in code
   (`mail.check`, `mail.TRANSITIONS`), no CHECK, so a new value needs no
   rebuild; `sender_id` and `recipient_id` → `conversations(id)` ON DELETE
@@ -6208,7 +6689,7 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   its automatic turns made or proposed, `mail.turn_cost`), `changes_allowed` (default 32; set from
   `max_file_changes` at creation, the shared allowance, Allow adds), `seconds`
   (0; their model time, for the banner), `paused` (NULL | `budget` |
-  `changes` | `stopped` | `restart` | `mode_off`, validated in code) and
+  `changes` | `stopped` | `restart` | `mode_off` | `key`, validated in code) and
   `banner_hidden_at` (Leave paused, cross-device).
 - `mail_waits` (022) — which requests a request was sent while answering:
   `request_id` (the waiting request) and `sub_id` (a request a turn
@@ -6227,6 +6708,11 @@ with their conversation) (the README's departed-user procedure; a test runs it).
   `applied_version_id`, `applied_number` and `applied_at` (plain ids, as
   020's provenance; set once, under the apply's write lock, where still
   NULL). No index beyond the key: it is read by message ids.
+- `mail_copies` (027) — mail a fork's copied turns carried, frozen:
+  `id` PK, `message_id` → `messages(id)` ON DELETE CASCADE, `position`,
+  then the piece's number, kind, state, hold, reason, asked, sender and
+  recipient numbers and titles, request number, text and timestamps. Index
+  `idx_mail_copies_message(message_id, position)`. Only `mail.py` reads it.
 
 **The blob GC invariant.** A `file_blobs` row exists only while a version
 references it, or inside the finalize transaction that creates both. Every
@@ -6304,7 +6790,7 @@ released.
 | `003_composer_prefs.sql` | Adds `conversations.composer_prefs`. |
 | `004_attachments.sql` | Creates `attachments`, `idx_attachments_message`, and the partial index `idx_attachments_orphans` (dropped by 005). |
 | `005_prompts_settings.sql` | Adds `conversations.system_prompt`, `system_prompt_name`; creates `prompts` + `idx_prompts_owner` and `user_settings`; `DROP INDEX IF EXISTS idx_attachments_orphans` (the planner never picks it for the janitor's scan without `sqlite_stat1`, so it is a write cost for nothing). |
-| `006_reasoning_config.sql` | Adds the five-column reasoning struct to `model_settings` and creates `wizard_runs`. Maps every existing row from its effective fragment pair (`COALESCE(model override, endpoint)` per column; anything not a JSON object reads as `'{}'`, `json_valid` guarding every JSON call so one bad fragment cannot block boot), first match wins: an `enable_thinking` key (top-level or under `chat_template_kwargs`) in either fragment → `reasoning_shape` `'switch'`, levels `["off","on"]`, default `off`, fragments `chat_template_kwargs.enable_thinking` false/true; else a `reasoning_effort` key → `'dial'`, levels `["low","medium","high"]`, default the ON fragment's level when it is one of those, else `medium`, fragments `reasoning_effort` per level; else `'none'` with `{"on": {}}`; `resend_reasoning` = 0. Inserts one `wizard_runs` row per mapped model with `report = {"migrated_from": {on, off, source, mapped_to}}` (`mapped_to` one of `switch_enable_thinking`, `dial_reasoning_effort`, `always_on`), `ran_at` and `proposed` NULL. Rewrites `composer_prefs`: non-object values become NULL; on switch rows `reasoning` true/false becomes `reasoning_level` `on`/`off`; every row then loses the `reasoning` key. Drops the four fragment columns and `user_settings.default_reasoning`; adds `messages.reasoning_level`. |
+| `006_reasoning_config.sql` | Adds the five-column reasoning struct to `model_settings` and creates `wizard_runs`. Maps every existing row from its effective fragment pair (`COALESCE(model override, endpoint)` per column; anything not a JSON object reads as `'{}'`, `json_valid` guarding every JSON call so one bad fragment cannot block boot), first match wins: an `enable_thinking` key (top-level or under `chat_template_kwargs`) in either fragment → `reasoning_shape` `'switch'`, levels `["off","on"]`, default `off`, fragments `chat_template_kwargs.enable_thinking` false/true; else a `reasoning_effort` key (top-level or under `chat_template_kwargs`) → `'dial'`, levels `["low","medium","high"]`, default the ON fragment's level when it is one of those, else `medium`, fragments `reasoning_effort` per level; else `'none'` with `{"on": {}}`; `resend_reasoning` = 0. Inserts one `wizard_runs` row per mapped model with `report = {"migrated_from": {on, off, source, mapped_to}}` (`mapped_to` one of `switch_enable_thinking`, `dial_reasoning_effort`, `always_on`), `ran_at` and `proposed` NULL. Rewrites `composer_prefs`: non-object values become NULL; on switch rows `reasoning` true/false becomes `reasoning_level` `on`/`off`; every row then loses the `reasoning` key. Drops the four fragment columns and `user_settings.default_reasoning`; adds `messages.reasoning_level`. |
 | `007_usage_compaction.sql` | Adds `messages.prompt_tokens` and `conversations.summary`, `summary_upto_message_id` (SET NULL), `summary_created_at`. No data rewrite. |
 | `008_one_output_cap.sql` | Rewrites `model_settings.max_output_tokens = MAX(1, MIN(context_length / 2, MAX(max_output_tokens, MIN(extended_max_output_tokens, context_length / 4))))` — the standard cap stays as chosen, the extended cap joins bounded to a quarter of the window, the larger wins, bounded to half the window, floored at 1. Clamps rather than rejects because a migration that refuses to run is worse than a row an admin can re-edit; no 1024 floor, since that is `OUTPUT_CAP_DEFAULT_MIN` for `default_output_cap` on new rows, not a reason to raise a cap set on purpose. Drops `model_settings.extended_max_output_tokens` and `user_settings.default_long_response`; `messages.long_response` stays as history. |
 | `009_context_probes.sql` | Creates `context_probes`. |
@@ -6323,10 +6809,21 @@ released.
 | `022_chains.sql` | Requests between a project's chats: creates `mail_chains` (with `idx_chains_owner`) and `mail_waits` (with `idx_mail_waits_sub`), and adds `mail.chain_id` (with the partial `idx_mail_chain`) and `messages.chain_id`. Plain `CREATE`/`ADD COLUMN`s, nothing for automatic answering (no budget, allowance or pause column): no data rewrite, every existing row NULL. The migration test (`test_migration_chains.py`) runs it against a live-shaped schema-21 database (a note and a request between two chats, another user's project): every row kept, the declared columns, keys and indexes, a mail row's delete taking its waits from either side, a chain's delete clearing its mail's link, the project's delete taking its chains and waits, a chain unable to claim another owner's project, and `foreign_key_check` clean. |
 | `023_automatic.sql` | Automatic replies and the live view, C and D merged in that order: adds `conversations.seen_at` and sets it to `updated_at` on every row (the one data write: nothing reads as unread at the deploy, and `updated_at` is untouched); then `messages.origin`, the eight `mail_chains` columns (`budget`, `used`, `requests`, `changes`, `changes_allowed`, `seconds`, `paused`, `banner_hidden_at`) and `projects.auto_paused`. Plain `ADD COLUMN`s; no table, no epoch column (epochs stay in memory), no wait-for-me switch or draft stamp. `test_migration_automatic.py` runs it against a live-shaped schema-22 database. |
 | `024_files_seen.sql` | The Files tab's marks and proposals: adds `projects.files_seen_at` and sets it to the migration's time on every row, in the app's microsecond UTC form (the one data write: nothing reads as changed at the deploy); creates `file_proposals` (above); adds `project_file_versions.applied_from_message_id`. Plain `ADD COLUMN`s and one `CREATE TABLE`, no index — the marks reach versions through `idx_versions_project`, proposals are read by message id. `test_migration_files_seen.py` runs it against a live-shaped schema-23 database; `test_proposals.py` pins the new table and column. |
-
 | `025_finish_reason.sql` | Adds `messages.finish_reason` (nullable TEXT, no default, no backfill): how a reply's answer row ended when that was not a normal stop. Not `turn_end`, whose readers take it to mean "ended with no answer". |
+| `026_admin.sql` | Adds `endpoints.removed_at` (nullable TEXT) and `model_settings.max_output_is_default` (NOT NULL, default 0). No row changes. Its way back, `migrations/down/026_admin.sql` (never applied by the runner; run by hand with the app stopped), deletes removed endpoints nothing references, drops both columns and sets `user_version` 25. |
+| `027_fork.sql` | Adds the six `conversations` fork columns and `messages.copied_from`; creates `mail_copies` with its index. No row changes. `migrations/down/027_fork.sql` (never applied by the runner) drops them and sets `user_version` 26: forks stay as ordinary chats but lose their frozen mail and with it the proposal rule. |
+| `028_copied_model.sql` | Adds `messages.copied_model` (nullable TEXT) and fills it on rows copied before it (not a person's): the model of the chat holding the `copied_from` origin row, right through a chain of forks; NULL where the origin is gone. `migrations/down/028_copied_model.sql` (never applied by the runner) drops it and sets `user_version` 27. |
+| `029_encrypted_projects.sql` | Adds the four `projects` columns above; a trigger refusing a change to `encrypted` (`encrypted_flag_is_fixed`); twelve triggers (insert and update of `projects`, `conversations` and `messages`, each for a plain value in an encrypted project's sealed column and a sealed value outside one) raising `plaintext_in_encrypted_project` or `sealed_value_misplaced`. No row changes. `migrations/down/029_encrypted_projects.sql` (never applied by the runner; `.bail on`) refuses while any project is encrypted, else drops the triggers and columns and sets `user_version` 28. |
+| `030_encrypted_files.sql` | Adds `attachments.sealed_for`; triggers on `project_entries`, `file_proposals` and `attachments` refusing a plain name or key in an encrypted project and a sealed one outside it (`plaintext_in_encrypted_project`, `sealed_value_misplaced`), `attachment_project_mismatch` and `blob_project_mismatch` (above). No row changes. `migrations/down/030_encrypted_files.sql` (never applied by the runner; `.bail on`) refuses while any project is encrypted, else drops them and sets `user_version` 29. |
+| `031_encrypted_mail.sql` | Twelve triggers on `mail` (`text`, `sender_title`, `recipient_title`), `mail_chains` (`first_words`) and `mail_copies` (the project through its message's chat), insert and update, raising `plaintext_in_encrypted_project` or `sealed_value_misplaced`. No row changes. `migrations/down/031_encrypted_mail.sql` (never applied by the runner; `.bail on`) refuses while any project is encrypted, else drops them and sets `user_version` 30. |
+| `032_plain_project_names.sql` | E4: drops `sealed_projects_insert_plain` and `sealed_projects_update_plain`, so an encrypted project's name is stored plain; the `*_misplaced` pair stays (a name sealed before it must still be its own project's). No row changes: such a name is rewritten at the next unlock. 39 triggers after it. `migrations/down/032_plain_project_names.sql` (never applied by the runner; `.bail on`) refuses while any encrypted project has a plain name (it cannot be sealed again without the key), else re-creates the two and sets `user_version` 31. |
+| `033_raw_write_excess.sql` | M15: `messages.raw_write_excess INTEGER`, NULL on every existing row: on an assistant row, what the request that produced it carried of its reply's ok writes as sent beyond their stand-ins (estimated tokens; set only when that request carried them). The meter and the gates take three quarters of it (`WRITE_EXCESS_SHARE`) off that row's `prompt_tokens` once the reply has ended (`_measured_prompt_tokens`); a fork copies it with `prompt_tokens` (`same_model`); never on the wire. `migrations/down/033_raw_write_excess.sql` (never applied by the runner; `.bail on`) drops the column and sets `user_version` 32. |
 
-`tests/test_runs_persist.py` asserts `user_version` reads 25 after a full run.
+`tests/test_runs_persist.py` asserts `user_version` reads 33 after a full run.
+A database whose `user_version` is newer than the newest file here is
+refused at startup, before anything is written: "database schema N is newer
+than this build's M: run the build that wrote it, or restore the snapshot
+taken before it migrated".
 
 ## Frontend: shell, routing, settings and the new-chat page
 
@@ -6346,11 +6843,19 @@ by dynamic `import()` (`loadAdmin`, `loadAdminEndpoint`) inside `{#await}`
 blocks, so Vite emits them (with `adminModels` and `WizardReport`) as a
 chunk non-admin users never download; `AdminDisk.svelte` (`loadAdminDisk`)
 is a chunk of its own the same way. The server's 403 remains the gate.
-`ProjectsHome.svelte` and `ProjectPage.svelte` are loaded the same way
-(`loadProjectsHome`, `loadProjectPage`), each its own chunk; the file
+`ProjectsHome.svelte`, `NewProjectPage.svelte` and `ProjectPage.svelte` are loaded the same way
+(`loadProjectsHome`, `loadNewProjectPage`, `loadProjectPage`), each its own chunk; the file
 store's `FileBrowser`, `MovePicker`, `UploadQueue`, `uploads.svelte.ts`,
 `folderWalk.ts` and `fileWords.ts` ride the ProjectPage chunk, `FileViewer.svelte` is its
-own chunk loaded on the first open, and `uploadStatus.svelte.ts` (what the
+own chunk loaded on the first open (its hand edit: a textarea on the current,
+untruncated text version; `leaveGuard.ts` is the one unsaved-work check that
+`App.apply` for a push, `App.onPopState` (a declined Back re-pushes the path,
+losing forward history), FileBrowser's open and close and ProjectPage's Chats
+tab consult before any state changes — accepting remembers the text agreed to,
+so one action asks once and more typing asks again (an accepted leave that
+left the editor open lets later leaves pass silently while the text is
+unchanged: that text was already agreed to be discarded); the guard goes
+only when the editor does; redirects the app makes, and a project's delete, pass it by), and `uploadStatus.svelte.ts` (what the
 sidebar shows) is in the main bundle.
 
 | file | what it owns |
@@ -6368,13 +6873,17 @@ sidebar shows) is in the main bundle.
 | `public/fonts/` | the self-hosted faces (ten woff2 files: eight body/code families — Mali as two static weights, the rest one file each — plus `NotoSansMath-Regular`), each family's OFL text beside it; a file downloads only once an element uses its family |
 | `public/favicon.svg` | the brand mark; tab icon and inlined sidebar mark alike |
 | `src/lib/toggles.ts` | user settings sync, toggle mirror, uid-scoped storage helpers |
-| `src/lib/sidebarState.ts` | the desktop hide: scoped key, unscoped hint, `DRAWER_QUERY` |
+| `src/lib/keptDraft.ts` | two versions of a draft brought together (`mergeDrafts`), the copy of an unsaved one kept in this browser, and its clearing (`purgeKept`) |
+| `src/lib/unsentMemory.ts` | unsent text of encrypted projects, in memory only; clears what earlier versions stored |
+| `src/lib/sidebarState.ts` | the desktop hide: scoped key, unscoped hint, `DRAWER_QUERY`; a drilled project's folded sections |
 | `src/lib/Sidebar.svelte` | brand and Hide, the mode switcher, New, the grouped conversation list or the project cards or one project's chats, gear; drawer, hidden on desktop |
 | `src/lib/Trail.svelte` | the header's breadcrumb: the current page's ancestors as links |
 | `src/lib/Settings.svelte` | `/settings`: appearance, own prompts, defaults, admin link |
 | `src/lib/PromptEditor.svelte` | the one prompt form (Settings and Admin) |
 | `src/lib/NewChat.svelte` | `/` and `/p/<id>/new`: model picker, prompt picker, draft, first send |
-| `src/lib/ProjectsHome.svelte` | `/p`: Project Mode's home — the projects as cards, New project (lazy chunk) |
+| `src/lib/ProjectsHome.svelte` | `/p`: Project Mode's home — the projects as cards, a New project link (lazy chunk) |
+| `src/lib/NewProjectPage.svelte` | `/p/new`: New project — the name, Encrypt with password and confirm (lazy chunk) |
+| `src/lib/PasswordInput.svelte` | a password field with a Show/Hide toggle (spell check, capitalisation, correction off; hidden again on submit and when emptied) |
 | `src/lib/ProjectPage.svelte` | `/p/<id>` (and `/p/<id>/files/<fid>`): Files and Chats as tabs, the upload queue, New chat, Delete (lazy chunk) |
 | `src/lib/RecentNotes.svelte` | the project's recent notes on its Chats tab: who sent which note to whom, its first line, when, and where it stands; read-only (in the ProjectPage chunk) |
 | `src/lib/ProjectWaiting.svelte` | what waits across the project's chats, at the top of its Chats tab: Questions waiting (Open and answer, Dismiss), Answers waiting (Open) and Waiting on other chats; its count for the tab's label (in the ProjectPage chunk) |
@@ -6386,13 +6895,14 @@ sidebar shows) is in the main bundle.
 | `src/lib/TextBody.svelte` | a text file's body (`<pre>`, or rendered markdown with a Rendered/Source switch), shared by the attachment viewer and FileViewer |
 | `src/lib/UploadQueue.svelte` | a project's upload batches: progress, the conflict strip, the summary |
 | `src/lib/uploads.svelte.ts` | the upload queue store: planning a batch, sending one file at a time, conflicts, retries |
+| `src/lib/fileEdits.svelte.ts` | `fileEditRevision(pid)`, bumped by `edited()` after the user's own file changes succeed, and by `api.projects.filesSeen` only when the stamp moved (the sidebar's Recent files refetch on it) |
 | `src/lib/uploadStatus.svelte.ts` | each project's upload counts and the sidebar card's one line (main bundle) |
 | `src/lib/folderWalk.ts` | a drop or a picker selection → folders, files and refusals |
 | `src/lib/fileWords.ts` | the file store's wording: delete confirms, name clashes, what a move did, a version's line (an applied one "applied by you, proposed by “Planner”"), type labels, reader notes |
 | `src/lib/format.ts` | `describeApiError`, `detailMessage`, `promptExcerpt`, `sortByName`, `isPlainObject` |
 | `src/lib/time.ts` | UTC parsing, clock-skew estimate, day separators |
 | `src/lib/copy.ts` | clipboard outcome, code-block copy buttons |
-| `src/lib/Icon.svelte` | inline SVG icons: `paperclip`, `file`, `close`, `download`, `chat`, `folder`, `upload`, `new-folder`, `trash`, `history`, `pencil`, `move`, `mail` |
+| `src/lib/Icon.svelte` | inline SVG icons: `paperclip`, `file`, `close`, `download`, `chat`, `folder`, `upload`, `new-folder`, `trash`, `history`, `pencil`, `move`, `mail`, `chevron-up`, `chevron-down`, `to-bottom`, `lock`, `key`, `eye`, `eye-off` |
 | `src/styles/forms.css` | the `.forms`-scoped form vocabulary |
 
 ### App.svelte
@@ -6402,7 +6912,10 @@ sidebar shows) is in the main bundle.
 just-created conversation, handed to `ChatView` to send on mount (with
 `isAdmin`, for the step-limit notice's admin link) — and `pendingAnswer`,
 the question the project page's Open and answer has the chat answer on
-mount (`openAndAnswer(chatId, mailId)` pushes the chat with it). None of
+mount (`openAndAnswer(chatId, mailId)` pushes the chat with it; a chat
+already replying sends nothing and says `answerLaterNotice`, "This chat
+was already replying, so Planner's question wasn't answered. Answer it here
+once the reply ends."). None of
 them is ever in the URL: Back, Forward or a reload only opens the chat.
 `init()` fetches `api.me()`, `api.models()` and `api.conversations.list()`
 together, then `refreshProjects()` (never blocking the boot; skipped on
@@ -6429,8 +6942,10 @@ nor cut), the far steps first and to an
 ellipsis (2.5rem) rather than a sliver; its shrink weight is
 100000 because any share left to the title, even a fraction of a pixel,
 ellipsises it. Below 760px it shows only the nearest ancestor (a far step
-holding focus when the window narrows hands it to the nearest), and a
-project chat hides the model chip (`.chip.model.in-project`).
+holding focus when the window narrows hands it to the nearest). The model
+chip (M15) shows on a phone and in a project chat too: it gives way after
+the trail and before the title (shrink weight 10, down to 3.5rem, ending
+in an ellipsis), its full name in `title`.
 `endpointTitle` is what `AdminEndpoint` reports through `onname(id, name)`
 (its load, a Re-check, a save that renames; null when not found), shown
 only while its id is the open endpoint's.
@@ -6510,12 +7025,13 @@ can rename it) and gives a held row its fresh fields (a rename on another
 device) — unless a local change landed since the page opened
 (`editsAtPageOpen`, recorded by `apply`), which it would undo.
 `projectChats` (`{projectId, chats |
-null, error?}` — the chats of the one project the page is in), and
+null, error?, unknown?: true}` — the chats of the one project the page is in), and
 `routeProjectId` (the project page, its new-chat page, or the open chat's
 `project_id` once its row is known); an effect loads that project's chats.
 `current` finds the open chat in the Simple list or `projectChats`. That
-list also goes to `ChatView` and the project's `NewChat` as `chats` (the
-`@` picker, mentions, mail names), with `onrefreshchats` →
+list also goes to `ChatView` and the project's `NewChat`, as `chats` =
+`mentionChats(id)` (null while the list is unknown) and `chatsFailed` =
+`mentionChatsFailed(id)` (the `@` picker, mentions, mail names), with `onrefreshchats` →
 `refreshProjectChats(projectId)`, which reloads it only for the project the
 page is in. A chats
 GET that fails marks `error`: `missing` (a 404 — rows cleared, the project
@@ -6616,14 +7132,35 @@ an entry for it — and not on the off page — `ActivityBar.svelte` loads
 lazily (`loadActivityBar`) with the project's id, name and chats and the
 shell's push navigation.
 
+**Locked projects.** The `onProjectLocked` listener marks that project
+locked in `projects`, clearing its expiries (its name stays: it is stored
+plain), and clears its held chats; on one of its pages it
+bumps `lockNotice` (the project page re-reads), and from one of its chats
+it replaces the route with the project's page, where the unlock form is.
+It decides "one of its pages" before clearing the chats: an open chat's
+project comes from its row in those chats. `projectKeyChanged` takes the page's row as it is and re-reads the chats.
+A locked project's header is its name as a plain heading (no rename:
+renaming needs the key); headers and crumbs read a null name (still
+sealed) as "Locked project"; an encrypted project's header carries a lock
+chip. `verifyExists` routes a chat whose
+row lookup answers 423 to its project's page (a cold load of a locked
+chat's URL), and `projectEncrypted(id)` is null until the projects list
+says, so NewChat offers no paperclip or tools hint before it knows. The
+drilled sidebar takes `encrypted` and `locked`: an encrypted project has
+a lock icon in the name and the switcher, and a key mark after the name
+while the feed's `key_until` is set (`keyHeldUntil`; its title "Key on the
+server for automatic replies until <time>"); locked, no Recent files
+section (and no fetch for it), "Unlock the project to see its chats." and
+no New chat.
+
 ### router.ts
 
 `Route` is `new` | `chat {id}` | `projects` | `project {id, file?}` |
-`project-new {id}` | `settings` | `admin` | `admin-disk` | `admin-endpoint
+`project-new {id}` | `projects-new` | `settings` | `admin` | `admin-disk` | `admin-endpoint
 {id, panel?}`; `AdminPanel` is `{kind: "wizard" | "probe"; model}`. Paths:
 `/`, `/c/<id>` (Simple or in a project), `/p`, `/p/<id>`,
 `/p/<id>/files/<fid>` (the project page with that file open),
-`/p/<id>/new`, `/settings`, `/admin`, `/admin/disk`,
+`/p/<id>/new`, `/p/new`, `/settings`, `/admin`, `/admin/disk`,
 `/admin/endpoints/<id>`, and `/admin/endpoints/<id>/wizard/<model>` or
 `…/probe/<model>`; `isAdminRoute` is true for the three admin kinds. The
 panel suffix is part of the endpoint route, not a route, and so is the project
@@ -6754,9 +7291,8 @@ that chat is deleted), `MailPiece` (`mail.wire`'s shape: `about?`,
 `request_id?` and `chain_id?` among it), `AnsweringRequest` (`{request,
 closing, open}`), `MailList`, `MailWaitingList` (`{view: "waiting",
 questions, answers, answering}`), `MailSummary` (`{unsent, asked,
-questions, waiting}`) and `UndoMail` (`{withdrawn, kept, returned}` — the
-server's `answered` and `replies` groups are not in the type, and nothing
-reads them), `ToolCall` (`{id, name,
+questions, waiting}`) and `UndoMail` (`{withdrawn, kept, returned, answered?, replies?}`, the
+last two read by `undoMailSentences`), `ToolCall` (`{id, name,
 arguments, raw_arguments?, arguments_chars?}`), `WriteAction` (`created` |
 `written` | `edited` | `appended`), `ToolChange` (a write tool row's
 version, or the one applying its proposal made: `{file_id, path,
@@ -6768,7 +7304,15 @@ action, file_id, new_file, applied: ProposalApplied | null, reason?}`), `Proposa
 (the GET: plus `current`, `proposed`, `can_apply`, `why_not:
 ProposalWhyNot | null` — `bad_arguments` among them — `changed_since`), `ProposalApplyResult`,
 `ProposalsApplyAllResult` — `Message.proposal_duplicate?`,
-`ConversationDetail.relayed_context?` (read as false when absent), `FileBy` (`{kind: "you"}` | `{kind: "chat", conversation_id,
+`ConversationDetail.relayed_context?` (read as false when absent), the
+fork's types — `ConversationDetail.forked_from` (`ForkedFrom`: `{id,
+number, title, at}`, `id` null once the source is gone), `ForkCheck` (the
+dry run's answer), `ForkRequest`, `Message.copied?` and `copied_model?`,
+and `copied?` on `ToolChange` and on `ProposalRef` — with
+`api.conversations.fork` and `forkCheck`, and `api.files.editText(projectId,
+fileId, text, baseVersionId)` for the hand edit; `AvailabilityReason`
+gains `endpoint_removed`, `ModelSettings` `max_output_is_default`, and
+`AdminEndpoint` and `AdminEndpointDetail` `chats?`; `FileBy` (`{kind: "you"}` | `{kind: "chat", conversation_id,
 title}`), `RevertReport` (`{undone?, to_later?, removed?, kept?, lost?,
 dropped?}`, every list optional), `FileChangeOutcome` and `FileChanges`
 (`GET …/file-changes`, with `mail?` and `mail_digest?`), `ToolDefinition`, `TOOL_PREVIEW_CHARS`
@@ -6777,7 +7321,7 @@ dropped?}`, every list optional), `FileChangeOutcome` and `FileChanges`
 dropped?, files?}`), `ComposerPrefs` (wire key `streaming`; the
 client's `Toggles` says `stream`), `ContextInfo` (`waiting_mail_estimate?`), `ConversationSummary`,
 `CompactPlan`, `Prompt`, `PromptList`, `UserSettings` (`{color_scheme,
-default_streaming}`, PUT is the full shape, one more key is a 422), the
+font, text_size, default_streaming}`, PUT is the full shape, one more key is a 422), the
 admin structs (`ModelSettings.tools`, `tool_pictures?` and
 `picture_tokens?` — null when unmeasured — `ModelSettingsInput.tools?`,
 `tool_pictures?`, `picture_tokens?`, `WizardStepId` with `"tools"` and
@@ -6806,8 +7350,8 @@ changed_unseen?}`), `FolderListing` (`seen_upto?`), `Storage`,
 `OlderVersionsSummary`, `MoveConflictKind`, `MoveChoice`, `MoveCounts`,
 `MoveConflict`, `MoveConflicts` (the 409's detail), `MoveRequest`,
 `MoveResult`, `VersionPage`, `TextPreview`, `PagesPreview`; `LimitKey`
-carries the eight limit keys (`max_tool_steps`, `max_file_changes` and
-`max_messages` among them) and `AdminLimits` the `storage` object (with
+carries the ten limit keys (`max_tool_steps`, `max_file_changes`,
+`max_messages`, `hop_budget` and `auto_cap` among them) and `AdminLimits` the `storage` object (with
 `cache_swept_at`, when the cache was last measured — by a sweep or Clear
 preview cache — and null before the first); the Disk page's `DiskUser`,
 `DiskStrays`, `DiskFigures` (`app.copies_bytes`, null until measured), `CleanupMode`,
@@ -6815,8 +7359,10 @@ preview cache — and null before the first); the Disk page's `DiskUser`,
 them), `JanitorRun`, `CacheCleared`, `StrayReview` and `StraysRemoved`.
 
 **Automatic replies and the feed.** `api.conversations.cancel(id,
-generationId?)` sends `{generation_id}` when it has one (no body
-otherwise); `api.conversations.seen(id)` is `PUT …/seen` with `{}` (its
+generationId = null, sendId = null)` sends `{generation_id}` when it has
+one, else `{send_id}` when it has that, else no body;
+`api.conversations.compact(id, sendId = null)` → `{ok: true} |
+{cancelled: true; notices?}`; `api.conversations.seen(id)` is `PUT …/seen` with `{}` (its
 answer ignored); `api.projects.activity()` the snapshot (the store reads
 the stream instead); `activityStream(signal?)` the feed's SSE through
 `parseSSE` with `FEED_EVENT_TYPES` (an HTTP refusal reaches the Project
@@ -6840,7 +7386,17 @@ and `applyEvent` also read the server's spelling (`paused`,
 `paused`, `resumed`) are handled too. `sse.ts`'s `parseSSE(stream,
 types?)` takes the vocabulary it yields — the relay's `EVENT_TYPES` by
 default, the feed's `FEED_EVENT_TYPES` for the feed; a type outside it is
-dropped.
+dropped. A frame's `id:` is kept on its event, off the enumerable fields
+(`frameId(event)`), so a reattach can send `?after=` the last one it saw;
+`event:`, `retry:` and comments are ignored.
+
+Encrypted projects: `noteRefusal` hands every 423 `project_locked` to the
+shell's `onProjectLocked` listener (`lockedProjectOf(cause)` names the
+project); `BACKGROUND` is the `X-Bungalow-Background: 1` init the shell's
+feed-driven refetches pass to `projects.list` and `projects.conversations`,
+and ChatView's to every `conversations.get` but its first (`reread`),
+so they don't keep an unlock alive; `projects.create(name, password?)`,
+`unlock`, `lock`, `changePassword`.
 
 ### theme.ts, tokens.css, bw.css, text.ts, fonts.css, prepaint.js, favicon.svg
 
@@ -6957,11 +7513,13 @@ Every rule is `html:is([data-scheme="bw"], [data-scheme="bw-dark"]) …`,
 written in `var(--fg)`/`var(--bg)` so one file serves both orientations
 and no literal colour appears.
 
-`prepaint.js` reads `bungalow.scheme` and, when it passes the shape rule and
-is not the default id, sets `data-scheme`; it reads `bungalow.sidebar` and,
-when it is `collapsed`, sets `data-sidebar="collapsed"`. Both hints are
-UNSCOPED — the two exceptions to the uid rule below — because the script
-runs before any fetch can name the uid and neither value is user content;
+`prepaint.js` reads four keys: `bungalow.scheme` and, when it passes the
+shape rule and is not the default id (`lavender-light`), sets
+`data-scheme`; `bungalow.font` and `bungalow.size` likewise set `data-font`
+and `data-size` (defaults `system` and `m`, which set nothing); and
+`bungalow.sidebar`, which when `collapsed` sets `data-sidebar="collapsed"`.
+These hints are UNSCOPED — the exceptions to the uid rule below — because the script
+runs before any fetch can name the uid and none of them is user content;
 on a shared browser the previous user's colours and sidebar show for one
 paint, then the user's own choice (the server row for the scheme, the
 uid-scoped key for the sidebar) replaces them and rewrites the hints. The
@@ -7012,9 +7570,21 @@ key is migrate-read once and removed. Scoped keys: `bungalow.toggleDefaults`
 (`KEY`), `bungalow.settingsReconciled` (`RECONCILED_KEY`),
 `bungalow.sidebarCollapsed` (`SIDEBAR_KEY`), the shell's `bungalow.mode`,
 ProjectPage's `bungalow.projectTab.project.<id>` (the Files/Chats tab last
-chosen), and NewChat's `bungalow.lastModel`, `bungalow.newChatDraft` and
+chosen), Sidebar's `bungalow.projectSidebar` (`SECTIONS_KEY`, which of a
+project's sections are folded), and NewChat's `bungalow.lastModel`, `bungalow.newChatDraft` and
 `bungalow.newChatTitle` — each with a `.project.<id>` twin on a project's
-new-chat page. `readScopedItem`,
+new-chat page. For a project that is encrypted, or not yet known to be
+plain, the draft, title and ChatView's unsent text stay in this tab's memory
+(`unsentMemory.ts`), dropped on its lock; a file's hand edit that an unlock
+running out takes away is held there too (`holdEdit`, by the viewer as it is
+destroyed; not when leaving was agreed to, nor after a pressed Lock:
+`lockPressed`, from the feed's `locked` or a lock before its time) and is
+back, with the version it started from, once the project is unlocked on the
+same page; the shell removes what earlier
+versions stored (`purgeNewChats`, `purgeUnsent`) — ChatView's `bungalow.unsent.<id>` and `bungalow.plain.<id>`,
+ActivityBar's `bungalow.autoHint`, and `bungalow.viewedRuns` (scoped by
+hand as `${key}.${uid}`); NewChat only clears the legacy
+`bungalow.lastPrompt`. `readScopedItem`,
 `writeScopedItem` (null removes) and `scopedUid` are the helpers.
 
 The colour scheme, body face, text size and the streaming default are
@@ -7042,7 +7612,10 @@ is created already hidden or shown;
 `applySidebarHint` writes attribute and hint together; `loadCollapsed()`
 returns `null` when identity cannot be resolved (the caller keeps what it
 has), else whether the scoped key is `"1"`; `saveCollapsed` writes `"1"` or
-removes the key. `DRAWER_QUERY` (`(max-width: 760px)`) is shared with
+removes the key. `loadFolded()` → `{chats, files}` (true = folded; both
+open when unset or unreadable) and `saveFolded` (the key removed when both
+are open) keep a drilled project's folded sections, one setting for every
+project. `DRAWER_QUERY` (`(max-width: 760px)`) is shared with
 `Sidebar`, `App` and `Trail`, and must match the CSS breakpoints
 (`Trail.test.ts` holds the trail's phone rule to it).
 
@@ -7051,11 +7624,12 @@ removes the key. `DRAWER_QUERY` (`(max-width: 760px)`) is shared with
 Props: `conversations`, `activeId`, `username`, `open`, `collapsed`,
 `onselect`, `onnew`, `onsettings`, `ondelete`, `oncollapse` (the Hide
 button), and Project Mode's (all optional): `mode`, `showModes`, `onmode`,
-`projects`, `drilled` (`{id, name, chats | null, failed?}`),
+`projects`, `drilled` (`{id, name, chats | null, failed?, encrypted?, locked?}`: an
+encrypted project shows the `lock` icon, and a locked one "Unlock the
+project to see its chats." with no Recent files fetch),
 `activeProjectId`, `canCreateProjects`, `projectsStatus`, `onopenproject`,
-`oncreateproject(name)` (a
-promise; its rejection's message shows beside the field) and
-`onnewprojectchat`. Its module script exports `AppMode`, `MODE_LABELS` and
+`onnewprojectchat`, `onprojectpage(id, tab, waiting?)` (the shell's
+`openProjectPage`), `onnewproject()` and `onopenfile(projectId, fileId)`. Its module script exports `AppMode`, `MODE_LABELS` and
 `MODES`; the component exports `focusToggle()` (focus on Hide). The top is
 a `.brand-row`: the `.brand` link, then `.sidebar-hide` ("Hide sidebar",
 `aria-controls="sidebar"`) outside it. Rows, brand and gear are real anchors (row
@@ -7087,13 +7661,42 @@ has uploads a `.card-uploads` line from `uploadStatus` — "2 need a
 decision", "Uploading 3 of 12" or "1 failed", in that precedence, and
 last a `.card-files` line, `fileWords.changedFilesLine` of the list's
 `files_changed_unseen` — "2 files changed", " by a chat since you last
-looked" as `.sr-only` words), New project an inline
-name field (Enter creates, Escape — focus back on New project — or an empty
-blur cancels; absent without `canCreateProjects`); in a project (`drilled`),
-a link back to `/p`, the project's name linking to its page
-(`aria-current` on that page), New chat in it,
-and its chats (with "couldn't be loaded" above whatever rows are held when
-`drilled.failed`) — a row whose chat has questions or answers waiting
+looked" as `.sr-only` words), New project a button calling `onnewproject`
+(the `/p/new` page; absent without `canCreateProjects`); in a project (`drilled`),
+a `.drill` line: a link back to `/p`, the project's name linking to its page
+(`aria-current` on that page), and `button.switch` ("Switch project",
+`aria-expanded`, `aria-controls="project-menu"`) — a split control, so the
+name stays a link. The switcher is a disclosure like the mode picker (the
+same Escape, outside-press, `focusin` and going-away rules): `ul#project-menu`
+of `a.mode-option` links, the current project first (`aria-current`, a
+check) and then up to eight others in the list's order, each with
+`.row-waiting` and `.sr-only` words while `projectWaiting` counts anything;
+"Loading…" or a failure note while the list is not held; then "All projects
+(N)" when there are more than nine and "+ New project" (only with
+`canCreateProjects`, calling `onnewproject`). It closes when the project
+changes. Then New chat in it, then the `.list`: while
+`projectWaiting(id, drilled.chats)` is above 0 an `a.waiting-line` (mail
+icon, "N waiting for you", "Show ›") opens the project page's Chats tab at
+its waiting list (`onprojectpage(id, "chats", true)`); **Chats**, a
+`.section-head` whose `button.fold` (`aria-expanded`, a `.section-count`)
+folds it — folded, it shows the hidden chats' marks and "open chat inside"
+when the open chat is among them — and its rows: the five most recent
+(`CHATS_SHOWN`), then `button.more` "Show N older" (with the older chats'
+marks) or "Show fewer", which is withheld while the open chat is among the
+older ones (`activeHidden`); showing older resets when the project changes.
+Rows are as below (with "couldn't be loaded" above whatever rows are held
+when `drilled.failed`). **Recent files**, a second fold with
+`a.all-files` "All files →" (`onprojectpage(id, "files")`), lists
+`api.files.recent(id, 6)` (`RECENT_FILES`): `.row > a.file-title` (file
+icon, name, the folder path as `.file-folder`, and either a `.changed-mark`
+dot with ", changed by a chat since you last looked" as `.sr-only` words or
+`.file-when`, `relativeTime(latest.created_at)`, which does not tick), opening the
+file through `onopenfile`. Nothing is fetched or listed until the stored folds have been read. The fetch: keyed on `id:uploadRevision:
+fileEditRevision` and debounced 250 ms, never while the section is folded or
+the sidebar hidden or off-canvas, one in flight at a time (a change meanwhile
+runs once more after it), and a failed refetch keeps the rows it has — only
+with none does it show "Recent files couldn't be loaded." and `button.retry`;
+"Loading…" and "No files yet" otherwise. A chat row — a row whose chat has questions or answers waiting
 (`chatMail.rowWaiting`, from the list's static counts) shows a mail icon
 and the total, `aria-hidden`, with the words (", 2 questions to answer and
 1 answer waiting") as `.sr-only` text inside the link and a tooltip; the
@@ -7137,11 +7740,14 @@ app.
 
 Settings seeds from `currentSettings()` after `loadSettings()`; when the
 server cannot be asked it shows `togglesToSettings(loadToggles(),
-currentScheme())` with a notice. Every `persist(patch)` PUTs the live row
+{color_scheme: currentScheme(), font: currentFont(), text_size:
+currentTextSize()})` with a notice. Every `persist(patch)` PUTs the live row
 plus the one changed field, so a composer flip made earlier in the session
 rides along rather than being reverted. Appearance renders one `radiogroup`
 per `SCHEME_GROUPS` entry; swatches are SVG with presentation attributes
-(the CSP allows no `style` attributes). My prompts lists
+(the CSP allows no `style` attributes). Text holds a Size `radiogroup`
+over `TEXT_SIZES` (each sampled "Aa"), then a Font `radiogroup` over
+`FONTS` (sampled "The quick brown fox jumps over the lazy dog."). My prompts lists
 `api.prompts.list().mine` (`sortByName`, `promptExcerpt`) and keys
 `PromptEditor` on `editing.id`. Defaults is the `default_streaming`
 checkbox. The Admin link renders for `me.is_admin` only.
@@ -7156,12 +7762,38 @@ text in a `<pre>`: a system prompt goes upstream verbatim.
 ### ProjectsHome.svelte and ProjectPage.svelte
 
 `ProjectsHome` (props `projects` — null, "Loading…", until the list and
-the user are known — `failed`, `canCreate`, `oncreate(name)`, `onopen`):
-the shell's list as a grid of cards (folder icon, name, chat count,
+the user are known — `failed`, `canCreate`, `onnew`, `onopen`; a locked
+project's card shows its name with a lock icon, "Locked project" for a
+null name): the shell's list
+as a grid of cards (folder icon, name, chat count,
 `relativeTime(last_active)`, and `fileWords.changedFilesLine` as a
 `.card-files` line, its words for a screen reader inside the positioned
-card), and New project as an inline form (Create,
-Cancel; Escape returns focus to the button; a refusal shown beside it).
+card), and New project as an `a.new-link` to `/p/new` (`onnew` on a plain
+left click).
+
+`NewProjectPage` (`/p/new`, route `projects-new`; `/p/new` is never read as
+a project, ids being hex; props `canCreate`, `mayEncrypt`,
+`oncreate(name, password?)`, `oncancel`): the name (focused), and with
+`mayEncrypt` "Encrypt this project": a note that the name is not encrypted,
+password and confirm as `PasswordInput`s, the no-recovery warning, Create
+disabled until the password is 12+ characters and confirmed. A refusal is
+shown under the form; the name stays, the passwords are cleared. Cancel and
+Escape call `oncancel`: the shell goes Back when the page was reached in the
+app (`history.state.from`), else replaces it with `/p`. A created project
+replaces the page's history entry. Without `canCreate`: "Creating projects
+isn't enabled for you." and a link to `/p`. The sidebar's New project and the
+switcher's "+ New project" open it.
+
+`PasswordInput` (props `value` and `input`, both bindable, `label` — the
+`aria-label` and the default placeholder — `autocomplete`, `name`,
+`maxlength`, `disabled`): an `<input type="password">` with
+`spellcheck="false"`, `autocapitalize="off"` and `autocorrect="off"` in both
+states (a shown password is a text field, which an enhanced spell checker
+would send away) and a `button.toggle` ("Show …"/"Hide …", `aria-pressed`,
+`type="button"`, eye icons). It hides again when emptied and, through a
+capturing `submit` listener on the document, before its form's own submit
+handler runs. Used for the New project page, the unlock and Change password
+forms, and the admin API key fields (keyed by endpoint on the endpoint page).
 `ProjectPage` is under "Frontend: the project page and its files" below.
 
 ### NewChat.svelte
@@ -7171,11 +7803,19 @@ Props: `models` (the shell's boot list), `isAdmin`, `oncreated`, optional
 the `@` picker) and `onrefreshchats`; its composer gets `mentions` with
 `self: null` (the chat doesn't exist yet, so none is left out) and
 `messaging` from the picked model (`messagingOfModel`: its `tool_writes`,
-else `tools`). The picker shows enabled AND live models only; `listing` holds
+else `tools`). The picker shows enabled AND live models only — with shown
+models from two or more endpoints, one `<optgroup>` per endpoint in the
+list's order (`endpointGroups`; an endpoint with none shown has no group),
+each option its display name alone (M15); `listing` holds
 the latest list plus a per-model `shown` map keyed `${endpoint_id}::${model}`
 (`keyOf`), refetched on mount and on `visibilitychange`→visible. A `live:
 null` keeps the model's previous state (shown on first sight), so an
-inconclusive probe cannot make a healthy model vanish. Preselect is the
+inconclusive probe cannot make a healthy model vanish. The latest refetched
+`listing` is kept at module level (`remembered`; `resetPickerMemory()` for
+tests): a remount starts from it rather than the shell's older boot list, so
+an inconclusive answer keeps what the latest list said — a model hidden by
+one definite answer stays hidden across visits until a definite "listed"
+(before M14 a remount fell back to the boot list). Preselect is the
 stored `LAST_MODEL_KEY` when still live, else the first live model; a
 user's choice is never overridden while still offered. Empty states: admin
 gets a `/admin` link, others "ask your admin".
@@ -7228,7 +7868,8 @@ with `level = resolveLevel(...)`.
 
 ### format.ts, time.ts, copy.ts, Icon.svelte, forms.css
 
-`describeApiError(cause, what)`: a server string detail verbatim, a
+`describeApiError(cause, what)`: a server string detail after `what: `
+(one closing period), a
 structured refusal's `message` alone (`detailMessage(detail)`: the sentence
 of a `detail: {error, message, …}`, already a whole sentence, so no "what:"
 prefix), a pydantic 422 flattened to `field: message`, else `(HTTP
@@ -7242,21 +7883,26 @@ a short date, with the year when it is not `now`'s; `now` defaults to
 records server `Date` minus client clock; `serverNow()` applies it (compare
 `generating_since` against this, not `Date.now()`). `dayKey`,
 `isSameLocalDay` and `separatorLabel(iso, now)` group by the viewer's local
-day.
+day. The bubble of a message still sending carries the separator its stored
+row will get (`pendingStartsNewDay`: an empty transcript, or a last item on
+another local day than the server's now), so the landing inserts none.
 
 `copyText` resolves to `"copied"` or `"unavailable"` (no `execCommand`
 fallback); `COPIED_MS` 1500; `COPY_LABEL`; `attachCodeCopyButtons(root)`
 appends one `.copy-code` button inside each `<pre>` (never wraps it — the
 node is Svelte-owned `{@html}` output) with no text node, its label being
 CSS and `aria-label`; `codeTextOf(pre)` drops marked's trailing newline.
+A rendered `<pre>` holds text only, in one `<code>` when it has one
+(`markdown.plainPre`), so the button takes what is drawn.
 
 `Icon` renders stroked `currentColor` paths, 1em square, `aria-hidden`,
-with `data-icon` for tests; eleven of the twelve names have their own branch
+with `data-icon` for tests; nineteen of the twenty names have their own branch
 and `download` is the `{:else}` fallback, so a name added without a branch
 draws the download glyph (`Icon.test` checks every name draws its own).
 `forms.css` is scoped under `.forms` (a class
 each page root carries: Settings, PromptEditor, Admin, AdminEndpoint,
-ProjectsHome, ProjectPage, the not-found page) so the chat's own buttons
+AdminDisk, ProjectsHome, ProjectPage, the not-found page and the Project
+Mode off page, plus ProjectFilePicker and ConflictStrip) so the chat's own buttons
 keep their looks: `.primary`, `.secondary`, `.danger`, `.small`, labels and
 `label.check`, inputs (focus shown by an `--accent` border, except on a
 checkbox, whose border cannot show it, so it keeps the browser's ring),
@@ -7287,7 +7933,8 @@ count and cause (`waitCause`, which the snapshot and `ChatView` use too:
 move one run (without `chain`, the project's
 `auto_paused`); `project` sets the pauses whole; `files` calls
 `uploads.filesChanged(project)`; `resync` makes the loop reconnect. Idle
-entries are dropped. A dropped connection clears what it showed — no
+entries are dropped. One gone silent (`watchSilence`) is opened again at once, the marks kept for
+that attempt. A dropped connection clears what it showed — no
 spinner outlives its news — and reconnects after `RECONNECT_MIN_MS` (1 s)
 doubling to `RECONNECT_MAX_MS` (30 s); `resync` on a healthy connection
 reconnects at once without clearing; Project Mode off or no route (401,
@@ -7297,7 +7944,9 @@ deltas). State: `activity` (`$state {ready, projects, chats}`) and
 `viewing` (`{chat, visible}`, `setViewing(chatId | null)`: the open,
 visible chat never reads as new; `markSeen(chatId)` clears its dot at
 once). Reads for the pages: `chatMark(chatId)` → `{busy, kind, for,
-unread} | null`, `markWords(mark)`, `liveWaiting(row)` (the feed's counts
+unread} | null`, `markWords(mark)`, `projectWaiting(projectId, rows?)` (a
+project's chats' waiting total: the feed's once a snapshot has landed, else
+`rows`' static counts, else 0), `liveWaiting(row)` (the feed's counts
 once a snapshot has landed, else the list's), `holderText(for, chats?)`
 ("Answering Planner's question" / "Reading Researcher's answer"),
 `projectLine(projectId)` (a card's line; a running reply named by its
@@ -7306,7 +7955,9 @@ chat's title when the feed gives one, else by whom it is for),
 `modeActivityText()`.
 
 **`ActivityBar.svelte`** (a lazy chunk the shell mounts under the header on
-a project's pages; `projectId`, `projectName`, `chats`, `onnavigate`)
+a project's pages; `projectId`, `projectName`, `chats`, `onnavigate`,
+`onfocuslost` — called when an action took the bar away with focus in it,
+so the shell focuses its topbar)
 draws `activity.projects[projectId]` and nothing while the project has
 nothing automatic to say. The line (`.activity-line`): a
 `.spinner.activity-spin`, "Researcher is answering Planner" (both chats
@@ -7336,14 +7987,19 @@ parallel; the project's Stop — `PROJECT_STOPPED_BANNER`, "Automatic
 replies are stopped in this project. Your own messages aren't affected." —
 with Resume (`automatic.resume`). Leave paused calls `chains.hide`. Every
 action is `act(key, run, failed)`: a button in use is `aria-disabled` and
-does nothing; any 2xx — and a 409 of any code, the state having moved
-already — counts as done and is applied to the store at once (a local
-`paused` / `resumed` event) before the feed's `project` event confirms it;
-403 `project_mode_off` goes to the shell; anything else is an
+does nothing; any 2xx counts as done and is applied to the store at once
+(a local `paused` / `resumed` event) before the feed's `project` event
+confirms it; a 409 of any code — the state moved on meanwhile — applies
+nothing: the bar says "That had already changed — showing it as it is
+now." and re-reads the feed; 403 `project_mode_off` goes to the shell; anything else is an
 `.activity-error` alert ("Couldn't …; try again"). A banner that goes
-takes focus with it: the bar keeps it. One `.sr-only` status line voices
-transitions only (who is answering whom, a pause, the Stop), never the
-clock; the bar is a positioned scroller, so that line stays inside it. The
+takes focus with it: the bar keeps it, or hands it to the shell
+(`onfocuslost`) when the bar itself goes. Transitions (who is answering
+whom, a pause, the Stop), never the clock, are voiced by the shell's
+`<p class="sr-only activity-voice" role="status">` from
+`activityAnnouncement`, outside the bar; the bar's own `.sr-only` status
+line voices only the 409 note, and as the bar is a positioned scroller,
+that line stays inside it. The
 first time a reply runs for the user it adds "Keeps going if you close
 this page." once (`.activity-hint`, the scoped key `bungalow.autoHint`).
 
@@ -7375,7 +8031,10 @@ module-level queue that outlives the page.
 
 Props: `projectId`, `file` (the open file's id from the URL, or null),
 `chats` and `chatsFailed` from the shell, `navigate(path, mode?: "push" |
-"replace")`, `onloaded`, `ondeleted`, `onanswer(chatId, mailId)` (Open and
+"replace")`, `onloaded`, `onkeychanged` (unlocked or locked here, or found
+locked: the shell takes the row as it is and re-reads the chats),
+`lockNotice` (bumped by the shell at each 423 about this project: the page
+re-reads the project), `ondeleted`, `onanswer(chatId, mailId)` (Open and
 answer) and `onmailchanged` (a Dismiss moved the chats' counts). Loads `api.projects.get` (and hands it
 to `onloaded` unless the page is destroyed by then). `.project` is the
 page's scroll container with `scrollbar-gutter: stable` (tabs of different
@@ -7389,18 +8048,32 @@ display: none }`. Both panels stay mounted — hidden by CSS only, so a tab
 switch keeps the folder, a viewer and the scroll; their `h2`s are visually
 hidden, for heading navigation only. `UploadQueue` sits above the tabs, so
 it shows on either tab; its `after` (`afterQueue`) is the selected tab —
-where focus goes when its last batch is dismissed. The Files tab is
+where focus goes when its last batch is dismissed. In an encrypted project it
+shows while the project is unlocked; the shell drops a project's queue on
+every lock it learns of (`dropAtLock`), and the locked page says how many
+went (`droppedAtLock`). The Files tab is
 FileBrowser's `heading`.
 
 The tab: Files first; the remembered one (`bungalow.projectTab.project.<id>`,
 written on any user selection) replaces it unless the user got there first
 (a late read is ignored) or a file is open; a file in the URL forces Files
-without saving anything. Selecting Chats with a file open closes the viewer
+without saving anything. Selecting Chats with a file open asks `mayLeave`
+first (a declined leave keeps Files), then closes the viewer
 (`FileBrowser.closeViewer({focus: false})`): Back must not close a viewer
 nobody can see. `tabSettled` turns true once the tab shown is known — the
 remembered one read, a choice made, or a file open — and FileBrowser's
 `shown` is `tabSettled && tab === "files"`, so the Files tab is marked seen
 only when it really is the one on screen.
+
+`request` (`PageRequest {projectId, tab, waiting, seq}`, the sidebar's
+waiting line and All files through the shell) is taken once per `seq` for
+its own project: `select(tab)` (so `mayLeave` and the viewer close apply),
+and with `waiting` on Chats, once ProjectWaiting is bound (`waitingAsk`, an
+effect: asked as the page mounts, the request's effect runs before the
+child's `bind:this`), `await` its `load()` (which returns the fetch in
+flight rather than starting another), then focus and scroll to the first
+`.project-waiting h3`, or the Chats tab when nothing waits; `onrequestdone(seq)` last, and the shell drops the request when the
+seq matches.
 
 The Chats panel opens with `ProjectWaiting` (nothing shown while nothing
 waits): `api.projects.waiting(id)` on mount and again whenever Chats is
@@ -7468,6 +8141,20 @@ screen to answer them. Only after the confirm: `cancelProject(projectId)`,
 the DELETE, then — with a file open — the viewer closed (awaiting the Back
 when this page pushed it), then `ondeleted`, so the shell's step back to the
 Projects home starts from the page's own entry.
+
+**Encrypted.** `.key` above the tabs: locked, "Locked" ("Locked project"
+for a null name; the header carries the name), the unlock
+form (403 and 429 in words) and nothing else but Delete project (its
+confirm says "this locked project"); unlocked, an Encrypted badge,
+"Unlocked until <time>" (the earlier of the two expiries, with the weekday
+when not today), "Key on the server for automatic replies until <time>"
+while the feed's `key_until` is set, Lock, and Change password (current, new, confirm; Change
+disabled until the new one is 12+ characters and confirmed). Unlocked, it
+has the Files tab like any project (E2); locked, no tabs at all, and the
+drilled sidebar shows no Recent files and fetches none. Unlocked, the page re-reads the project each minute
+with `BACKGROUND`, and at each `lockNotice`; a change of `locked` calls
+`onkeychanged`. NewChat warns under "Save to my prompts" that the library
+isn't encrypted; otherwise its chats look like any project's.
 
 ### FileBrowser.svelte
 
@@ -7642,7 +8329,9 @@ the app couldn't load. Reload the page.") keyed on the open file, the list
 kept mounted behind it with `hidden`. Opening a file saves `.project`'s
 `scrollTop`, pushes the file URL (`pushedFile`) and has the viewer focus
 its heading once loaded (`focusOnMount`). The `file` prop (Back, Forward, a deep link) opens or closes it
-too. `closeViewer({focus})` goes Back when this page pushed the entry and
+too. `closeViewer({focus, force})` first asks `mayLeave` unless `force`
+(a deleted project's page passes it: the edits go with the project), as do
+opening another file and leaving for a folder; then it goes Back when this page pushed the entry and
 the URL still shows it, else replaces the URL with the page's own; it
 resolves once the URL is the page's again, then restores the scroll and,
 unless `focus` is false, focuses the file's row, or the heading — the
@@ -7650,7 +8339,7 @@ AdminEndpoint `closePanel` pattern, since a Back never tells the viewer.
 The viewer's breadcrumb closes it into that folder. It gets
 `revision={uploadRevision(projectId)}`, so an upload or a chat's change
 lands in it (as the newer-version banner — it never swaps the body), and
-`onnavigate` (a chat's name in History, pushed). `onchanged` (a rename, restore or version delete)
+`onnavigate` (a chat's name in History, pushed). `onchanged` (a hand edit that stored a version, a rename, a restore, a version delete, or Delete all older versions that removed any)
 re-lists and reloads usage (`refreshAll`);
 `ondeleted` (`viewerDeleted`) drops the row at once, closes the viewer and
 focuses the next row or the heading. App's replace navigation writes a null
@@ -7816,7 +8505,8 @@ was shown `held`s that version (`shown` = the version viewed, else the one
 held, else the latest) and shows a banner (`.banner.newer`, from
 `fileWords.newerVersionParts`: "A newer version exists (version 6, edited
 by “Planner”).") with Show it (drops the hold, focus to the heading) and
-Show changes (`ChangesDialog`, the held version against the newer one);
+Show changes (`ChangesDialog`, the held version against the newer one,
+offered only when both are text);
 the newer version is announced through the viewer's polite live region.
 Restore, Back to current, viewing the latest, deleting the held version
 and Delete all older versions each clear the hold, and so does the held
@@ -7845,7 +8535,9 @@ remounts the pages that failed (`pageFailed`, `pageRetry`), and a failure
 after that ends the preview with "The preview couldn't be made. Download the
 file to open it."; a `no_preview` answer marks the version stored-only and
 reloads the entry, `preview_failed` shows the server's message; `stored` a
-card with the type, size, `readerNoteText(reader_note)` and Download. Each
+card with the type, size, `readerNoteText(reader_note)` and Download (a PDF
+marked unpreviewable meanwhile gets the same card, "This PDF can't be
+previewed. Download it to open it."). Each
 body answer is tagged with its version id, and one for a version no longer
 shown is dropped.
 
@@ -7881,6 +8573,32 @@ heading, the banner or the next row after each action that succeeds;
 outcomes are announced in a visually hidden live region, which Restore, a
 version's Delete and Delete all older versions empty as they start, so the
 same outcome twice is heard twice.
+
+**The hand edit (M17).** `editable` holds only while nothing is being
+edited, no old version is viewed, no newer one is held, and the version
+shown is whole text (reader `text`, a text body not truncated, no bare CR);
+then an "Edit" button (the pencil icon) is offered, and while editing
+`.actions` and the rename pencil are hidden. `startEdit` sets the leave
+guard and a `beforeunload` prompt, then reads its seed back from the
+textarea after a `tick` — the browser's own CRLF normalisation — so a CRLF
+file opens not dirty. The textarea (`.edit-text`, `aria-label` "Text of
+<name>", `wrap="off"`) is read-only while saving. Save is disabled while
+saving, before the seed is read and while the text is unchanged; it calls
+`api.files.editText(projectId, fileId, value, base.id)` and says "Saved as
+version N." or "No changes to save." (`onchanged` only for `edited`),
+reloads History as far as it was paged and focuses the heading; a failure
+is `describeApiError(…, "Could not save the file")`. Cancel asks only when
+dirty ("Discard your changes to <name>?"). A 409 `changed_since` shows
+`.banner.conflict` (`role="alert"`, `fileWords.changedSinceParts`: "This
+file changed since you started editing (version N, <made>).") with Show
+changes (when the newer version is text: the base against it) and
+Overwrite, which confirms "Save your text as the newest version, over
+version N? Version N stays in History." and saves against that version. A
+refresh that finds the file gone while editing keeps the text.
+`leaveGuard.ts`'s `mayLeave` confirms only when the guard reports dirty and
+remembers what was accepted (asking again once the text changes;
+`leaveAccepted`); Lock on the project's page asks it too; the
+guard is cleared on `endEdit` and on destroy.
 
 `TextBody` (props `text` — null while loading — `markdown`, `error`,
 `meta`, and in the project file viewer `preview` and `changes`) was taken
@@ -8093,17 +8811,23 @@ truncated}`.
 names), `deleteQuestion(entry, summary)` ("Delete notes/ with 14 files and
 31 versions (frees 12 MB)? This can't be undone.", "Delete “a.md” (3
 versions, frees 1.2 MB)? …", plus the chats that keep a copy),
-`versionDeleteQuestion` ("This frees 2 MB."; with `chats_keeping`, "1 chat
-keeps its copy; that space is freed when that chat is deleted."; with the
-bytes shared by another version, "The same content is kept elsewhere, so no
-space is freed."), `versionLine` ("v3 · uploaded with Replace · 2.1 KB · 3
+`versionDeleteQuestion` ("Delete version 3? This frees 2 MB. This can't be
+undone."; an empty one "Delete version 3? This can't be undone."; with the
+bytes shared and no chat keeping a copy, "… The same content is kept
+elsewhere, so no space is freed. This can't be undone."; with
+`chats_keeping`, "… This can't be undone. 1 chat keeps its copy; that
+space is freed when that chat is deleted, unless the same content is kept
+elsewhere too." — or, when it holds the current bytes, the shared sentence
+then "… 1 chat keeps its copy."), `versionLine` ("v3 · uploaded with Replace · 2.1 KB · 3
 days ago" — worded as an event, so the current version never reads as
 superseded; History puts a space before its "current" badge) and the same
 in parts, `versionParts` (`LinePart {text, chat?}`, a part with `chat`
 drawn as a link to it): a reply's write reads "v4 · edited by “Planner”"
 with the chip's verb (created / rewritten / edited / extended by), the
 chat's title clipped at 24 characters (`fileNotice.clipTitle`) or "a
-deleted chat", " · undone" once its reply was taken back; a revert's copy
+deleted chat", " · undone" once its reply was taken back; a hand edit
+"v5 · edited by you"; a version applied from a proposal "applied by you,
+proposed by “Planner”"; a revert's copy
 "v7 · put back to v3 (reply undone)", credited to no chat (its content is
 an earlier version); `writtenByParts` (the facts line's "· by “Planner”",
 for a reply's write only) and `newerVersionParts` (the viewer's banner,
@@ -8161,7 +8885,7 @@ job. The wire types (`ConversationDetail`, `Message`, `StreamEvent`,
 
 | file | what it owns |
 | --- | --- |
-| `ChatView.svelte` | history, the streaming relay and reattach, terminal events and resync, Stop, the availability banner, the compaction seam, turn navigation, the elapsed clock |
+| `ChatView.svelte` | history, the streaming relay and reattach, terminal events and resync, Stop, the availability banner, the compaction seam, turn navigation, the elapsed clock; Regenerate (M20: `regenerateLast` asks first only when Undo would, removes the turn from the page and sends through `sendContent` with `regenerate` and `keepDraft`; a refusal without the `reply_regenerated` notice was before the take-back — `regenerateRefused`, the reply resynced back, the composer untouched; `{cancelled, kept}` keeps it) |
 | `Composer.svelte` | textarea, Streaming toggle, the reasoning control, attachment chips and uploads, Send/Stop; in a project chat the attach menu, drops saved into the project through the upload queue, the project chips, the `@` picker's keys and the "Mentions:" echo |
 | `mentions.ts` | @-mentions, pure: the token `@[#N Title]` (`mentionToken`, `mentionTitle`), the mention being typed (`mentionQueryAt`), the picker's filter (`filterChats`, `sharedTitles`), `spliceMention`, splitting text into its mentions (`mentionParts`, `mentionsIn`, `mentionLabel`), whether a chat can message (`messagingOf` from its tools, `messagingOfModel` from a model option), `PICKER_HEADER` and `cantMessageText` |
 | `MentionPicker.svelte` | the `@` picker's rows above the message box (a lazy chunk, loaded on the first `@`): the one-line header, then the matching chats — or, in a chat that can't message, only the explanation |
@@ -8187,23 +8911,25 @@ job. The wire types (`ConversationDetail`, `Message`, `StreamEvent`,
 | `writeCalls.ts` | the write tools as the client sees them: `WRITE_TOOLS`, `changeVerb` (one verb per action, as History's), `changeOf` (a live `change`), `liveFileCounts` (changed and created files apart, for Stop), `writeArguments` / `looseStringField` (a write call's arguments as text, read leniently when clipped), `isClipped`, `liveFileLines` (the running reply's callout: each file once, first changed first, its latest successful write's chip line) |
 | `ChangedFiles.svelte` | the callout at the top of a reply that changed files, above its fold: a labelled group, a line per file with its version, and Undo when it is the reply Undo takes back; while the reply runs, its files so far (`live`); a proposal applied joins it through its row's `change` |
 | `ProposedChanges.svelte` | the callout at the top of a reply that proposed changes, above the files callout: a labelled group titled with the count (`proposedTitle`, counting the open ones, `board.closed`: "Not changed yet: this reply proposed 2 file changes" while none is applied and any is open, "This reply proposed 2 file changes · 1 not applied yet" once one is applied, "This reply proposed 2 file changes" with none open), a `ProposalLine` per proposal (at most three, then "and N more", which opens the fold), and with two or more still open Apply all ("Apply all 3 changes", `aria-disabled` and inert while anything of the reply applies or the reply runs), which opens `ApplyAllDialog` and applies the ones chosen; its report in a focusable `role="status"` line |
-| `ProposalLine.svelte` | one proposal: "Edit notes/plan.md" (`proposalVerb`) · Show change (mounts `ProposalDialog`) · Apply; once applied "Applied · v4" (the number `aria-hidden`, said as "version 4") · Open; a final why-not said with what to do, and no Apply; Apply `aria-disabled` and inert while it or Apply all runs or the reply runs; what its own Apply did voiced in a polite live region, focus moved to what replaces a control that went; drawn on the chip and in the callout, sharing the chat's board |
+| `ProposalLine.svelte` | one proposal: "Edit notes/plan.md" (`proposalVerb`) · Show change (mounts `ProposalDialog`) · Apply; once applied "Applied · v4" (the number `aria-hidden`, said as "version 4") · Open; a final why-not said with what to do, and no Apply; a copied one (M18) says to apply it in its own chat, and no Apply (`ProposedChanges` leaves it out of Apply all); Apply `aria-disabled` and inert while it or Apply all runs or the reply runs; what its own Apply did voiced in a polite live region, focus moved to what replaces a control that went; drawn on the chip and in the callout, sharing the chat's board |
 | `ProposalDialog.svelte` | the change's view, the shared `Dialog` named `proposal` ("Proposed change to plan.md"): what it would do, why it was proposed (`proposalReasonText`), fetched on open and again when the reply lands — the file as it is against it applied through `DiffView`'s `texts` (the lazy chunk), "changed since" said above it ("moved or deleted since" when `goneSince`), why it can't be applied said instead (its notes through `RevealedText`), a change the server can't show not offered; Apply in the header while it can apply; gone and failed (Try again) states |
 | `ApplyAllDialog.svelte` | Apply all's list, the `Dialog` named `apply-all`: why the reply proposed them, then each open proposal fetched — its path and size (`diff.diffStat` from the lazy chunk, `statText`; "changed since it was proposed", or "moved or deleted since it was proposed" when `goneSince`) or why it is left out (said through `RevealedText`) (can't apply, couldn't load, gone, can't be shown, size not counted) — fixed as it opens; its button ("Apply 2 changes") hands the applicable ones, in order, to `onapply`; "None of these can be applied now." with none |
 | `proposalBoard.svelte.ts` | `ProposalBoard`, one per open chat, shared by every place a proposal is drawn: `busy`, `applyingAll`, `notes` (a why-not or a refusal, worded), `applied` (versions applied here), `reports` (Apply all's, by turn); `apply(ref)` (asks before a write over a changed file or an append over a gone one, then sends again with `confirm_changed`; a refusal kept as words; applied elsewhere fetched; Project Mode off left to the shell), `applyAll(turnId, refs)` (exactly the ones chosen, one at a time through the single apply, passing over one applied elsewhere meanwhile — its 409 `applied`, its version fetched — and counting it in the report, and so one that would by now change nothing — its 422 `no_change` — stopping at the first that can't; a declined question over a file moved or deleted reported so, `declined_gone`), `learn` (a fetched proposal's state), `check(refs)` (reads each open one not read since what was known of it changed, one at a time, and learns it — so one that would change nothing is closed without a click; a reply still running is read again once landed, and an apply makes every read stale), `landed` (the reply's running notes dropped), `closed`; `onapplied` patches the row at once and `onrefresh` reads the transcript again |
 | `proposals.ts` | proposals in words, pure: `proposalVerb` (a write's Create/Rewrite by `new_file`, fixed when proposed), `turnProposals` (a turn's well-formed proposals in order), `isProposal`, `isRepeatedProposal` (by the row's flag, never the summary's words), `proposalReasonText`, `whyNotText` / `isFinal` / `unshownText`, `changedSinceQuestion` / `changedSinceNote` (each with `gone`: moved or deleted since; the question plain text for `confirm()`, so its path through `revealedString`), `goneSince` (a fetched proposal's file there when proposed and gone from its path now), `refusalText` (never a dead end; `bad_arguments` and a `changed_since` after a yes worded with what to do), `proposedTitle` (the callout's title), `unappliedLine` (the line under a reply with proposals still open, neither applied nor with a final why-not: "Nothing was changed by this reply. …" while none is applied, then only the count still waiting; `ChatView`'s `unappliedAt` draws it under the answer's text, or under the steps of a reply with no answer; the transcript says only whether each proposal was applied, so `ChatView` has the board `check` the open proposals of the latest three replies that proposed any, at most 24, whenever nothing runs — on opening the chat and after each landing — rather than the detail working out `can_apply` for every proposal on every read), `applyAllLabel`, `applyChosenLabel`, `statText`, `applyAllReportText` |
-| `invisible.ts` | `revealHidden(text, maxMarks?)` → `TextPart[]` (past `maxMarks` markers the rest one plain part, its markers inline): bidi controls, zero-width and other default-ignorable characters, variation selectors (U+FE00–U+FE0F, U+E0100–U+E01EF) and tag characters cut out as `⟨U+202E⟩` markers, a joiner between two non-ASCII characters, U+FE0E/U+FE0F right after an emoji (after a digit, `#` or `*` only in a keycap) and a flag's tag run kept; `markerOf` |
+| `silence.ts` | `watchSilence` (closes a stream that has gone silent: a reply's, the activity feed's) and `Patience` (a read's limit: 30 s to its answer, 120 s where the server has work first, 30 s between two pieces of it; `api.ts`'s `request`; writes have none) |
+| `invisible.ts` | `revealHidden(text, maxMarks?)` → `TextPart[]` (past `maxMarks` markers the rest one plain part, its markers inline): bidi controls, zero-width and other default-ignorable characters, variation selectors (U+FE00–U+FE0F, U+E0100–U+E01EF) and tag characters cut out as `⟨U+202E⟩` markers, a joiner between two non-ASCII characters, U+FE0E/U+FE0F right after an emoji (after a digit, `#` or `*` only in a keycap) and the tag run of the England, Scotland and Wales flags kept, any other run marked whole; `markerOf` |
 | `RevealedText.svelte` | model-written text as text nodes with `revealHidden`'s markers (`.hidden-mark`): `ToolChip`'s paths, arguments and summary, `ProposalLine`'s path and note, `ProposalDialog`'s and `ApplyAllDialog`'s notes, `ProposedChanges`' Apply all report, `ChangedFiles`' paths, `ChatView`'s live tool lines |
 | `sse.ts` | `parseSSE`: bytes → `StreamEvent` |
 | `turns.ts` | pure turn helpers: `startsTurn` (the server's predicate), `groupTranscript`, `lastTurn` (Undo), `pairCalls`, `turnFiles` (the files a turn changed, from its `change` refs), `foldLabel` (the notes a turn sent counted after its file changes: "sent 2 notes"; "listed chats"; its open proposals as "proposed 2 changes", never failures, an applied one as its file's change, a repeat not counted), `stepProgress`, `foldKey`, `transcriptItems`, `slashParts` |
 | `ToolChip.svelte` | one stored tool call inside a turn's fold: its summary, opening to the arguments and the result as plain text, a view's pictures, drawn only while open, a write's change with Show changes and Open in Files, a send's state ("Sent to Researcher · waiting"; a question's "Asked Researcher · waiting for you to answer there"), recipient and message, and a write kept as a proposal (`board`, `running`) never drawn as a failure, its `ProposalLine` under the head whether open or not (`.tool-chip.proposal`) — nor a repeat (`isRepeatedProposal`); paths and arguments through `RevealedText`, a hidden character a marker |
 | `blocks.ts` | block segmentation for the streaming render; `openFenceTail` |
 | `morph.ts` | positional in-place DOM patch of sanitized HTML |
-| `markdown.ts` / `Markdown.svelte` | `renderMarkdown` (marked + DOMPurify) and its two render paths |
+| `markdown.ts` / `Markdown.svelte` | `renderMarkdown` (marked + DOMPurify) and its two render paths; `renderUserMarkdown` for the user's text (`user` prop) |
 | `StreamCode.svelte` | the append-only `<pre><code>` for an open fence |
 | `contextMeter.ts` / `ContextMeter.svelte` | figures, bands, Compact's disabled reason and confirmation |
 | `Dialog.svelte` | the one modal shell (native `<dialog>` + `showModal()`) |
 | `SummaryDialog.svelte`, `SystemPromptViewer.svelte`, `TextAttachmentViewer.svelte` | the three read-only viewers (the last renders through `TextBody.svelte`; the second shows a project chat's tools too) |
+| `ForkDialog.svelte`, `fork.ts`, `modelGroups.ts` | Fork from here: title, model (live models only, grouped by endpoint exactly as NewChat's picker through the shared `endpointGroups`; with none live it says so and offers no Fork; deliberately narrower than the server, which accepts any enabled model, as New chat's picker is), the dry run on open and on each model change (a sequence guard drops stale answers), what is copied and what becomes the draft, the notices, the fit, and *Leave out the oldest part* (unticked; Fork stays disabled until it fits or that is ticked); `fork.ts` holds the words |
 | `RenameTitle.svelte` | inline rename of the title in the header |
 
 ### ChatView
@@ -8225,9 +8951,24 @@ onrefreshchats}`).
 
 **Mail.** A user turn's bubble draws the pieces it carried first
 (`MailBlock`, one per `message.mail` entry, as its model read them), then
-its attachments, then its text — in a project chat through `MentionText`,
-so a mention reads as a link to the chat; a Simple chat's text is drawn as
-typed. Above the composer, `WaitingMail` shows the detail's
+its attachments, then its text, formatted by `renderUserMarkdown` (M15)
+when the user typed it (`typedByUser`: origin `"user"`, or null for older
+rows; any other origin is not formatted) — in a project chat a mention
+reads as a link to the chat (a plain left click inside a user bubble
+navigates in the app; the chat list is passed only to text holding a
+token, so a list change re-renders nothing else); a Simple chat leaves the
+token as typed. An automatic row's text, and any text under Plain, is drawn
+as stored (`.user-text`, pre-wrap, through `MentionText` in a project
+chat). **Plain** (M15): the header's "Show plain text" toggle
+(`aria-pressed`) shows every message's text as stored — the user's, stored
+and live replies, a tool turn's step text and the reasoning strips
+(`Reasoning`'s `plain`) — as pre-wrap text, no
+`{@html}`; mail and tool bodies are unchanged. Remembered per chat in this
+browser (`bungalow.plain.<id>`, uid-scoped), read alongside the conversation
+so a Plain chat's first paint is plain; the header row is always drawn for
+it. The message at the reading line keeps its place across the switch (the
+first `[data-message-id]` below the line — inside a fold, which carries no
+id, the message after it). Above the composer, `WaitingMail` shows the detail's
 `waiting_mail` ("1 note from another chat will go with your next message
 · Show"; the list is a positioned scroller of `MailBlock`s, each with
 Don't send and the hint "Send with nothing typed to pass them on as they
@@ -8312,11 +9053,17 @@ reasoning level seeds from the detail's effective `reasoning_level` (or
 
 **The live turn.** `Live` holds `steps` (never empty; the current request
 is the last), `stepCount` and `limit` (from the `step` events), `notices`
-and `waiting`. A `LiveStep` holds `reasoning`, `reasoningLive`,
-`reasoningStarted`, `reasoningShown`, `content`, `closed`, `tail` and
+and `noticeCodes` (every code those events had, so a terminal's own
+`notices` adds only the rest), `waiting`, and `mailLeft` (the
+`mail_left_waiting` notice's count). A `LiveStep` holds `reasoning`, `reasoningLive`,
+`reasoningStarted`, `reasoningShown`, `content`, `closed`, `tail`,
 `calls` (`LiveCall {callId, name, summary, change, result: {ok, summary,
-rowId, deferred} | null}` — `change` the write's `tool_result.change`,
-read by `writeCalls.changeOf`).
+rowId, deferred, sent?, proposal, duplicate} | null}` — `change` the
+write's `tool_result.change`, read by `writeCalls.changeOf`; `sent` the
+piece a `send_message` call stored, which the chip names with
+`mail.sentLabel` in place of its summary) and `revealed` (whether its text
+and chips are drawn: from the start with Streaming on, else once the
+step's results are stored).
 `closed` blocks are frozen — pushed once, keyed by index, never
 mutated — so a selection in finished text survives chunks; only `tail`
 re-renders. `consume(gen, sentContent, renderContent)` drives one stream to
@@ -8360,7 +9107,12 @@ composer's uploads into `pendingShown` and ids-only stubs into
 `pendingStubs`, then either streams (`sendMessage` with `stream: true`) or
 calls `sendBuffered`. Streaming ON: a transport failure before any event is a
 send failure (rollback); after one (`sawStreamEvent`) the generation lives on
-server-side and `watchLive` follows it. Streaming OFF: the HTTP response is
+server-side and `watchLive` follows it. A connection that has pinged
+and then says nothing for 45 s (`SILENT_MS`; 25 s on a return to the tab) is
+closed by the page (`silence.ts`, `watchSilence`) and followed again at once from its last
+frame; a reattach not answered in 9 s (`ATTACH_SILENT_MS`: the browser may
+have kept another dead connection) is made again; while it can't be made the indicator reads "Connection lost — trying
+again…". Streaming OFF: the HTTP response is
 buffered JSON, but the generation streams server-side either way, so a
 follower loop of `reattachStream` runs beside the request (retry naps of
 500 ms for four attempts, then 2500 ms); whichever side reaches a terminal
@@ -8377,7 +9129,18 @@ from the start, then live ones; a close without a terminal retries after
 1000 ms, a thrown transport error after 2500 ms, and any `ApiError`
 (typically a 404: it finished between requests) goes to `refreshAfterMiss`,
 which reads the
-outcome — persisted reply or rolled-back `draft` — from the DB. Reattached
+outcome — persisted reply or rolled-back `draft` — from the DB. M14: a
+reattach after a drop never blanks the reply. While `live` is shown it names
+`lastFrameId` (the frame id of the last event `consume` applied; reset at
+each new send) as `after`, keeps `live`, and goes on from the next event;
+the first frame of the new stream not continuing it (another generation, or
+a replay from 0) resets `live` at that frame, never before. `live` stays up
+through the retry naps and until `refreshAfterMiss` applies the detail
+(nulled in the same run; a failed refetch keeps it up and the loop tries
+again after 2500 ms). Blanking had collapsed the page
+under a reader scrolled up, and the browser's restore into the half-regrown
+page could re-pin them to the bottom. The `sendBuffered` follower resumes
+the same way. Reattached
 content renders live: the sender's presentation toggle is unknowable
 mid-flight.
 
@@ -8386,7 +9149,8 @@ re-renders the persisted reply as one document (healing any segmentation
 divergence); if that refetch fails, local `local-user-*` / `local-assistant-*`
 rows keep the result visible until reload. `finishReasons` (the footers:
 "Cut off at the maximum response length — ask to continue." for `length`,
-"Cut off here by the model's content filter." for `content_filter`) and
+"Cut off here by the model's content filter." for `content_filter`, "The
+connection to the model ended early, …" for `cut`) and
 `turnNotices` (the `notice` frames' `detail`, or `SendResult.notices`) are
 filled as replies land, and `applyDetail`'s `seedEnds` fills them for rows
 this page didn't see land: an answer row's `finish_reason`, and a kept
@@ -8456,7 +9220,9 @@ call and never drawn as an error, the chip adding " · Edit notes/plan.md"
 and missed-terminal paths): the fold lands collapsed only when the reader
 was following (`atBottom`) and focus was outside the live turn; otherwise
 it lands open, and focus that was inside the live turn moves to the fold's
-button. Every live step's open reasoning strip carries to its stored row
+button — with `preventScroll` (M14): the focus move itself stays, only the
+scroll it caused (thousands of px for a reader who had focus in the answer)
+goes. Every live step's open reasoning strip carries to its stored row
 (`carryReasoningOpen`). Rows the live replay is showing — matched by the
 `tool_result` `row_id`s, and by call ids only among the running turn's rows
 (none on a fresh send; after the last turn start when attaching, so an
@@ -8505,12 +9271,14 @@ draws its `ProposalLine` under the head, open or not, with the chat's
 **Tools notices.** `tools_changed` shows one dismissable notice above the
 composer, worded by direction (`TOOLS_CHANGED_NOTICE`: "This chat can now
 read the project's files. …" — `TOOLS_GAINED_WRITES_NOTICE`, "This chat can
-now read and change the project's files. …", when the tools gained include
-`write_file`, and `TOOLS_GAINED_MESSAGING_NOTICE`, "… read and change the
-project's files, and send notes to other chats in this project. …", when
-they include `send_message` — "… can no longer read the project's files; what it read
+now read and change the project's files. …", and
+`TOOLS_GAINED_MESSAGING_NOTICE`, "… read and change the project's files,
+and send notes and questions to other chats in this project. …" — for
+`gained`, chosen from the chat's current tools (`chatTools`): with
+`send_message` the messaging one, else with any write tool (`isWriteTool`)
+the writes one — "… can no longer read the project's files; what it read
 before is sent to it as text. …", `messaging` "This chat can now send
-notes to other chats in this project. …" — every tools chat on a usage
+notes and questions to other chats in this project. …" — every tools chat on a usage
 endpoint says it once after the release that added the message tools —
 and "This chat's tools changed (an update or a setting). …" — each ending "Your next reply will
 take longer: the model re-reads the whole conversation once."), gone once a
@@ -8533,7 +9301,8 @@ the composer." — with file changes on screen, `fileNotice.stopQuestion`
 over the live calls' `change`s (`liveFileCounts`, changed and created files
 apart): "…, your message returned to the composer, its changes to 2 files
 undone, and the 1 file it created deleted." — then
-`mailNotices.stopMailSentences(sent, carried)`: "The note it sent to
+`mailNotices.stopMailSentences(sent, carried, counted = true,
+carriedKinds, sentNoun)`: "The note it sent to
 another chat won't be sent." (counted from the live `send_message` calls
 whose results succeeded) and "The note from another chat that came with
 your message will wait for your next message again." (this page's
@@ -8688,7 +9457,13 @@ attached." / "The version of “a.md” you attached was deleted, so it's no
 longer attached. Attach the current one from project files."), appended to
 the notice (`withDropped`).
 
-**Send failures.** A 409 that is not `model_unavailable` means a generation
+**Send failures.** First, in order: `isMailUnavailable` (the notes it was
+to carry went meanwhile and it had nothing else — "The messages from other
+chats waiting here went meanwhile — nothing was sent.", then a resync),
+`isRequestUnavailable` (the question it answered no longer waited — "That
+question was withdrawn or already answered."), and `automaticBusyOf` (an
+automatic reply began here first: the page holds, says `busyRefusal`, and
+follows that reply). Then a 409 that is not `model_unavailable` means a generation
 is already in flight from another device: attach to it. `isContextOverflow`
 → `overflowNotice` with a Compact action, never a raw error.
 `isReasoningLevelRejection` (an admin reclassified the model under the open
@@ -8702,10 +9477,56 @@ banner directly (an immediate re-probe could clear it).
 failed probe request sets `probeInconclusive`: nothing was observed about the
 endpoint, so nothing moves, but the poll continues. The `$effect` re-checks
 every `30_000` ms while unavailable or inconclusive and the tab is visible,
-and on returning to the tab. The banner distinguishes `model_disabled`,
-`model_not_listed` (may need to be started) and endpoint unreachable; Retry
-reads "Checking…" while `checking` and is hidden for `model_disabled`. A
-completed send or compaction is proof of availability.
+and on returning to the tab. The banner distinguishes `endpoint_removed`
+("This model's endpoint was removed." then, when the chat has a finished
+row, "Continue with another model" (a `.new-chat-link` button) " or "
+"start a new chat", else "Start a new chat" — the link to the new-chat
+page, or the project's), `model_disabled`, `model_not_listed` (may
+need to be started) and endpoint unreachable; Retry reads "Checking…" while
+`checking` and is hidden for `model_disabled` and `endpoint_removed`, and
+for every reason but `endpoint_removed` a `.retry` "Continue with another
+model" follows it when there is a finished row. Continue opens the fork
+dialog at `lastFinishedId` (the last answer row with no calls, or the last
+row a kept end marked).
+
+**Forking (M18).** `forkMenu` draws a ⋯ button (`button.tool.more`,
+`aria-label` "More actions", `aria-haspopup="menu"`) whose menu holds one
+`menuitem`, "Fork from here": beside a person's bubble with Copy and Undo
+(`.msg-tools.user-tools`) — the message becomes the new chat's draft — and
+under a reply with content. `toggleMenu` opens it upward (`.up`, `bottom:
+100%`) when less than `MENU_ROOM_PX` (64) is left below the button in the
+scroller, and moves focus to the item; a pointer down outside closes it,
+and Escape closes it and returns focus to ⋯. `.more-menu` hangs from the
+button's left edge, under a person's message from its right. A fork's
+copied reply shows its model (`.copied-model`, title "Written by X", with
+a visually hidden "Written by " before it); the chat opens with
+`p.forked-from` ("Copied from chat #N “Title”", or "Copied from “Title”"
+for a Simple source, then " on <date>"), linked while the source exists;
+after the last copied row a `role="separator"` seam reads "copied up to
+here", and when a copied step sent mail, `forkMailText` adds "Mail sent
+before this point stays with chat #N." (or "… with the chat it was copied
+from."). `ForkDialog` (title "Fork from here") seeds the title with
+`forkTitle` (the source's, clipped, plus " (fork)"; `maxlength` 60) and
+offers the live models grouped by endpoint (`endpointGroups`, optgroups
+with more than one), or says "All models are currently unavailable." It
+runs the dry run (`api.conversations.forkCheck`) on opening and on each
+model change, a sequence guard dropping stale answers and the leave-out
+box reset; its notes: `forkCopyText` ("Copies N exchanges." / "Nothing
+before it is copied.", plus " Your message becomes the new chat's draft."
+from a person's message and, with attachments, " Its attachment isn't
+copied — attach it again."); with `other_endpoint`, "The whole
+conversation so far will be sent to <endpoint>."; with
+`replays_reasoning`, that earlier replies carry no reasoning for the model
+to build on and a summary (Compact first) may work best; when it doesn't
+fit, `forkFitText` ("About N tokens; <model> holds M." then " Fork from an
+earlier message instead." or " Fork from an earlier message, or:") and the
+unticked "Leave out the oldest part — the oldest K exchanges stay shown
+but aren't sent; the newest J are." Fork is a submit button,
+`aria-disabled` until the check says it fits (or the box is ticked), and
+reads "Forking…" while it runs; `onforked` navigates to the new chat. The
+banner wraps: its text takes the row (at least 16rem) and the buttons go
+below it on a phone, so it never squeezes the text into a column taller
+than the screen. A completed send or compaction is proof of availability.
 
 **Compaction.** `compact` (offered only when `compactBlocked` is null) calls
 `api.conversations.compact`, sets `generatingKind = "compaction"` — the same
@@ -8719,12 +9540,32 @@ likeliest. The seam (`✂ compacted here`, `role="separator"`) renders after
 the message whose id is `summary.upto_message_id`; "view summary" mounts
 `SummaryDialog`.
 
-**Drafts.** One debounced (1000 ms) `saveDraft` PUT carries the text and
-`togglesToPrefs(toggles, reasoningLevel)`; paused while generating because
-the send owns the draft column then. `flushDraft` runs on unmount and on
-`visibilitychange` → hidden (keepalive), never in the effect teardown, and
-is held back only during this page's own send or Compact (`sendId`), not
-while it follows another's. `lastSavedDraft` is `$state`. Every send names
+**Drafts.** One debounced (1000 ms) `saveDraft` PUT carries the text,
+`togglesToPrefs(toggles, reasoningLevel)` and `seen`, the last draft that
+landed; paused while generating because the send owns the draft column then.
+One PUT is on its way at a time, for at most `DRAFT_PUT_LIMIT_MS` (20 s); `draftTick` has the autosave look again when
+it settles. `flushDraft` runs on unmount and on `visibilitychange` → hidden
+(keepalive), never in the effect teardown, and is held back only during this
+page's own send or Compact (`sendId`), not while it follows another's; the
+one on hidden leaves `seen` out when another PUT is on its way, or when the
+body would pass what a browser sends with keepalive (`KEEPALIVE_MAX_BYTES`):
+the last writer wins there. `lastSavedDraft` is `$state` and moves only when
+a PUT lands. A 409 `draft_changed` brings the two texts together
+(`mergeDrafts`, by lines against the draft both started from, or against
+the text of a save that landed without its answer arriving, `unheardDrafts`: edits in
+different places are both made, in the same place both texts stay, theirs
+first) and saves again. A return to the tab with nothing unsaved reads the
+draft (`lookAgain`) and takes up a newer one. A save that fails on the
+network, 429 or 5xx is tried again after 2 s, doubling to 60 s, and at once
+on `online` and on return to the tab, always through the autosave's own
+conditions; other refusals only on return. Meanwhile the text is kept in this
+browser (`keepHere`: uid-scoped localStorage with `seen`, the time and the
+project; `unsentMemory` for an encrypted project, or when storage refuses it)
+until a save lands or a send takes the text, and `restoreKept` brings it back
+on the next open unless it was sent or is over 30 days old. The shell drops
+copies past their time and those of chats that are gone (`purgeKept`). A
+draft over the detail's `draft_max_chars` (or refused 413/422) is never PUT:
+kept the same way, with a line that says so. Every send names
 `draft_seen`, what the server holds of this page's draft: `lastSavedDraft`,
 or, with a PUT on its way (`draftPut`), that PUT's text once it lands (its
 `before` if it fails). The send waits for that PUT, at most
@@ -8750,36 +9591,104 @@ held by "going on".
 
 **Navigation and clocks.** `atBottom` pins the follow, and changes only on
 the reader's account. Three signals: an upward wheel or a single-finger
-touch move of more than 4 px (`onWheel`, `onTouchMove`) detaches at once,
+touch move of more than 4 px (`onWheel`, `onTouchMove`) detaches at once
+(and a downward one within `PIN_PX` of the bottom re-attaches: a reader a
+clamp left there, detached, has no scroll left to make),
 synchronously — before the browser has dispatched the scroll event, so a
 chunk landing in between cannot pull the view back — provided the
-transcript overflows at all (`canScroll`; a gesture on a short one can never
-produce the scroll event that would re-attach); `onScroll` detaches on a
+transcript overflows by more than `PIN_PX` (`canScroll`; a gesture on a
+short one can never produce the scroll event that would re-attach); `onScroll` detaches on a
 scrollTop decrease of more than 1 px that does not end at the bottom, and
-re-attaches within `PIN_PX` (48) of it — but decides nothing on an event
+re-attaches within `PIN_PX` (48) of it on a scrollTop increase only (a
+shrink's clamp that `onColumnResize` already noted arrives as a scroll
+event with no movement and an unchanged geometry; M14: it used to re-pin a
+reader inside a reply that vanished for a frame, and the regrowth then
+carried them to the bottom) — but decides nothing on an event
 where the content height went DOWN or the viewport height changed, since the
 browser's clamp of `scrollTop` there (the live reply's node leaving at
 landing; a notice dismissed, the composer autosizing, a phone keyboard
-closing) is not a gesture; and `jumpTurn` upward detaches itself. The
-follow runs from a `ResizeObserver` on the message column
+closing) is not a gesture; and `jumpTurn` detaches itself, upward always
+and downward when there is a next message to go to (with none it is
+`jumpToLatest`). The
+follow runs from a `ResizeObserver` on the message column and on the
+scroller itself (a banner or notice arriving below the transcript shrinks
+the view without moving `scrollTop`, so no scroll event would re-pin it) —
+which also refreshes the baseline on a viewport change that needed no clamp,
+so the reader's first scroll after the keyboard opens now counts
 (`onColumnResize` → `follow`: visible growth only — hidden reasoning while
 Streaming is off resizes nothing; a transcript that stops overflowing
 re-attaches; the geometry baseline `noteScroll` compares against is
 refreshed on every resize), never from reactive state; without
-`ResizeObserver` (jsdom) there is no follow. Scrolled away, the cluster
-offers ▲/▼ between `.user-msg` boundaries (`jumpTurn`,
-the pending bubble counts) and ⤓ `jumpToLatest`; Alt+↑/↓ mirror them outside
-editable elements. The elapsed `mm:ss` uses the server's clock on both sides:
+`ResizeObserver` (jsdom) there is no follow. The live reply leaving keeps a
+detached reader's place (`holdReading`, from a `$effect.pre` on `live`
+becoming null, before the DOM changes): the anchor block (`readingAnchor`:
+the first `p`/`li`/heading/`tr`/`pre` found probing down from the
+scroller's top + min(40 px, a quarter of its height) to half its height in
+12 px steps, so a reading line in a paragraph gap still finds one) and its on-screen offset are taken, and after `tick()`
+that block, or its stored copy, goes back to the same offset
+(`readingPlace`, which gives nothing when the reader is at the bottom or
+the count of user rows changed meanwhile). A block
+outside the live turn survives the swap. One inside it must sit in a
+`.md` body, and is found again in the stored turn's `.md` bodies as the
+same-numbered copy of its normalized text (a `pre` by its `code`), only
+when both turns hold the same number of copies (`storedBlock`; compared in
+memory only). Under Plain a reply is one `.plain-view` text node, no blocks:
+the anchor is the start of the line at the probe (`caretPositionFromPoint`,
+else `caretRangeFromPoint`), a character offset into the same-numbered
+non-user `.plain-view`, measured through a one-character `Range` and found
+again only when the stored view's text starts with the live text up to that
+line (`plainAnchor`, `lineTop`). Without an anchor (a reader on tool output or a step line,
+unequal copies, or a match hidden in a closed fold) the fallback is the old
+scrollTop shifted by the move of the turn's start (the row after the last
+`.user-msg`; a shift over 200 px is dropped). The frame-later recheck,
+skipped if a wheel or touch move came in between, recomputes from the found
+block. Anchoring on text rather than an offset matters on tool turns: the
+stored turn lays out differently (files callout, steps fold), and on the
+phone it came out ~1,300 px taller, much of that above the reader, which
+left them a few lines high with no scroll at all. That is a separate fault
+from the jump to the bottom below. The anchor holds one line only, so the
+live and stored renders are kept the same shape: every reply's text starts
+`0.75rem + 2px` in (`.live-step`, and the children of a stored
+`.assistant-msg` other than its notices), which is the folded step's rail,
+so a paragraph has one width live, folded and final (M15, U8; before, the
+fold's text was 14 px narrower and re-wrapped, +7% on a phone capture);
+live blocks sit `1em` apart, the stored render's collapsed margins (two
+blockquotes in a row are 0.5rem apart stored, the named exception); and a
+live tool chip is as tall as the stored chip it becomes. In a browser a step
+measures the same height live and stored. M14: on Android Chrome the swap left the reader at
+the bottom — a recorder showed scrollTop rising 1,402 px to the end in
+the landing frame with the content 22 px TALLER, no app write and no
+re-pin (a clamp in an intermediate layout, then scroll anchoring on the
+rows below, is the likely mechanism). The cluster is always shown and
+offers previous/next between `.user-msg` boundaries (`jumpTurn`,
+the pending bubble counts) and `jumpToLatest` (greyed and `aria-disabled`,
+never disabled, while `atBottom`), as `Icon`s (chevron-up,
+chevron-down, to-bottom; M15) on targets at least 40 px square, in a
+margin `.column.messages` always keeps: `padding-right` is the nav's room from the pane's edge
+(`--nav-room`, 60 px, 56 px under 760 px) less what the centred 45rem column
+already leaves, read in `100cqw` of `.scroll` (`container-type:
+inline-size`); a wide pane gives up nothing and the composer is untouched; Alt+↑/↓ mirror them outside editable elements. The elapsed `mm:ss` uses the server's clock on both sides:
 `generatingSince` is the detail's `generating_since` on open/reattach or
 `serverNow()` for a fresh send, and the tick is `serverNow()` too, so the
 device's skew cancels. Tap-to-reveal (`onTranscriptClick`, touch/pen only)
 shows `messageMeta`; the per-message copy button copies the raw markdown.
+A user message with text has one too (M15), in a `.user-tools` row beside
+the bubble — an automatic turn's starting row included, copying the other
+chat's words as stored; it copies the stored text with each mention token
+as the name shown (`userCopyText`, a project chat only). The pending
+bubble reserves the same row (`.user-tools.reserve`: a hidden,
+`aria-hidden`, untabbable Copy), so a landing adds no height above the
+reply. The
+hover rule that reveals a tools row with the element before it covers that
+row; touch shows it always.
 
 **Undo (M8.2).** `undoTarget` names the latest exchange — the last turn
 (`turns.lastTurn`): `user_id` its starting row, `reply_id` its LAST row (a
 tool turn's answer), null for a reply-less last user message — when nothing is
-in flight, the model is available and the exchange sits after the summary's
-cutoff (the server refuses the same way). Its button is a `.tool.undo`
+in flight, the turn is not a fork's copy (`copied`: undone in the chat it
+came from) and the exchange sits after the summary's cutoff (the server
+refuses the same way). It is not gated on the model being available: the
+server needs no model, and rephrasing while it is down is fair. Its button is a `.tool.undo`
 beside Copy on that reply, after the fold when the turn ended on a step
 row, or a `.user-tools` row beside the bubble (never
 inside it — the bubble is the message). The answer's `dropped` chips are
@@ -8789,8 +9698,8 @@ until the request settles, so a second press is ignored. When the turn's
 tool rows carry `change` refs (`turnChangedFiles`), or in a project chat
 the turn carried mail, sent answers or called `send_message` (`turnHasMail`), it first asks `GET
 …/file-changes` and words the question from it — the mail sentences from
-its `mail` (`undoMailSentences`, over the `withdrawn`, `kept` and
-`returned` groups only: "Its note to Researcher won't be sent." / "Its
+its `mail` (`undoMailSentences`, over the `withdrawn`, `kept`,
+`returned`, `answered` and `replies` groups: "Its note to Researcher won't be sent." / "Its
 question to Researcher will be taken back, so no answer will come." (a
 `delivered` or `read` request among `withdrawn`) / "Critic already has its
 note, so it stays." / "Planner's question will wait here again." (a request
@@ -8800,13 +9709,18 @@ sending `mail_digest` back as `mail` — and the files (`undoFileSentences`:
 "The reply's change to “plan.md” will be undone. “a.md” will go back to
 your change (version 3). “b.md” can't be put back: its earlier version was
 deleted."); a failed check asks nothing and says "Undo couldn't check what
-it would do to the reply's files; try again." (or "… to the notes this
-reply sent or carried …" for a turn with mail and no file changes), and a turn that moved while
+it would do to the reply's files; try again." (or "Undo couldn't check
+what it would do to the messages this reply sent or carried; try again."
+for a turn with mail and no file changes), and a turn that moved while
 it asked is dropped quietly. It asks once with the
-native confirm ("Remove this reply and return your message to the
-composer?" — "Remove this reply?" when the message was only notes passed
-on, with nothing to return — the file sentences, the mail sentences, and "placed above the draft you have typed"
-when the composer is not empty and something returns), posts `api.conversations.undoLast` with
+native confirm, opening with one of six: "Take back this automatic
+answer?" (an automatic turn that carried a request) or "Take back this
+automatic reply?"; for a person's turn whose message returns, "Return your
+message to the composer?" (no reply) or "Remove this reply and return your
+message to the composer?"; when nothing returns (only notes passed on),
+"Remove this message?" or "Remove this reply?" — then the file sentences,
+the mail sentences, and "It will be placed above the draft you have
+typed." when the composer is not empty and something returns), posts `api.conversations.undoLast` with
 the exchange's ids and the `digest` as `files`, then refills the composer: the returned attachments —
 the upload's own shape, accounting included — as chips, as many as
 `MAX_ATTACHMENTS` leaves room for (the rest stay unlinked on the server and
@@ -8819,12 +9733,25 @@ nothing undone; a 409 `files_changed` shows `UNDO_FILES_CHANGED_NOTICE`
 ("One of the files this reply changed was changed again meanwhile, so
 nothing was undone. Press Undo again to see what it will do now.") and
 does not resync — the conversation is untouched, and the next press asks
-afresh; a 409 `mail_changed` shows `UNDO_MAIL_CHANGED_NOTICE` ("A note this
-reply sent or carried changed meanwhile, so nothing was undone. …") and
+afresh; a 409 `mail_changed` shows `UNDO_MAIL_CHANGED_NOTICE` ("A message
+this reply sent or carried changed meanwhile, so nothing was undone. Press
+Undo again to see what it will do now.") and
 refetches; a 503 `busy` reads `UNDO_LOCKED_NOTICE` ("Undo couldn't run just
 now; try again."); `already_generating` reads `UNDO_BUSY_NOTICE`; anything
 else lands in `sendError` as "Undo failed (HTTP N)" or "Undo failed:
 network error".
+
+**A send whose answer never came.** A failure that says nothing of the send
+(no HTTP answer, a proxy's own 502/503/504, 409 `already_sent`) is asked about
+(`askAfter`: `…/sends/{send_id}`, again after 1 s doubling to 15 s while there
+is no answer, "Checking whether your message was sent…"). `running` or
+`landed` → `watchLive`, which follows it or reads what landed; `back` → the
+ordinary rollback, or the server's draft where the text is already in it;
+`unknown` (a restart) → landed only if the chat has a person's row this page
+didn't hold, never by its text. Leaving the page doesn't abort a POST with no
+answer (`posting`): it lets go at its first event, and one that came to nothing
+is merged into the chat's draft (`keepOrphan`). A page opened with `sending`
+reads the detail again each second until the reply starts, and follows it.
 
 **Following a reply it didn't start, and automatic replies.**
 `followRunning(from)` is the one attach path — the in-flight chat on open,
@@ -8850,9 +9777,12 @@ project (another device's Apply, another chat's write, an Undo) sets
 `filesStale` and, `FILES_RESYNC_MS` (250 ms) after the first of a burst,
 reads the rows again (`resyncMessages`), so the proposals and the replies'
 changed-files callouts show it — while loading, while a reply runs or an
-Undo asks, `followLater` asks again once that is over. `reportSeen()` — on open, after
-each landing, when messages arrive and on a return to the tab, never while
-hidden — marks the chat seen in the store (`markSeen`) and PUTs `…/seen`;
+Undo asks, `followLater` asks again once that is over. On a return to the
+tab, on a `chat` event that says unread and on a snapshot whose marks of an
+idle chat moved (`caughtUp`), `lookAgain` asks `GET …/draft` for the draft
+and the last message's id, reads the detail when that id isn't the page's,
+and only then reports; what can't be read isn't reported. `reportSeen()` —
+on open, after each landing and from there, never while hidden — marks the chat seen in the store (`markSeen`) and PUTs `…/seen`;
 the store's `viewing` keeps the open, visible chat from ever reading as
 new. **An automatic reply** holds the page as `automaticHold` (`{for}`,
 from the detail's `generating_for`, else the feed's entry, else an
@@ -9205,9 +10135,22 @@ levels reach two hundred thousand pixels) — Temml caps its own output at
 20 em (`maxSize`), raw MathML in a reply reaches the hook directly.
 `renderMarkdown` also refuses to parse a source with more than
 `MARKDOWN_MAX_DELIMITERS` (4,000) emphasis/link characters outside code
-(`tooManyDelimiters`) and shows it as text (`plainHtml`, `pre.plain-text`)
+(`tooManyDelimiters`), or with a line nested deeper than
+`MARKDOWN_MAX_NESTING` (100) quotes and lists (`nestedTooDeep`: a second at a
+thousand, a stack overflow at a few thousand), and shows it as text
+(`plainHtml`, `pre.plain-text`), as it does any source the parser throws on,
 on every path — marked's emphasis and link scans are quadratic in
-unmatched openers (32 KB of `*a ` took thirty seconds once). Containment (M8.12): `.md` scrolls sideways
+unmatched openers (32 KB of `*a ` took thirty seconds once).
+`renderUserMarkdown(source, chats, mentions)` (M15) formats what the user
+typed: its own `Marked` instances (the global one, with math, stays the
+model's), `breaks: true`, raw HTML rendered as escaped text, and with
+`mentions` an inline extension turning `@[#n …]` into the link
+`MentionText` draws (`a.mention[data-chat-id]`, or the label alone for a
+deleted chat; the label is the chat's title, often model-written, and is
+escaped like the rest). A markdown image renders as in model output. It
+runs the same delimiter cap and the same `sanitize` call;
+the hook keeps `data-chat-id` and the `mention` class only during this
+pass, so model output cannot forge a mention. Containment (M8.12): `.md` scrolls sideways
 (`overflow-x: auto`), so a wide inline formula — raw MathML or a long
 `$…$` — scrolls inside its message like a display block or a code block
 instead of widening the transcript.
@@ -9248,7 +10191,9 @@ and any other tail to `Markdown` in live mode.
 `MeterContext` (`context_length`, `max_output_tokens`, `reserved`,
 `measured`, `added_estimate`, `source`) and its `compact` as
 `MeterCompactPlan` (`kept_exchanges`, `blocked`). `meterFigures`: `used =
-(measured ?? 0) + added_estimate + ceil(draftChars/4) + attachment tokens`,
+(measured ?? 0) + added_estimate + ceil(draftChars/4) + attachment tokens +
+mail tokens` (ChatView passes `context.waiting_mail_estimate` while
+messages wait),
 `room = context_length − reserved` clamped at 0 — the server's own
 reservation, the same line the send gate refuses on, so the meter and the
 gate cannot disagree. `meterBand`: red when `room <= 0` or `used > room`
@@ -9256,23 +10201,23 @@ gate cannot disagree. `meterBand`: red when `room <= 0` or `used > room`
 `meterLabel` is the rounded total against the room with the unit named
 (`12.4k / 127k tokens`); `meterTitle` leads with the model's count and names
 each estimated part — the latest reply (`replyEstimate`, the server's
-`added_estimate`), the draft, attachments waiting in the composer — then
+`added_estimate`), the draft, attachments waiting in the composer, the
+messages waiting from other chats — then
 the exact total, or says no count has been reported yet. `compactDisabledReason({generating, compacting,
 unavailable, plan})` returns a `COMPACT_BLOCKED` text — local states first,
 then the plan's `too_short` / `unchanged` / `no_room`; a null plan reads as
 unavailable — or null when Compact may run. The server re-plans on the
 request, so a stale plan can still meet its 422. `compactConfirmText(plan)`
-is the extra question for `kept_exchanges` of 1 or 0; `RED_ADVICE` is
-appended to the red title.
+is the extra question for `kept_exchanges` of 1 or 0; `redAdvice(figures)`
+appends `MAIL_RED_ADVICE` to the red title when only the waiting messages
+push it over, else `RED_ADVICE`.
 
 `ContextMeter.svelte` renders the bar (`role="progressbar"`), the label, and
 a light-dismissed `…` menu whose first line is the title and whose one item
 is "Compact older messages" — disabled with the reason shown, never hidden.
 With a `confirmText` the first click arms the item ("Compact anyway"); the
-`armed` state resets whenever `plan` changes under an open menu. The meter
-does not draw the detail's `context.waiting_mail_estimate` (the notes,
-answers and notices waiting to go with the next message); `WaitingMail`'s line says what
-waits, and Compact's plan already counts it.
+`armed` state resets whenever `plan` changes under an open menu. `WaitingMail`'s line says what waits, and Compact's plan already counts
+it.
 
 ### Dialogs, viewers, rename
 
@@ -9333,7 +10278,9 @@ closes, then navigates; a modified click is the browser's), and, from one
 nothing.
 
 `RenameTitle.svelte`: click the title or pencil → an input; Enter and blur
-commit, Escape cancels, empty or unchanged cancels. `editing` clears before
+commit, Escape cancels, empty or unchanged cancels. The edit is saved to the
+`id` it was started on, also when Back takes the header to another
+(`{#key}`, saved as the old one is destroyed). `editing` clears before
 `onsave` so the blur after Enter's unmount is a no-op; a keyboard-ended edit
 refocuses the title button after `tick`. `kind` (`conversation` |
 `project`) names the controls. The button's hover padding is offset by a
@@ -9349,7 +10296,7 @@ nothing else, so they ship in the lazily loaded admin chunk.
 
 | file | what it owns |
 |---|---|
-| `web/src/lib/Admin.svelte` | `/admin`: while the settings' `integrity.ok` is false, a banner at the top that can't be dismissed (`role="alert"`: the database failed its check at start, when and how many problems, and how to restore); the Modes section (the Project Mode switch), the endpoint list, the create form, the limits in three sections — Uploads (M8.7: the two caps with their env defaults), Project files (M9.2a: the per-file cap, the per-person quota and the free-disk floor, with the store's app-wide figures) and Project chats (the tool steps per reply) — each with its own Save that PUTs only that section's keys the admin edited to a new value (M8.13: a clamped saved 100 shown as 64 stays 100 on file until the admin types otherwise, and a no-op Save says "Nothing changed." with no stale "Saved" beside it), Use default sends null; the Project files section's link to the Disk page; the shared prompt presets. |
+| `web/src/lib/Admin.svelte` | `/admin`: while the settings' `integrity.ok` is false, a banner at the top that can't be dismissed (`role="alert"`: the database failed its check at start, when and how many problems, and how to restore); the Modes section (the Project Mode switch), the endpoint list, the create form, the limits in three sections — Uploads (M8.7: the two caps with their env defaults), Project files (M9.2a: the per-file cap, the per-person quota and the free-disk floor, with the store's app-wide figures) and Project chats (`max_tool_steps`, `max_file_changes`, `max_messages`, `hop_budget`, `auto_cap`) — each with its own Save that PUTs only that section's keys the admin edited to a new value (M8.13: a clamped saved 100 shown as 64 stays 100 on file until the admin types otherwise, and a no-op Save says "Nothing changed." with no stale "Saved" beside it), Use default sends null; the Project files section's link to the Disk page; the shared prompt presets. |
 | `web/src/lib/AdminDisk.svelte` | `/admin/disk`: the app-wide figures (the attachment copies among them) with Clear preview cache and Run cleanup now, the stray review while the janitor is paused, space by person, and the two inactivity cleanups (own lazy chunk). |
 | `web/src/lib/AdminEndpoint.svelte` | `/admin/endpoints/<id>`: the endpoint form, the models table, the model form with its reasoning editor, the wizard and probe run slots, the one non-modal panel. |
 | `web/src/lib/adminModels.ts` | The pure helpers behind both (no DOM, no fetch): merge, forms, validation mirror, badges, proposal fill, report and probe wording. |
@@ -9376,7 +10323,8 @@ is not saving. `changeProjectMode` saves as soon as it
 changes: turning it on PUTs at once; turning it off first asks the native
 confirm "Turn Project Mode off? Nobody will be able to open their projects
 until it's back on. Nothing is deleted. A reply that is reading project
-files is stopped and its message returned to the chat.", and Cancel puts the
+files is stopped and its message returned to the chat. Automatic replies
+stop, and wait for Resume when it's back on.", and Cancel puts the
 switch back
 and sends nothing. The switch is `aria-disabled` while saving (never
 `disabled`, which would drop its focus), a press meanwhile changing nothing; a saved answer sets
@@ -9392,6 +10340,11 @@ GET probes the endpoint, and the list must not wait on it. The row reads
 `endpointPayload(form, "create")` after `validateEndpointForm` and navigates
 to the new endpoint's page; usage, models and reasoning live there.
 
+While the saved mode is off (`projectOff`), the Project files and Project
+chats sections show "Project Mode is off; these limits apply when it is
+on." in place of their limit forms; the storage lines, notices and Disk link
+stay.
+
 Limits: `LIMIT_FIELDS` carries each key's `section` (`uploads` | `files` |
 `chats`), label, unit and hint (the file-store hints speak of disk, not
 memory); the draft is filled from whatever keys the report carries, and a
@@ -9404,9 +10357,9 @@ reply" (`max_tool_steps`, steps, its bounds from the server) with its hint
 stopped and removed, and the message goes back to the composer."), "File
 changes per reply" (`max_file_changes`, changes, 1–200 and the default
 from the server) with its own (each new version of a file, and each
-folder made for one, counts as a change; "Past the limit the model is told
-to finish. If it tries to change more anyway, its reply ends there and the
-files it changed are kept."), "Messages per reply" (`max_messages`,
+folder made for one, counts as a change — the hint itself says only "Past
+the limit the model is told to finish. If it tries to change more anyway,
+its reply ends there and the files it changed are kept."), "Messages per reply" (`max_messages`,
 messages, 1–64 and the default from the server; "Notes and questions one
 reply may send to the project's other chats. Past the limit a further one
 is refused and the reply carries on."), and the two automatic limits,
@@ -9421,7 +10374,7 @@ and a section hint saying what a step is ("… reads or changes the
 project's files or messages its other chats …", "The environment sets the defaults …"); each field
 shows only when the server serves its key, so there is never an empty
 Save. A clamped value's note names what
-bounds it: "The default is 0, in force 4096: the least allowed is 4096."
+bounds it: "The default is 0, in force 512: the least allowed is 512."
 when the value in force is above the one given (an environment default
 raised to its floor), else per section "Saved 100, in force 64: the
 container's memory allows up to 64." for an upload cap and "The default is
@@ -9450,7 +10403,7 @@ Takes `me`; no heading of its own (the shell's reads "Settings › Admin ›
 Disk"). One `api.admin.disk.get()` on mount fills the page, and every
 action ends with `refresh()`: the figures again, each form's selection
 pruned to the people still listed (a pruned form asks again), and the stray
-figures while paused. Nothing there moves focus.
+figures while paused. Nothing there moves focus. `.page` is `position: relative`, so the absolutely placed screen-reader figures stay inside its scroller.
 
 - **Data disk**: "Free on the data disk: X · uploads stop below Y", the
   low-disk notice (Admin's sentence), "Preview cache: X (measured N ago)"
@@ -9540,8 +10493,15 @@ Endpoint form: `endpointFormFrom(detail)` starts with an empty `api_key`
 The *Send stream_options.include_usage* box's hint (`.usage-hint`) ends
 "Models on this endpoint can't change project files while it is off." —
 the write tools need the usage report. Delete goes through
-`api.admin.endpoints.remove`; a 409 means conversations still pin one of
-its models.
+`api.admin.endpoints.remove` after `endpointDeleteText(name,
+currentChats(…))` — the count re-read from the endpoint list (cheap, no
+upstream call), falling back to the one the page loaded:
+with chats using it, the confirm says the address, key and every model's
+settings and measurements are erased, with no undo, and the chats stay
+readable and can continue on another model (a fork). The model form's cap field is blank for a
+`max_output_is_default` row (`modelFormFrom`), and `.cap-default`
+(`outputCapHint`, mirroring `default_output_cap`) names the default for the
+typed context length.
 
 Models table: `detail.models` is the server's merge; after
 `api.admin.endpoints.upsertModel` / `removeModel` the table is recomputed
@@ -9549,8 +10509,16 @@ with `withSettings` / `withoutSettings` rather than re-fetched (a GET
 re-probes the endpoint). "Re-check" (`refresh`) does re-fetch and calls
 `restoreRuns`. Each row shows `badgeFor(row.status)`,
 `reasoningSummary(row.settings)`, `verifiedBadge(row.settings?.verified)`,
-and its `id` is `modelRowId(row.model)`; a Tools column says yes or no
-(`row.settings?.tools`).
+and its `id` is `modelRowId(row.model)`. Four columns, headed Model, Context, Reasoning and a visually hidden
+Actions: Model (display name,
+then the id when they differ, then `.chips`: the status badge unless `ok`,
+`off` for a disabled row, `vision`, `tools`), Context, Reasoning, actions
+(Edit/Configure, the wizard). Below 760 px a row is a wrapping flex card.
+*Delete row* (`deleteRow`) is in the model form, for a row with settings.
+`toggleEdit` never closes or replaces a dirty form (`formPristine`): it
+sets `unsavedNotice` ("This form has unsaved changes. Save or Cancel them
+first.", an alert in the form until it is pristine again or closed) and
+scrolls the form into view. The Models hint is a `<details class="more-hint">`.
 
 Model form (`settingsForm` snippet): one open at a time (`editingModel`),
 rendered in a `tr.expand` under the row, or in `div.panel` below the table
@@ -9612,7 +10580,9 @@ endpoint+model).
 Polling: `pollProgress` reads `api.admin.wizardProgress`, `pollProbe` reads
 `api.admin.probeState`, every `WIZARD_POLL_MS` while the slot is running,
 `alive` (cleared in `onDestroy`) and the id still matches. A poll ends the
-run only once `sawRunning` is true (`true` from the start for a run the
+run (a POST that ended without the app's own answer, a proxy's 504 or no
+connection, ends nothing: `stillRunning` asks first, and the poll goes on)
+only once `sawRunning` is true (`true` from the start for a run the
 detail reported running, otherwise OR-ed with each response's `running`)
 because the page's first poll can reach the server before its own POST has
 claimed the slot and would otherwise read the previous result as this run's
@@ -9824,7 +10794,7 @@ picks Svelte's server entry, which cannot `mount()`; builds are untouched.
 - `make_settings(data_dir, **overrides)` builds a `Settings` with the default
   header names, `groups_separator="|"`, `admin_group="admins"`,
   `upstream_timeout_s=5.0`, `max_upload_mb=20`, `max_image_dim=2048`,
-  `max_body_kb=256`, and `min_free_disk_mb=4096` (the floor's minimum —
+  `max_body_kb=256`, and `min_free_disk_mb=4096` (the floor's minimum is 512:
   `limits.effective` raises anything lower to it). The autouse `ample_disk`
   fakes `shutil.disk_usage` with `AMPLE_FREE_BYTES` (1 PiB) free, so no
   suite depends on the host's free disk; the low-disk tests fake their own
@@ -9967,11 +10937,15 @@ runs as an asyncio task and the test pokes it through other requests
 | file | what it pins |
 |---|---|
 | `test_admin.py` | endpoint CRUD, `api_key` masked to `****` + last 4 with keep/clear/replace on PUT, the non-admin 403 sweep, discovery merge statuses `new`/`ok`/`not_listed` surviving an unreachable listing, `model_settings` PUT (`context_length` mandatory, `max_output_tokens` ≤ half the window and defaulting to a quarter clamped to 1024..16384 with the half binding first below 2048, `verified` badge derived from `wizard_runs`), the reasoning-struct 422 matrix, `GET /api/admin/reasoning-presets`, no bulk-apply route, `…/models/{model}` taking ids with `/`, shared prompt presets with `PROMPTS_PER_OWNER_MAX`; the model PUT's `tools` kept when omitted on a row holding it, set when sent, false on a new row omitted (no NOT NULL 500), served on the row; `tool_pictures` and `picture_tokens` kept when a PUT leaves them out or sends null, set when sent, off and NULL on a new row, `picture_tokens` bounded (1024–1,000,000, else 422) and served; `max_tool_steps` as an admin setting |
+| `test_endpoint_removal.py` | M16 A1: removing an endpoint chats use (name kept, no address, key or measurements), a chat created after the lookup turning the delete soft, every admin route 404 and the upsert guard, its chats refusing send, Compact and new chats with no upstream request, the empty address failing before any connection (real transport), turns stopped mid-stream, between tool steps and just after a passed check, a wizard run stopped, the sweeps (and their controls: a live endpoint survives all three; the statement alone keeps a used row), the default-deny scan of `endpoints` statements with its planted controls, 026 and its down script. |
+| `test_fork.py`, `test_fork_automatic.py`, `test_migration_fork.py` | M18: the copy (ids, turns, replay byte-identical, an automatic start row too), refused points, the dry run writing nothing, the model checked again by the real call, low disk refused before any link, too long and the left-out seam, the summary remap, uploads after the source is deleted, links removed on a refused re-read, the EXDEV fallback, frozen mail and the proposal rule in a fork and a fork of a fork, `copied_model` through a fork of a fork, Undo and apply refused on copies, the column and table scans and the link-reader AST scan; 027 and 028 up and down |
+| `test_default_cap.py` | M16 A3: a blank cap is default and follows the context; a typed cap stays as typed; blanking and typing flip the flag. |
 | `test_filestore.py` | M9.2a, the pure and synchronous halves of `filestore`: the name rules (`clean_name`, `name_key` folds — every Default_Ignorable range dropped, a name of only whitespace, U+2800 or combining marks `invisible` while a U+2800 between letters stays and a spacing accent (`¨`, `¯`, `‾`, `゛`, …) is a name — `keep_both_name`), the `StreamSink` text matrix fed a byte at a time and whole (UTF-8, UTF-8 BOM, UTF-16 LE/BE, UTF-32 LE/BE, NUL, a truncated final sequence), `checkpoint` calling `fdatasync` and `posix_fadvise`, every `classify` row with the reader and note in the code-validated sets, Pillow never opened past `IMAGE_READER_MAX_BYTES` (a control at the cap) and a large `BM…` text file staying text, the resolvers refusing bad ids and symlink escapes, file and directory modes under a 0o077 umask, `unlink_blobs`, the disk reckoning (four registered uploads not overshooting), `release_versions` and `gc_blobs` against a real schema |
+| `test_file_edit.py` | M17, the hand edit: encodings, BOM order and the whole-file majority line ending kept; a textarea's normalisation and no further; unchanged stores nothing; changed_since before and during the store, and an Overwrite onto old Mac breaks refused; each refusal storing nothing; the body cap; no text in the log; the person's own for Undo, a model's write and the unseen marks. |
 | `test_files_upload.py` | M9.2a, the streamed upload and `GET /api/storage`: bytes and rows stored; the rename made while no writer holds the database and before any row exists; 411 and 413 with the body never read; longer or shorter than declared; 408 on a stall; a real ASGI disconnect as a quiet 400; cancellation mid-stream leaving no `.part`, cancellation during the finalize ending with row and file together, shutdown waiting for a finalize still committing, a finalize whose connection fails to open (no slot, no live ids, no blob left) or to close (everything released) with the next upload accepted; the heal (a WARNING, no content logged); the quota early and at finalize, dedup counted once, a lowered quota, per person (another user's bytes never count) and at its exact boundary (a fit passes, one byte more is 507); low disk early, mid-stream and through another upload's reservation, and the Simple attachment's 507 for text and PDF; a host disk with 1 GB free (`os.statvfs` faked) still taking a project file and an attachment, under `ample_disk`; every conflict policy and its re-evaluation at finalize (a name taken, a replaced file deleted, a folder deleted, the project deleted mid-upload); 429 per person and app-wide with `Retry-After`; every row cap; 64 MiB streamed with a tracemalloc peak under 8 MiB (the `.part` near full before the last chunk, a positive control); a stalled upload holding no read snapshot (asserted in flight — a `.part` and its slot — before the WAL checkpoint reads busy 0, with a control); the reader fields on the row; M9.4: a finalize following its folder moved mid-stream, and 404 into one merged away, its bytes unlinked |
 | `test_files_routes.py` | M9.2a, the store past the upload: the listing's shape and order; every folder of a project (`GET …/folders`: an empty and a files-only project `[]`, the four keys, files left out, nesting three deep, one name under two parents by id, the root's and six folders' children each in that listing's order, a rename re-sorting and a move changing `parent_id`, an unknown or another user's project 404); folder create (ask / merge / keep_both, merge onto a file, name reasons, lone surrogates, a bad parent, 16 deep then `too_deep`, the entry caps); an invisible character (U+034F) making no twin of a file or folder (409) and a name of only U+034F, U+2800 or U+0301 `invisible`, a folder `¯` and a file `‾` accepted; `files/check` (request order, all five states, NFD and trailing-space names mapping back, duplicates counted once, depth from the target, the 500 cap); the file lookup; rename (case only, 409, a no-op writing nothing); entry delete (the subtree, blobs unlinked only after the commit, shared bytes kept, the summary figures, a version a chat keeps detached then released by the chat's delete); History paging and marks (the latest frees 0 even with bytes of its own; a version frees its bytes until a sent attachment references it, then 0, and History's keys include `chats_keeping`); restore (over quota, `unchanged`, hidden → 404, the cap); version delete (unshared bytes only; a staged row keeping nothing, a sent one hiding the version); download headers, the version filename, Range, a missing blob; the text cut per encoding; the image preview (one render for two requests, a hit, the hourly mtime touch, a stale size replaced, JPEG, corrupt → `preview_failed`); low disk for previews with a hit still served; PDFs (`pdf_pages` filled, the page route, a hit spawning no worker, a deduped copy counted from the cache, the cap limiting and replacing the set, a heavy PDF previewing only the pages within `PREVIEW_SET_MAX_BYTES` — `limited`, the next page 404, `pdf_pages` the whole count — encrypted or unreadable → `stored`, a worker timeout or garbage leaving the row, a render outliving its first viewer, one person's renders never holding both slots, shutdown cancelling a render); renders counting toward the cache budget (`cache_reckoned` after each) and a miss past it evicting the least recently used rendition, once, off the event loop and before its own rendition exists — an image miss evicting a PDF set, a PDF miss an image; the worker's `first` mode, its `MAX_BYTES` stop (after the page that passes it) and `PdfWorkerFailed`; M9.4: deleting many — the union's summary (overlaps, a nested id and a blob two files share counted once, `chats_keeping`, `gone` for a deleted, another user's, another project's and a non-id), the single GET's answer unchanged, 5001 ids `too_many_items`, a failure mid-transaction leaving every row and the activity, the unlink after the commit, `used_bytes` falling by what was freed, the activity bumped only when something went — and deleting all older versions (the figures — `bytes` and `bytes_freed`, a blob two of them share counted once, one a chat keeps freeing nothing — one uploaded after the summary kept, the referenced one hidden and then left out of a later summary with its chat, `used_bytes` falling by `bytes_freed`, nothing older writing nothing, `bytes` telling an empty older version (0) from one whose bytes another file holds, a hidden, another file's or missing `older_than` 404, none given 422, no number reused) |
 | `test_files_move.py` | M9.4, `POST …/entries/move`: a plain move carrying its subtree and keeping ids, versions and an attachment's `version_id`, moved rows' `updated_at` bumped; `unchanged`, `gone` (deleted, another user's, another project's) and nested ids; every refusal (`into_itself` for the folder and inside it, `duplicate_names`, `too_many_items` for ids and for decisions, 404 for a file, missing, foreign or non-id `to`, `replace` or a misplaced `merge` as FastAPI's 422) writing nothing, with a control; depth counted as uploads count it (16 passes, 17 is `too_deep` with the folder's id); the 409 — every kind, `source`/`existing`/`path`, the order, `counts`, the list the first `BATCH_MAX` in that order, nothing written and the write lock free before the body is built; decisions and standing choices per kind (a misplaced decision unused, so asked again), and a clash's own decision beating a different standing choice for its kind; a resend planned afresh; Keep both naming against every landing, and `no_free_name`; Merge asked, then recursing one answer at a time (the nested clash's `path`), a full merge deleting every emptied folder deepest first, a partly skipped folder staying, the folder merged into keeping its id and spelling, unbumped; a merge counted only when it changed something (everything inside skipped: only `skipped`, nothing written, no bump; an emptied folder inside deleted, or an empty folder merged and deleted: `merged`, one bump); merging into a folder that is itself merged away losing nothing; a Merge and a Keep both in one request landing row by row; the activity bumped once and only when something changed; a move, a delete of several and a delete of older versions over the quota and with the disk floor failing; the largest legal body under the default cap; a name-index refusal rolled back and planned once more; a folder never deleted with anything in it (the SQL guard alone) |
-| `test_files_janitor.py` | M9.2a, the janitor's store jobs: stale, young, live and oddly named `.part` files; `write_file` leftovers; a row-less blob removed after the grace unless young or live, a stray name skipped; the brake at 21 of 70 (WARNING, `state.brake`), lifting at 20, none at 21 of 100, the empty-table brake; the `orphans` command in process (count, `--delete` past the brake) and as a real `python -m` subprocess; the cache sweep (orphans, scratch, idle image and PDF sets, `cache_bytes`); past `CACHE_BUDGET_BYTES` the least recently used renditions, image copies included, evicted down to `CACHE_EVICT_TO` and `cache_reckoned` reset; one used within `CACHE_TOUCH_S` kept once the cache is under the budget, and evicted while it is still over; the SQLite-authorizer pin that `sweep_store`/`sweep_cache` never write, with a live control; the lifespan wiring (a `store_live` id survives; the brake reaches admin `storage.janitor_brake`); the jobs' `removed(count, bytes)` entries (`sweep_orphans`, `sweep_partials`) |
+| `test_files_janitor.py` | M9.2a, the janitor's store jobs: stale, young, live and oddly named `.part` files; `write_file` leftovers and a sealed render's `.tmp-*` scratch folders (nested files counted, a young one and a stray file of that name kept); a row-less blob removed after the grace unless young or live, a stray name skipped; the brake at 21 of 70 (WARNING, `state.brake`), lifting at 20, none at 21 of 100, the empty-table brake; the `orphans` command in process (count, `--delete` past the brake) and as a real `python -m` subprocess; the cache sweep (orphans, scratch, idle image and PDF sets, `cache_bytes`); past `CACHE_BUDGET_BYTES` the least recently used renditions, image copies included, evicted down to `CACHE_EVICT_TO` and `cache_reckoned` reset; one used within `CACHE_TOUCH_S` kept once the cache is under the budget, and evicted while it is still over; the SQLite-authorizer pin that `sweep_store`/`sweep_cache` never write, with a live control; the lifespan wiring (a `store_live` id survives; the brake reaches admin `storage.janitor_brake`); the jobs' `removed(count, bytes)` entries (`sweep_orphans`, `sweep_partials`) |
 | `test_disk_janitor.py` | the janitor on the Disk page: Run cleanup now's report, count and bytes per job exact (unsent uploads, temporary files, abandoned uploads, stray blobs, idle and orphaned previews, an unused attachment copy), and `strays_held` while the brake holds; every disk action 409 `busy` while the janitor lock is held (and `cleanup_running` while a cleanup is), an action never waiting behind a sweep woken for the lock but not yet running, the hourly loop and the lifespan janitor waiting on the app's lock; Clear preview cache keeping a render in progress — one registered while the clear waits for the cache lock too — and young scratch anywhere, leaving the blob directories, and resetting `cache_bytes`, `cache_reckoned` and `cache_measured_at`; the stray review answering `not_paused` while not paused, a confirmed removal lifting the pause with a `store_live` id never counted, `changed` for a count that differs and for a size alone, `all_strays` for an empty `file_blobs` (also with a young and a live blob keeping the counts apart) and for every file row-less, and `busy` whatever the pause |
 | `test_migration_file_store.py` | 016 against a live-shaped v15 database (two users, projects, chats, linked and unlinked attachments, a PDF with its page rows): every attachment row and column kept, the exact FK list, `foreign_key_check` and `integrity_check` clean, the one-or-the-other CHECK, composite keys refusing cross-user references (a version filed under another user's project a FOREIGN KEY error) and a duplicate (entry, number) a UNIQUE error, the name index at the root and in a folder, a 16-deep chain cascading and detaching its versions, `reader_rev` defaulting to 1, `idx_attachments_orphans` still absent, a referenced version undeletable |
 | `test_readme_departed_user.py` | the README's departed-user block run as written (its `sqlite3` calls through a stand-in on `PATH`, so no CLI is needed) against a populated two-user database at the current schema and data directory (each user with a note between their project's chats and a question that asked another, so a chain and a wait exist, and a write kept as a proposal): afterwards the departed uid has no row in any table that references `users(uid)` (found through `PRAGMA foreign_key_list`, so a new user table cannot slip past), the other user is untouched, `foreign_key_check` is clean, and the departed user's attachment directory, blobs, previews and attachment copies are gone while the other user's stay, and only the other user's `mail_waits` row survives |
@@ -9988,6 +10962,9 @@ runs as an asyncio task and the test pokes it through other requests
 | `test_tool_stream.py` | the wire: `tools` applied after the fragment and `extra_body` and owning the tool keys (inside a copied `chat_template_kwargs` too), no `tools` key without tools, sorted definitions, never a choice, the probe sending them too; the accumulator (by index across interleaved deltas, a missing index joining by id or the last call, a grown name replacing and a fragment appending, the last non-empty id, the 64-call bound, an oversize call keeping a prefix); `started` once and first, at the first chunk of a tool-only step; `done`'s finish, usage and cap (read back under the endpoint's parameter), no `finish_raw` for a stream that just ends; `step_calls` over the whole cut table, final whatever the finish without calls, replayable-or-`{}` arguments (nested past 32 levels malformed), cleaned and clipped raw text, names and ids made storable (a trailing newline cleaned or re-ided); the estimate counting calls, `prompt_size` with the tools block and a tail, `result_tokens` counting ASCII digits, punctuation and wide characters whole; the fake's strict replay refusing what the engines refuse |
 | `test_tools_files.py` | the store's reads and the runners: paths by the store's name rule (case, width, ß/ss, NFD/NFC, `/`, `./`, a trailing `/`, `//`, slashes alone the root) and every refusal saying why, another owner's project unreachable, a move mid-walk never yielding a path that never existed (one statement), the latest visible version (hidden and detached unreachable); `list_files` order and wording, an empty project, breadth-first over the cap; `read_lines` (four encodings, CRLF and a lone CR, empty files and offsets past the end, a budget cut on whole lines with digits counted whole, a long line cut on a character, a line too long to take after the window still counted in the total, the total counted only so far, the deadline and the cancel flag, a blob gone, a high offset in a big file and a 100 MB single line before the window holding a chunk — `tracemalloc`); `search_text` (ASCII and non-ASCII casefolded and normalised needles, a hit across a chunk boundary and a long line, each budget saying so, a near-1 MiB carry before 21,800 short matching lines searched in linear time and stopped by a cancel between hits); `search_files` resolving its blobs on the worker thread; the framing, a cut numeric line under a digit-heavy path leaving room for its frame, markers within the budget, every reader note worded, errors as results (`²`, `+-3` and a 5,000-digit offset worded, not the catch-all), the catch-all logging the type only, the deadline starting at pick-up (a saturated pool), a cancelled call stopping its thread, the definitions pinned byte for byte (sorted, ASCII), `offered` and the stamp, and a SQLite authorizer showing reads write nothing, the read file then deleted and its blob freed |
 | `test_tool_turns.py` | turns on the wire: `starts_turn`/`last_turn`, both rows of a send stamped with the turn; Undo taking the whole last turn, naming its first and last rows (the old pair stale), legacy and backfilled pairs, behind-the-summary on turns; an attachment whose file, or only whose version, was deleted dropped by Undo and by a Stop (the `cancelled` event naming it), its space freed, no unsent row left on a hidden or detached version; the claim refusing a forged row on one (pre-flight and in-task); the startup sweep, the next send's and compaction's sweep, a running turn never swept; the detail leaving a running turn's rows to the stream in its messages, meter and plan alike, a queued send hiding nothing and a finish between reads healing; tool rows clipped in the detail and served whole to their owner only, a step row's calls served whole by the same route; no request carrying tools unless the chat is offered them |
+| `test_damaged_files.py` | a sealed file whose bits changed (`blobcrypt.DamagedFile`): the chat it is attached to sendable, search, tools, preview, edit and download naming it, a locked project still 423 |
+| `test_disk_full.py` | what counts as a full disk; reads going on, a write 507, a send's text back as stored nowhere, a person's row never failing a request, a start that finishes later |
+| `test_reply_endings.py` | many files written in one reply kept whatever the engine counts, refused with and without a reason; refused twice, ended once; an answer whose stream just ends kept and marked, a call in it never run, nothing at all failing; pings; `GET …/draft`'s `latest` |
 | `test_tool_loop.py` | the loop against the fake's scripted tool calls (strict replay on): one step and several with their event order; the buffered `step_messages` clipping a long result like the detail; calls past the per-step maximum answered not run; bad calls as error results with the next step replaying cleanly; a surrogate in a name and a path; the guard across the turn, counting error results and malformed calls by their text; the step limit counting tool steps (limit 2) with the last-step marker, and the answer after it landing; the allocation (the reserve and every call's minimum, two big reads sharing the room, calls below the floor answered no room, a wide file and a numeric CSV counted as tokenised); `out_of_room` found before the request, and a later step's refusal named as over the window ending `out_of_room` (a vLLM-shaped one staying `upstream_rejected`); a cut call never run; Project Mode off between steps (buffered, naming the attachments it dropped), during a request and while a step waits at the gate; every step passing the gate with the continue wording, the first request's wait lines unchanged; deltas merged before the hub buffers them; a Stop mid-turn, during a read (its thread stops) and between a step's inserts and its commit; a failure at step three; a reattach replaying the steps once; a budget shrunk under a later step; each request sized as it goes out; monotonic stamps; Undo of a real tool turn; a Simple chat ignoring calls; traces replayed inside a turn and after it as the row says; a lost-tools chat flattened with one notice, a fence a step left open never swallowing its result (flattened send and summarization); `tools_changed`; the adjust rule (gain, change, loss, finished traces, a running turn, the floor) and the lost-tools meter counting the last turn once; the summarization request flattened with its clause (and unchanged for a chat without tools), the kept tail through positions, the cutoff on turn starts and never on a step or result (save the marked last row of a turn the change limit ended), `fits_now` with the tools block; and the logs test — the root logger and `bungalow` at DEBUG, with a positive control, never a path, a query, an argument, a result or file text |
 | `test_view_file.py` | `view_file`'s runner: offered only with tools, tool pictures and vision (the three definitions byte-for-byte otherwise), `list_files` marking images and PDFs and `read_file` pointing at it; `pages` parsed leniently (ranges, lists, mixes, dashes, a lone number) and a long range never expanded; what it can't show an error it reads (text, stored-only, an image with pages, bad pages); an image one picture from its attachment copy; only the pages asked for rendered, the set claiming nothing (no `meta.json`); the first four by default and at most eight a call; pages past the end; fewer pages when fewer fit, with how to see the rest; the step and reply caps (a tie the reply's, a call that fills the reply saying so and offering no call to continue, `exhausted` `reply_limit`); the byte room showing what fits and then used up (`exhausted` `byte_room`); render failures, an encrypted PDF and low disk as results, no picture made; the runner writing no row; the worker's `pages` mode rendering those pages only; `install_pages` never claiming a partial set |
 | `test_view_file_loop.py` | `view_file` in the loop: a view's pictures stored on its tool row (a PDF's document and page rows under real numbers, `origin`, `version_id`, `copy_dim`, the page count filled in), an image one row at the model's cost; the replay the text, then the pages in order, then the not-instructions label, byte-identical across turns, the last-step marker on the text part; a picture that can't be made again its own note, and its notice naming a viewed picture, not an attachment; a lost capability turning pictures into notes, a view that showed nothing flattened with its turn once the tool isn't offered, that turn measured without its step traces, and a view call without pictures offered an unknown tool; compaction sending notes and asking for what was seen; the gate weighing each step with the pictures so far; the picture room one send's carry less the chat's, recomputed; used-up pictures short-circuiting and the guard and the step limit worded by the budget (another tool's loop worded as before; views held behind failing writes worded by it too); the step and reply caps, the reply's cap named as the reply's in later calls and the guard's end (`pictures_exhausted` `reply_limit`), an out-of-room end after pictures naming them (`pictures_viewed`); each step's room and carried pictures counted as the next request's check counts them when the engine counts a picture for less (270 against 1024: pages cut, the reply lands); a file deleted or hidden before the step is stored answered "no longer available", the step holding the write lock from its check to its rows; the invariant after a failed reply, a Stop, an early end, Undo (its own delete first) and the sweep of a half turn, the chat's delete taking the pictures and what they kept; an unsent tool picture never claimable, the janitor deleting one at once, the startup check deleting and logging any; a Stop during a render letting it finish and its pages reused; reused pages, partial set or complete, marked used so a janitor landing before the step commits keeps them; the admin page cap not applying to viewing; one call's pictures spent before the next call is sized; pictures not sent one note; the logs carrying no path |
@@ -9996,13 +10973,15 @@ runs as an asyncio task and the test pokes it through other requests
 | `test_file_preview.py` | the preview route: a boilerplate page served as HTML with every hint tag renamed (no live `<meta`/`<link`/`<base` left, no `&lt;` made, the case kept, the rest byte-identical; previewing is not activity), the four parser bypasses neutralised textually, frames that open a document or a navigation renamed too (a `srcdoc` with an entity-encoded preconnect, `&lt;` and `&#60;LINK` alike, `<iframe src>`, `<frameset><frame src>`, `<object>`, `<embed>`, `<portal>`, `<fencedframe>`), only tag starts touched (`<metadata>`, `<basefont>`, `<frameset>`, `<iframes>` untouched), a drawing as an image left as written, UTF-16 served as UTF-8, only a frame or an image served (the fixed HTML refusal otherwise), the name deciding never the bytes, a page past the ceiling refused, another user's file the same 404 with the preview headers; near misses of the path getting the app's headers; the app's CSP keeping `default-src 'self'` with no `frame-src` |
 | `test_write_tools.py` | the write tools' definitions pinned byte for byte after the unchanged reads; offering (a tools chat on an endpoint with usage only); summaries and log names; a write call in a chat without writes "no such tool"; `replace_all`'s booleans and words; the too-long-for-one-call text; `write_file` making a file and its folders without a row; equal bytes writing and counting nothing; text files only; a `%PDF-` text staying text; the size bounds; an edit that would grow past the limit refused on the pool before it is built (bounded peak memory); text a file can't store; the edit misses (`ambiguous` without a count); CRLF, encodings and byte order through the runner; append's line break and a created file; writes chaining in one step; the budget counted before a call runs, its texts pinned whole (used up: "Don't call write_file, edit_file or append_file again in this reply: answer now, …"; none left because the step's own pending calls take the last is `changes_taken`, never the budget used up, and says the same after "If any of them wasn't saved…" (the two `WRITES_STOPPED`, `changes_short` not); too few left for a new folder says to write into one that exists or answer, never "don't call"; "1 file change"); a write that may take the reply's last change drafting room for the note — a new file in a new folder taking the last two among them — (one that can't, not; "5 file changes"); low disk and a slow blob write leaving nothing; no row written even for a rewrite; the file sentences, the early-end wording, the change limit's notice ("1 file change" at 1), the stand-in (serialised as stored: a non-ASCII path unescaped; used only when the whole arguments come out shorter) and the flattened line never carrying content; the refusal floors; nothing placed when the result has no room; the refusal floors holding the change limit's text only in a step that began with the changes used up (longer than the room check's floor) |
 | `test_write_loop.py` | writes in the loop: an edit committed with its step and its provenance; a new file and its folders recording the turn; two edits of one file in one step as two versions; the turn base across steps; a `%PDF-` text stored as text; a call after a write deferred (stored `deferred`, `deferred: true` on its event) and its repeat not the same call, while identical reads that keep running behind failing writes are marked at the second and trip the guard at the third; an identical edit retried after `changed` not tripping the guard; a buffered send's `change`s saying what the detail says (`latest_number` moved by a later step); the belt — a moved base turning an edit and its chained call into `changed`, `write_file` stacking on a moved text base but never on another type, encoding or byte order, a new file following its folder renamed meanwhile and sharing a new one; quota, version caps and the disk floor as results; the budget answering later writes without running them (the write that took the last carrying the note; a step without a write going on once it is used up), writes refused at the commit leaving it unspent (the write that would have taken the last change, refused there, carries no note and leaves `changes_told` false, so the next write takes it and says so, and one after that ends the reply kept), and the note going by what the commit stored, not the count as the step ran (a write that ran as the last change, an earlier one refused, carries none); a last change whose folder was renamed longer meanwhile, named as the call read it, still carrying the note; the change limit's kept end — the measured case (a limit of 3, six writes in one step, then the refused three again) ending after that step with no further request, the turn kept whole (a1–a3 with their versions, the note on a3 alone and the used-up answer on a4–a6, nothing of a4–a6, no answer row, the last tool row `turn_end`, the message not returned), `done` with `content: ""` and the `changes_limit` notice, the buffered 201 with `assistant_message: null` and the notice, `end=changes_limit` logged, and neither `unfinished_turns` nor the startup sweep taking it; a model that answers after the refused writes (or runs a step without one) getting an ordinary `done` with no notice; the write that takes the last change (a limit of 1) ending with the note, pinned whole, its chip line and event those of any stored write and `changes_told` set, so a write in the next step ends the reply kept after two requests with no refusal step before it; a model that heeds the note answering with an ordinary `done` and no failed chip; the kept end marked in its step's own commit (every commit read on a connection of its own: a sweep would take the turn after the first step's, and in no committed state holding the kept step's rows); a Stop at the kept step inside its transaction taking it back, the revert failing too, with `files_pending` and the turn left unmarked for the sweeps, and one after its commit refused, the turn kept; the loop guard tripping on a write past the limit (three identical writes in one step) and the step limit on one both keeping the turn without the tripping step, the previous step's last row marked by the belt's own update, while the guard tripping on a read beside a write, and the step limit on a read, still remove it (no `changes_exhausted` on any terminal); the next send replaying the kept turn (write, write at a limit of 1) as stored — each result byte for byte, the note included, ending on its tool rows, then the new user message — with no sweep notice; the meter (the last step's own trace not subtracted; a flattened kept turn's last step counted on top) and compaction (the seam on its marked last row, the compact route agreeing) taking it as finished; Undo taking it back like any turn (the changed file put back, the created one deleted); a reply without usage writing nothing; a cancel between the blob and the commit leaving nothing; placed blobs released when `run_call` replaced the result; events carrying the file and the kind of version only; the write no-room text; a step whose rows fail after the belt leaving no version; the blob written even for bytes the person has; a deleted file's `change`; another chat's write mid-step |
-| `test_write_undo.py` | Undo and the terminals around writes: Undo taking the files back and saying so; the digest refused once it no longer holds (409 `files_changed`, `stale` checked first); the write lock taken before Undo reads, and 503 `busy` when it can't be had; `…/file-changes` for the running turn, then the last (its `mail` pinned with all five groups); a Stop naming the files; every early end, streamed and buffered, carrying `files` and wording it; a failed revert keeping the reply (`files_pending`) and Undo retrying it, and a Stop landing as a step commits still saying its files are pending; a pre-flight sweep answering `busy` or reporting through `earlier_reply_undone` (streamed and buffered), and every answer after it saying so — a refusal (409 `model_unavailable`, 422 `reasoning_level`, 404 attachment, compaction's 422 `nothing_to_compact`) with `notices` beside its `detail`, a Stop while queued and `conversation_changed` (streamed and buffered) carrying it on the terminal, a buffered 502 too, and a terminal after the stream's notice never repeating it; the owner's chat delete under the lock; the replay stand-in (in later requests and turns, a refused write replaying whole, clipped arguments, `messages/{id}` serving the step row whole), a file written in parts fitting where its whole replay wouldn't, a big write in a fairly full chat written (the step's room counts its stand-in), a failed one charged its whole replay, and one refused for room replaying as "not saved"; a write call flattened without its content, and a chat that lost writes sending its write turns as text; logs carrying no path, argument or content; another user's files and changes out of reach; the change limit as an admin setting; an error body echoing a write's content blanked |
+| `test_write_undo.py` | Undo and the terminals around writes: Undo taking the files back and saying so; the digest refused once it no longer holds (409 `files_changed`, `stale` checked first); the write lock taken before Undo reads, and 503 `busy` when it can't be had; `…/file-changes` for the running turn, then the last (its `mail` pinned with all five groups); a Stop naming the files; every early end, streamed and buffered, carrying `files` and wording it; a failed revert keeping the reply (`files_pending`) and Undo retrying it, and a Stop landing as a step commits still saying its files are pending; a pre-flight sweep answering `busy` or reporting through `earlier_reply_undone` (streamed and buffered), and every answer after it saying so — a refusal (409 `model_unavailable`, 422 `reasoning_level`, 404 attachment, compaction's 422 `nothing_to_compact`) with `notices` beside its `detail`, a Stop while queued and `conversation_changed` (streamed and buffered) carrying it on the terminal, a buffered 502 too, and a terminal after the stream's notice never repeating it; the owner's chat delete under the lock; the replay stand-in (in later turns, each part as sent within its own reply, a refused write replaying whole, clipped arguments, `messages/{id}` serving the step row whole), a file written in parts fitting where its whole replay wouldn't, a big write in a fairly full chat written (the step's room counts its stand-in), a failed one charged its whole replay, and one refused for room replaying as "not saved"; a write call flattened without its content, and a chat that lost writes sending its write turns as text; logs carrying no path, argument or content; another user's files and changes out of reach; the change limit as an admin setting; an error body echoing a write's content blanked |
+| `test_write_replay.py` | an ok write's replay through the real routes and the fake upstream: as sent in the next request of its own reply and as its stand-in in the next two replies; over `WRITE_REPLAY_CAP` the stand-in in its own reply too; a file written in two parts (write, then append) replaying both as sent until the reply ends, then both as stand-ins; a turn under the relayed rule keeping the stand-in within its own reply (control: dropping the guard fails it); a write refused for room still "not saved"; `replays_raw` at the cap's edge, `edit_file` never raw, `replayed_step` at the stand-in; a 32,768-token model with a part-full chat writing a file in ten parts of about 7 KB — more than the room holds raw — saving every part, its later requests falling back to stand-ins and its answer stamped no excess (control: the commit without the fallback refuses parts for room); after a reply that wrote six parts raw, its answer stamped with the excess, the measured count higher by the quarter left on (`WRITE_EXCESS_SHARE`) and, with the whole of it taken off, the meter's context equal within the estimate to a cap-0 twin chat's, and a send sized to fit the stand-ins accepted on a 32k model (control: dropping the subtraction in `_measured_prompt_tokens` fails both) |
+| `test_migration_raw_write_excess.py` | 033 on a populated schema-32 DB: version 33, the column NULL on existing rows; its down back to 32 keeping rows, the schema equal to a fresh 32; up again equal to fresh 33 |
 | `test_mail.py` | the mail module on a tmp_path database (`mail_fixtures`): the transition table — every kind, state and hold it names known, a parse of `bungalow/mail.py` holding every UPDATE that sets `state` (never one that only sets `chain_id`) to a row whose actor is the function making it, every A and B row made by the function it names, and every A and B creation row naming a function that inserts; titles sanitized; every served model family's markers (Gemma 4, Qwen 3, Nemotron, gpt-oss, Muse Glimmer, and the earlier families) neutralized with a joiner and nothing else, a forged Gemma turn broken in a body and a title, ordinary text (HTML, e-mail addresses, bracketed words) untouched, bodies and titles neutralized but the stored text not; the attached-files label in place of "passed these on"; the rendered bytes — a note's label then its fenced body, a row with no mail exactly its content, no body closing its own fence and none left open swallowing the next, a fake label staying inside its fence, a rename after delivery changing no byte; `rendered_tokens` counting conservatively and `select_fitting` the longest leading run; addressing (a leading number, a title ignoring case and width, a messy title as `list_chats` shows it, the sender refused, a title shared with the sender resolving to the other, ambiguous listed, a deleted number, `#0` no chat rather than a deleted one, no match listing the chats, a lone chat, an empty `to`, never another project or owner); the pending insert with its number and snapshots, only inside the step commit and re-checking the recipient, a lone surrogate replaced; landing (released, read, withdrawn when the recipient went); waiting in arrival order, notes, answers and notices but never a request; a claim taking only what still waits here; both take-backs (only `delivered`/`read` returned, nothing found once the start row is gone, only what nothing carried withdrawn); the chat delete's withdrawals; a deleted sender's carried note withdrawn when taken back, never queued; the stranded sweep (sent back, live turns left, a chat's own sweep leaving a lone start row and the chats `running` names — asked after the read — while startup marks a killed start row's mail read and linked, a request held, a recipient-less piece withdrawn, a deleted sender's withdrawn); the sweep of unfinished turns leaving a generating chat's turn and asking again with the write lock held; Don't send (a waiting note of the owner's only); `recent`; the wire shape; `turn_mail` and `sent_from` |
 | `test_mail_routes.py` | the mail routes: recent notes (the sent ones, newest first, each note's state; bounded at 50 with text clipped; the owner's alone; a `view` required, and one neither `recent` nor `waiting` a 422), Don't send (a waiting note dismissed and no chat stamped; 409 `not_waiting`; the owner's alone) and a piece served whole to its owner alone; another user's is the same 404 as a missing one; logs with ids, never a note's text or a title; every scenario ends on the no-stranded-mail invariant |
 | `test_migration_messaging.py` | migration 021, run only as far as 021, against a live-shaped schema-20 database (two users, a project with two chats and a message, another user's project): every row kept, mail numbers starting at 1, the declared columns, keys and indexes; a chat's delete leaving a piece with its snapshots, a message's delete clearing only the carrying link, the project's delete taking its mail; a piece refused another owner's project or a reused number; `foreign_key_check` clean |
 | `test_messaging_tools.py` | the message tools as a runner sees them: the two definitions pinned byte for byte after the writes (their text ASCII), offered with the writes and no other way; their chips and refusal floors; a flattened send naming whom it addressed with its text clipped; the loop guard naming a repeated message or the chat list; `list_chats`'s own no-room words; a blank arguments string running `list_chats` and every bad-JSON error giving that tool's own example; a send's result for each fate (delivered, a request as "Request R7 to chat #2 …" with its "Asked Researcher" chip, the last one, a recipient deleted before the commit), a request's draft sized for the longest number the commit could hand out and never shorter than the stored result; the summary request's mail clause and the plan's room for waiting mail (the longest run a rung can hold, never blocking it); `list_chats` (each chat by number with its model, prompt, tools and whether it can send; a lone chat; how many it left out when the room is short); a note checked and returned for its step to store with no row written; addressing by number, mention or title; every miss saying why and listing the chats; the 64,000 bound and empty text; the per-reply cap and each message once; a message that won't fit its recipient refused with the numbers; a recipient whose model is unavailable still getting the note, and a request to it refused; a reply answering requests refused a note or a request to a chat that asked one (the lowest-numbered of its requests named, markers neutralized), nothing stored and none of the reply's messages taken, while a message to another chat still goes and a reply answering nothing messages the same chat as ever; compose passing `BUNGALOW_MAX_MESSAGES` through; the stored result staying under what the step charged |
 | `test_messaging.py` | notes through the send route and the fake upstream: a note stored `pending` with its step, going when the reply lands and riding the recipient's next user send, labelled and fenced before the text byte for byte and the same bytes on later requests; several notes in arrival order and an empty send passing them on (and needing notes that fit), titling nothing while the first message the user writes titles the chat; a file sent with no text beside a note labelled the user's; what doesn't fit keeping waiting with the notice, never refusing the send; the recipient's window counting what already waits once; the cap and its last-message note; the same message twice "Already sent" and a third time ending the reply (`repeated` `message`); listing the chats a third time ending it worded as that (`repeated` `list_chats`); `wants_reply` stored as a request that rides no ordinary send; a kept end landing its mail in the kept step's commit, and after the steps when the step limit found it; a Stop mid-turn and every early end withdrawing what the reply sent; Undo withdrawing what still waits, naming what was read and checking its digest (409 `mail_changed`); Undo and Stop of a carrying turn putting its notes back; Don't send keeping a note out; a step without usage sending nothing; a chat's delete; a deleted sender's note withdrawn when the turn carrying it is stopped, and on Undo, left out of Undo's `returned`; a recipient deleted before the step commits getting nothing while the reply goes on; the stranded belt at the next pre-flight, and at startup marking a killed notes-only send's mail read so its row never goes out empty; another request's pre-flight never taking a running turn's notes (delivered once) nor taking a running turn back; the send's and Compact's pre-flights registered before their sweep, and ended when it fails; a note dismissed between the pre-flight and the insert not riding; Compact counting waiting mail (and offered when it wouldn't fit) with the mail clause, and never blocked by a note that could never fit; the stream's `tool_result.sent`; `tools_changed` `messaging`; a chat without mail sending exactly what it sent before; logs with ids and counts, never a message, an address or a title; the limit as an admin setting; another user's chats never addressable; every scenario ends on the invariant |
-| `test_mail_requests.py` | requests on a tmp_path database, as the landing and the user's clicks drive them (every state change a scenario makes checked against `TRANSITIONS` by a tracker, every scenario ending on the no-stranded-mail check): a request stored as one and recorded against the sending turn's targets only; `insert_pending` refusing what a call can't send; a note sent asking before requests never answerable; the design's worked cases — a round trip answered by the recipient's first turn, a nested question answered once the sub-answer is carried with it, two chats asking each other ending in four generations, an unrelated message never answering even with everything settled, a sub-answer arriving mid-turn leaving the question waiting, a sub-request sent outside the answer not holding it, a dismissed sub-request or its chat deleted letting the waiting question go on, a sub-request put back by a Stop no longer holding its asker; a recipient deleted while the sending turn runs closing with a notice, both in the turn's chain; Answer together; a late answer as an ordinary answer; the stand-ins and the clip; the answer in the landing commit or not at all; chains at each user action that asked or answered, and `first_words`' fallbacks; the plan's refusals, a required request taken meanwhile ending the turn before any write, what the targets need riding first; an arrived answer or a restated question too long left out, saying so, the rest kept whole, stored `left_out` at the claim and rendering the same; a question whose arrived answer a kill left read pointed at by the next Send now, and every Send now pointing at its question; the reminder stored at the claim (only inside its transaction, never for a question answered meanwhile, withdrawn rather than put back when stranded); Dismiss telling the asker and staying marked; another owner unable to dismiss or carry; deletes of the asked chat and of the asker in every state, an answer from a deleted chat still arriving, the landing withdrawing a target whose asker went unnoticed; the undo cases (the asking turn, a question being answered, the turn that carried and answered, an answer the asker already read, a Send now answer) and a stopped answering turn; every label and failure sentence; notices as labels alone; request and answer bytes from snapshots; the wire of answers and notices (a notice's `about.id` live until that chat is deleted); the project page's and the chat rows' reads, what a reply left waiting and what it answered; an unsent request sized no shorter than its stored self; Answer with a note's rendering; the line under an answering turn sent with nothing typed (each request and whose it is — several, several askers, one taken up earlier with or without what arrived, markers neutralized — and the old line for a turn answering nothing, typed words and files keeping their labels), the fit counting it, and its bytes fixed at the send through a rename, the answer and the asker's delete; answers and notices riding any send; `notify` refusing what it has no words for; a dismissed request staying in view from a given moment |
+| `test_mail_requests.py` | requests on a tmp_path database, as the landing and the user's clicks drive them (every state change a scenario makes checked against `TRANSITIONS` by a tracker, every scenario ending on the no-stranded-mail check): a request stored as one and recorded against the sending turn's targets only; `insert_pending` refusing what a call can't send; a note sent asking before requests never answerable; the design's worked cases — a round trip answered by the recipient's first turn, a nested question answered once the sub-answer is carried with it, two chats asking each other ending in four generations, an unrelated message never answering even with everything settled, a sub-answer arriving mid-turn leaving the question waiting, a sub-request sent outside the answer not holding it, a dismissed sub-request or its chat deleted letting the waiting question go on, a sub-request put back by a Stop no longer holding its asker; a recipient deleted while the sending turn runs closing with a notice, both in the turn's chain; Answer together; a late answer as an ordinary answer; the stand-ins and the clip; the answer in the landing commit or not at all; chains at each user action that asked or answered, and `first_words`' fallbacks; the plan's refusals, a required request taken meanwhile ending the turn before any write, what the targets need riding first; an arrived answer or a restated question too long left out, saying so, the rest kept whole, stored `left_out` at the claim and rendering the same; a question whose arrived answer a kill left read pointed at by the next Send now, and every Send now pointing at its question; the reminder stored at the claim (only inside its transaction, never for a question answered meanwhile, withdrawn rather than put back when stranded); Dismiss telling the asker and staying marked; another owner unable to dismiss or carry; deletes of the asked chat and of the asker in every state, an answer from a deleted chat still arriving, the landing withdrawing a target whose asker went unnoticed; the undo cases (the asking turn, a question being answered, the turn that carried and answered, an answer the asker already read, a Send now answer) and a stopped answering turn; every label and failure sentence; notices as labels alone; request and answer bytes from snapshots; the wire of answers and notices (a notice's `about.id` live until that chat is deleted); the project page's and the chat rows' reads, what a reply left waiting and what it answered; an unsent request sized no shorter than its stored self; Answer with a note's rendering; the line under an answering turn sent with nothing typed (each request and whose it is — several, several askers, one taken up earlier with or without what arrived, markers neutralized — and the old line for a turn answering nothing, typed words and files keeping their labels), the fit counting it, and its bytes fixed at the send through a rename, the answer and the asker's delete; answers and notices riding any send; `notify` refusing what it has no words for; a dismissed request staying in view from a given moment; M19: the sidebar's sum of `waiting_counts` equal to the project page's count in every state, and through a turn carrying answers in (the request stays read, its answers delivered) |
 | `test_answering.py` | questions through the real routes and the fake upstream: a question waiting, answered by the user's click, the answer going back in the landing commit and riding the asker's next send; a message not sent with the question neither carrying nor answering it; Answer with a note… sending the user's words after the question; Answer together; each sent with nothing typed ending with the line asking for the answer; a reply answering a question refused a message to the chat that asked — nothing stored, the model reading the refusal and answering in its next step with no early end — while its note to another chat goes, and a reply answering nothing messaging that chat as ever; a nested question waiting on its sub-question and Send now answering it with a reminder pointing at the question; Send now with nothing arrived — the sub-question returned by an Undo, or every arrived answer Don't-sent — answering with a reminder pointing at the question, and Answer with a note… likewise, a question whose answers arrived counted once on its chat row; an answering reply never reaching the kept end (its writes refused, its own text the answer) and an empty reply's stand-in; a send carrying only requests waiting in its own chat; a question that went before the insert (and a waiting one taken before Send now's insert) stopping the send before any write; what the question needs having to fit (422 `answering: true`), and the real assembly refusing what the estimate let through; an arrived answer too long for the window riding as its label saying so (`left_out`, the `mail_left_out` notice, the next turn reading it the same, Undo putting it back whole with `closing_for` in its question), and the fallback without riding mail keeping it so; a request to a chat whose model is off not sent; Dismiss telling the asker and keeping the question in view until the next message; a stopped answer putting the question back with only the typed text in the draft, and a stopped Send now putting the answers back; Undo of the answering reply taking the waiting answer back, and of the asking turn withdrawing the answer waiting for it; the answerer's Undo after the asker's leaving the question answered; Undo naming a question another chat took up as taken back; deleting the chat asked (its questions in every state, askers told), a question to a chat deleted mid-reply and its notice joining the reply's chain, and the asker; Send now on a question since summarized restating it first (Undo never listing the reminder as going back, and what rode with it going back to the question, or to the next message once the asker has the answer); the summary's requests clause; the waiting view (the owner's, its view named), the chat list's counts and the mail summary; **a history with no mail rendering byte for byte as before messaging** (a fixture of plain, attachment, picture, PDF and reasoning rows through `_history_message` hashed to the sha256 the code before messaging produced, `4d30dde5…`, carried mail or not); a carried request never changing what a row without mail sends; every scenario ending on the no-stranded-mail check |
 | `test_migration_chains.py` | migration 022 against a live-shaped schema-21 database (two users, a project with two chats, a start row, a note and a request between them, another user's project): every row kept with the new columns empty; `mail_chains` and `mail_waits` with their declared columns, keys and indexes; a mail row's delete taking its waits from either side and a chain's delete only clearing its mail's link; the project's delete taking its chains and waits; a chain refused another owner's project; `foreign_key_check` clean |
 | `test_migration_automatic.py` | migration 023 against a live-shaped schema-22 database (two users, a project with two chats — one never updated since creation — a Simple chat, a start row, a request and its chain, another user's project): every row keeps its values; `seen_at` starts at each chat's `updated_at` while `updated_at` stays; `messages.origin`, the chains' budgets, counts, allowance and pause, and `projects.auto_paused` carry their declared types and defaults; no wait-for-me column or draft stamp exists; the checks come back clean |
@@ -10019,7 +10998,8 @@ runs as an asyncio task and the test pokes it through other requests
 | `test_project_boundary.py` | one owner's two projects (Garden, Vault): from Garden, `list_files`, `read_file` (no existence signal), `edit_file`, a write's folders and `list_chats` never reach Vault; `latest_versions`, `make_folders`' parent check and the commit belt (`turnrun._store_write`) each refusing Vault's ids alone; a chat-template marker in a display name, a prompt name, a request's recipient, a chat title and `mail._shown` reaching no tool result raw |
 | `test_endpoint_userinfo.py` | a password in an endpoint URL: masked by the routes (username kept), a rename sending the mask back keeping the stored password, another URL with the mask 422, a new password replacing it; a send's httpx request lines masked; a password holding a raw `@` masked to the authority's last `@`, an `@` past the authority (path, query, fragment) left alone |
 | `test_preview_links.py` | a previewed page's `<a` and `<area` starts renamed (SVG `xlink:href`, an image map), tags that only start alike untouched, the served page with no live link and its text kept |
-| `test_api_docs_paths.py` | `/docs` and `/openapi.json` only: no `/redoc` or `/docs/oauth2-redirect` route, those paths serving the app shell (or 404 without a build) |
+| `test_maintenance.py` | the operator's commands (backup, who may encrypt), the default free-disk floor, settings that are not numbers, the off-volume and unguarded-header warnings, each down script refusing another schema |
+| `test_api_docs_paths.py` | `/openapi.json` only: no `/docs`, `/redoc` or `/docs/oauth2-redirect` route, those paths serving the app shell (or 404 without a build) |
 | `test_automatic_ends.py` | how automatic replies end, through the real routes, the scheduler and the fake upstream: answers that keep failing charged, so the run still pauses at its budget (two generations at a budget of 2, its requests counted); a send pre-empting a started automatic turn before its insert putting the question back uncharged; a Stop whose rollback fails said `pending` (its write a proposal, leaving no file to put back), then given up by the clock sweep and never answered again; a no-tool answer's lone start row taken back by the tick, or at once by a hand answer's own sweep; Undo of an answer that never landed refunding nothing and giving it up; a re-run given up holding only what it took; a Stop before the turn's first step giving up; an unnamed Stop never reaching an automatic reply; `context_overflow` and `images_over_budget` refusals failing the question once; Project Mode off pausing what waits in another project, turning it on starting nothing; every request of an automatic turn in the gate's automatic lane; the epoch moved inside the guarded claim aborting the turn; one owner's projects taken in turn |
 | `test_sendgate_automatic.py` | the gate's automatic lane: never the aged head a person waits behind, never overtaking a person's waiter — queued or arriving — even when it fits; a person waiting only until an automatic send already admitted gives its weight back; fair admission and the head rule among automatic waiters |
 | `test_upstream_idle.py` | `idle_timeout_s`: the tighter of it and the client's (none at `upstream_timeout_s` 0) on that one request, the connect bound kept; without it the client's timeout exactly as before; a gap that runs out is `UpstreamTimeout` |
@@ -10034,6 +11014,7 @@ runs as an asyncio task and the test pokes it through other requests
 | `test_proposals.py` | proposals through the real routes and the fake upstream: a kept write's tool row carrying `proposal` with the step row keeping the call's whole arguments; an identical write again making no second proposal (`proposal_duplicate`), and retried four times never ending the reply on the base arm (kept ends off); an automatic answer retrying one write proposing once and charging one change (base arm); a malformed write no proposal; `GET` against the file as it is now (the current text clipped and said so); applying — a write's version under the reply's turn and tool row, once, a new file's proposal still `new_file` though its row now names the file; an edit against the current text until its `old_text` no longer matches; an append to the current text, and one whose file was renamed or deleted since asking first with `gone` (a file that never existed not); a write over a file changed since asking first, the reply's own applied proposals never a change since, another file renamed onto its path one; only once the reply has landed; the write tools' own rules (path, quota, disk); a missing or foreign proposal 404; Project Mode off 403; the feed told; a busy store 503 `busy`, where Apply all stops too — Apply all going in order, stopping at the first that can't and passing over one already in place, and one applied meanwhile (an append not appended twice); a rewrite whose file was renamed or deleted since asking first (`changed_since` true, `new_file` false, 409 with `gone`), a file that never existed not; a call that can't be read back `bad_arguments` in the GET and the apply; a change that changes nothing or can't apply saying why; the reply's Undo taking applied versions back (an automatic reply's, its folder too) and applying charging an automatic reply nothing beyond its proposal; an applied version never marking the Files tab; the versions saying which were applied (`applied`), a model's own write not; `carried` for a reply carrying the words and `context` for a later one, on the live events too; proposals taking the reply's changes as writes do (the last-change note, `changes_taken`, the kept end) and an automatic reply's sharing its run's; no usage refused, not proposed; calls past the step's most not run; an applied proposal replaying with its version, and a proposed edit's new text replaying as the stand-in, a summary's too; migration 024's table and column; the texts pinned, never "inbox" or "chain", the message cap's and change limit's settled by measurement, and the summary's mail clause as reported speech, the base dropping "without narrating who said what" wherever it is added |
 | `test_migration_files_seen.py` | migration 024 against a live-shaped schema-23 database (two users' projects, a file with an upload and a later model write, a folder above it): every row keeps its values; every project's `files_seen_at` the migration's time in the app's microsecond UTC form, so nothing reads as changed at the deploy; a project made after it never looked at; the checks come back clean |
 | `test_files_seen.py` | the Files tab's marks: a model's write after the last look marked until the next, in the listing (`changed_unseen`) and counted on the project list (`files_changed_unseen`, each project its own); a restore or a rename the person's own; an undone write never marking, the version it went back to deciding; a hidden version never deciding; a folder marked when any file below it is; `PUT …/files-seen` the owner's and never activity, refused while Project Mode is off, telling the owner's feed; `since` listing the marks as of the visit's own stamp; the PUT clearing only what the visit's listing could show (`seen_upto`), one waiting on a step's lock leaving that step's write marked, a null `seen_upto` moving nothing and a future one stopping at now, one that can't have the write lock 503 `busy` with the stamp unmoved; the marks' queries reaching versions through the project (their plans never through `idx_versions_turn`, the projects first); the real path — a reply that writes marking the file, and its Undo clearing it |
+| `test_files_recent.py` | M19, `GET …/files/recent`: newest change first with the folder path; a new version moving a file up and a rename not; a hidden newest version falling back; `limit` 6 by default, 0 and 21 refused; an empty or folders-only project `[]`; another user's project 404 and Project Mode off 403; a reverted write floating up unmarked; `recent` never read as a file id; the row's exact keys |
 | `test_picture_cost.py` | per-model picture counting: `picture_cost` (the measured figure, never below 1024, 1024 unmeasured or without a row); `est_prompt_tokens` and `prompt_size` charging the given cost; a measured 3700 changing the clamp, the meter, the fit check, the loop's room, compaction's plan, a flattened tail, the upload (image and PDF) and the attach, while a measured 270 still counts 1024; the conversation detail serving the counted figure; and every estimator call whose messages carry a picture taking the model's figure (recorded while sends and the detail run, a chat that lost its tools included) |
 | `test_limits.py` | M8.7: `GET`/`PUT /api/admin/settings` — env defaults without a row, an override and its `source`, null clearing it, the bounds and strict ints (422), an unknown key (422), non-admin 403 and 401; an out-of-bounds row on file ignored; a lowered page cap refusing the next PDF and a lowered byte cap the next upload, no restart; M8.8: the report's shape with `memory`, a downsized container clamping a saved 100 to 64 with the row kept and restored on upsizing, a PUT above the ceiling 422 naming it, an env default clamped, the upload route honouring the clamp; M8.10: `send_budget_bytes`/`max_image_bytes` in the report, the envelope arithmetic (`fixed_envelope`, `send_budget` at 4 GiB and at a 256 MB cap, the floor at 1 GiB, `envelope_fits` at 2 GiB and not at a 128 MB cap), the startup warning's exact wording and numbers below the envelope, the INFO budget line and the upload cap primed at startup; M9.2a: the exact report pins with the three file-store keys and `storage` (taken after the startup sweep, `cache_swept_at` the cache's `cache_measured_at`), those keys saved at their hard caps unclamped whatever the memory (ceiling = hard cap), a one-key PUT leaving the other four alone, their bounds 422, `ceiling_of`, `storage` app-wide, `cache_swept_at` null before a sweep, following the floor and counting uploads in flight; an environment `min_free_disk_mb=0` raised to 4096 and `project_file_max_mb=200000` lowered to 102400, both `clamped`, each logged once (`_clamp_logged` reset first); `max_file_changes` among the keys (default 32), `max_messages` (default 8), `hop_budget` (default 10, 1–100) and `auto_cap` (default 1, 0–8: -1 and 9 refused; an environment 0 in force as given, unclamped and unlogged, and 0 saved) |
 | `test_memory.py` | `memory.limit_bytes` against fixture files (v2 number, v2 `max` → a quarter of the host, v1 number, v1's near-2^63 no-limit, nothing readable → the assumed 2 GiB) and `limits.ceilings` at 1/2/4/16 GiB with the floors and hard caps |
@@ -10041,20 +11022,29 @@ runs as an asyncio task and the test pokes it through other requests
 | `test_attachments.py` | pure helpers (`uid_segment`, `estimate_tokens`, `inline_text_block` fence escalation, `sanitize_filename`, `content_disposition`, `stored_file` root guard), migration 004's `attachments` schema, the sniff/transcode matrix and `IMAGE_FORMATS` allowlist (EPS never reaches Pillow's plugin), typed 415 messages, 413 at `max_upload_mb` and `MAX_IMAGE_PIXELS`, `TRANSCODE_CONCURRENCY == 2` with one decode per user, the compose `mem_limit` covering the decode envelope, client abort as a quiet 400, GET isolation, the janitor (`sweep_orphans`, `run_janitor`, `SWEEP_WIND_DOWN_S`), the two CSRF gates, logs without filename or content; M9.2a: the byte-less guards (`stored_file(None)` a `ValueError`, `delete_files` skipping it; a row referencing a version served by the GET and sent from its version, the note once its blob is gone), the column set with `copy_dim`, eight keys on every attachment (`project` null on uploads), `sweep_orphans` releasing a hidden version in the same transaction, chat delete releasing versions |
 | `test_pdf.py` | M8.6: a PDF upload → the document row plus one image row per page (order, `source_id`, PNG at `max_image_dim`, the original downloadable as `attachment`); refusals storing nothing (no vision 422, a password 415, unrenderable 415, the page cap 413, a hung or dead worker via a stand-in `worker_argv`); the token gate charging pages as images; a send naming the document and linking its pages as `image_url` parts with the PDF never sent; the detail rows; Undo returning the document with its pages and a re-send re-linking them; the janitor; a 200000 pt page box rendering at the cap; the worker stand-ins taking the optional mode argument. Fixtures: `pdf_fixtures.py` hand-builds the PDFs, the encrypted one with a real RC4 standard-security handler |
 | `test_auth.py` | header identity (blank uid 401, substring groups never match; the exact `/api/me` body, `modes` included — on under the `app` fixture, off on the apps the suite builds itself), `admin_group=""` failing closed, `admin_users` fallback, single-user mode ignoring headers, lazy `users` upsert only on accepted requests, the proxy secret checked before identity (`missing proxy secret` / `proxy secret mismatch`, whole-value compare, configurable header), the CSRF middleware (cross-site mutation 403, non-JSON mutation 415, cross-site GET passes) |
-| `test_availability.py` | `classify_listing_failure` and `INCONCLUSIVE_REASONS`, the tri-state `MATRIX` through `…/availability` and `/api/models` (one probe per endpoint, `PROBE_TIMEOUT_S` patched to `FAST_PROBE_S`), `model_disabled` skipping the probe, an inconclusive listing nulling only its own endpoint, the pre-send 409 refusing on `False` alone; the picker's display name, `vision`, `tools`, `tool_pictures` (as offered: never without vision or tools), `tool_writes` (as offered: never without tools or the endpoint's usage) and `picture_tokens` (the counted figure, never below 1024) from the settings row |
+| `test_availability.py` | `classify_listing_failure` and `INCONCLUSIVE_REASONS`, the tri-state `MATRIX` through `…/availability` and `/api/models` (one probe per endpoint, `PROBE_TIMEOUT_S` patched to `FAST_PROBE_S`), `model_disabled` skipping the probe, an inconclusive listing nulling only its own endpoint, the pre-send 409 refusing on `False` alone; M14: read resets and protocol errors inconclusive, an empty listing definitive with nothing in flight and `listed_nothing` while another person's generation, a wizard run or a probe is open on the endpoint (not on another endpoint), the tail after it ends and past it, a non-empty listing NOT ending the tail, a send going out on `listed_nothing` (control: refused with nothing in flight), the admin endpoint page reporting the raw listing; the picker's display name, `vision`, `tools`, `tool_pictures` (as offered: never without vision or tools), `tool_writes` (as offered: never without tools or the endpoint's usage) and `picture_tokens` (the counted figure, never below 1024) from the settings row |
 | `test_body_cap.py` | `BodyCapMiddleware`: declared oversize 413 before a byte is read, a lying `Content-Length` meeting the counter, the exact boundary, the upload route keeping its own cap, `BODY_TOO_LARGE_DETAIL` with `API_CACHE_CONTROL` and the security headers; M9.2a: the skip only for a real upload (`upload_kind`: the route, its own type and the upload header) — JSON at the attachment route capped like any body, a stream upload larger than the cap accepted |
 | `test_cancel.py` | `POST …/cancel`: mid-stream 200 `{cancelled}` with the `cancelled` terminal and the draft written back, the buffered send settling as `{cancelled, draft}`, 409 `nothing_to_cancel` when idle or past `begin_persist`, a cancel racing an error rollback refused with the error terminal landing, a cancel parked in `connect()` still emitting the terminal, the rollback prepended to a draft another device saved, owner-scoped 404; M8.9: a cancel before the task connects still writes the draft; a stop during the send's pre-flight (the probe parked) answered 200, the send answering cancelled on both paths with nothing started or persisted and the message in the draft; the answer carrying the sent text, never the stale autosave merged in; a failed pre-flight leaving no mark for a later cancel; a stop at a settling reply refused, never reaching another device's pre-flight; the pre-flight stop leaving the sent text in the stored draft; the draft another tab saved before a send that is stopped (streamed and buffered, in the pre-flight, while connecting) or fails (streamed and buffered): the terminal's `draft` is the merged one stored, "go\ngoing on…", never the bare sent text; `_return_to_draft` merging only after a persisted row, its `Returned.draft` the stored draft (a never-persisted row, or no id, overwrites a stored prefix of the text — whitespace aside — but still merges a different draft; empty content leaves it) |
 | `test_sendgate.py` | M8.9/M8.10: the gate (pass-through under the budget with the envelope arithmetic, zero weight never counting, a fitting waiter passing a heavier head until the head has aged past `HEAD_PRIORITY_AFTER_S`, heavier-than-budget raising `OverBudget` with nothing admitted, cancel while queued holding nothing, the budget following the memory limit AND the upload cap in force — the ceiling when unknown —, a double release floored at zero, a cancelled head never blocking the waiters behind it) and through the routes (a send weighed by its image rows, the weight released once the response is open — a parked stream holds nothing, and the finally logs no over-release —, an admin read or PUT of the upload cap moving the gate's budget through the routes, a held gate queuing a send with the `queued` notice before any reply event and never persisting it, no notice for a short wait, a cancel while queued persisting nothing but writing the draft, compaction taking the gate, a send over the budget refused 422 with the numbers and nothing persisted while the detail carries `image_bytes`/`max_image_bytes`, compaction over the budget sending the images as notes with no image parts and weight zero) |
 | `test_compaction.py` | `new_cutoff` / `cutoff_for` / `split_at_cutoff` / `system_content` / `plan` as pure rules, `POST …/compact` (202 then the `compacted` event, 422 `nothing_to_compact` and `context_overflow` with nothing transmitted, 409 `model_unavailable` / `already_generating`), the summarization request at the row's lowest level with the plan's budget and the real attachments, ONE system message carrying `SUMMARY_BLOCK_HEADER`, traces replayed on a `resend_reasoning` row, all-or-nothing writes (empty, `length`, error, cancel), the detail's `context` (usage vs estimate, `reserved = cap + CLAMP_MARGIN_TOKENS`) and `compact` objects, the gate reckoning from the measured count; a stop during the compaction's pre-flight answering `{cancelled: true}` with no summary and no upstream call |
 | `test_config.py` | `EMPTY_MEANS_DEFAULT`: an env variable present but empty reads as its default (the three file-store variables included), with a real-value control, and identity still resolves under each empty header setting; every `BUNGALOW_*` variable `config.py` reads passed through by `compose.yml` (`NOT_IN_COMPOSE` lists deliberate absences — none); the `logging` block's rotation |
 | `test_contextprobe.py` | the contract constants (no timeout of its own), `make_needle`, `build_prompt`, `Search` (halve from 2^20, then climb: rejections narrow for free, the next processed reply ends it, `CLIMB_MAX_STEPS`, the 1/64 resolution), `measure_context` against the fake's window knobs (source `usage` / `estimate`, `truncated` in the descent and in the climb, a fading recall proposing the recall-safe size, `timed out`, `error`), cancel mid-prefill closing the request and keeping an earlier acceptance, the `on_step` sequence, a 700 s-per-probe clock completing, reasoning off and the cap name on each probe, no prompt text in the result or the logs; the routes: 202 + the landing, the GET's live `progress`, the cancel route (202, 404 `not_running`, 415 without JSON), 409 in both directions against the wizard, 404/422/403, a landed result on upstream misbehaviour |
-| `test_conversations.py` | the migrated schema column by column at `user_version == 25` (the tool columns, `tool_pictures`, `picture_tokens`, `messages.chain_id`, `seen_at` and `origin` included; 020's are `test_migration_tool_writes.py`'s, 021's `test_migration_messaging.py`'s, 022's `test_migration_chains.py`'s, 023's `test_migration_automatic.py`'s, 024's `test_migration_files_seen.py`'s, 025's `test_migration_finish_reason.py`'s; a fresh schema holds `mail`, `mail_chains` and `mail_waits`), struct defaults on bare rows, migration idempotence and the two-process race, CRUD, `TITLE_MAX_CHARS`, the 60-char auto-title, a typed title at creation (trimmed, bounded, surviving the first reply; blank means automatic; typed as the placeholder text and never auto-titled), a rename marking the title typed, send happy path, the failure wire (`upstream_rejected` + `code`, `upstream_timeout` vs `upstream_unreachable`, no upstream body relayed), rollback on any exception, the system-prompt snapshot (leading `system` message, immutable, counted by the fit check), `reasoning_level` per shape with 422 naming the levels, the detail's effective level and stale flag, replay under `resend_reasoning` and its fit cost |
-| `test_drafts.py` | `PUT …/draft` round trip, `""`/null clearing, `DRAFT_MAX_CHARS`, `composer_prefs` `{reasoning_level?, streaming}` riding the same PUT and surviving draft-only saves, strict validation, owner scoping, a failed send writing the draft and a successful one clearing it — only its own (NULL, or a prefix of the text): another device's longer draft stays |
+| `test_conversations.py` | the migrated schema column by column at `user_version == 33` (the tool columns, `tool_pictures`, `picture_tokens`, `messages.chain_id`, `seen_at` and `origin` included; 020's are `test_migration_tool_writes.py`'s, 021's `test_migration_messaging.py`'s, 022's `test_migration_chains.py`'s, 023's `test_migration_automatic.py`'s, 024's `test_migration_files_seen.py`'s, 025's `test_migration_finish_reason.py`'s; a fresh schema holds `mail`, `mail_chains` and `mail_waits`), struct defaults on bare rows, migration idempotence and the two-process race, CRUD, `TITLE_MAX_CHARS`, the 60-char auto-title, a typed title at creation (trimmed, bounded, surviving the first reply; blank means automatic; typed as the placeholder text and never auto-titled), a rename marking the title typed, send happy path, the failure wire (`upstream_rejected` + `code`, `upstream_timeout` vs `upstream_unreachable`, no upstream body relayed), rollback on any exception, the system-prompt snapshot (leading `system` message, immutable, counted by the fit check), `reasoning_level` per shape with 422 naming the levels, the detail's effective level and stale flag, replay under `resend_reasoning` and its fit cost |
+| `test_drafts.py` | `PUT …/draft` round trip, `""`/null clearing, `DRAFT_MAX_CHARS`, `composer_prefs` `{reasoning_level?, streaming}` riding the same PUT and surviving draft-only saves, strict validation, owner scoping, a failed send writing the draft and a successful one clearing it — only its own (NULL, or a prefix of the text): another device's longer draft stays; `seen`: a draft saved elsewhere answered 409 and never written over, one written between the look and the save, `GET …/draft` |
+| `test_crafted_input.py` | input made to be slow or large, each against a time or memory bound: tag-like names, runs of combining marks, names, addresses and passwords, JPEG scans (and data behind or inside an ordinary JPEG), TIFF tiles, uploads held until stored |
+| `test_send_outcomes.py` | the state of a send by its id, its repeat refused, a new chat's first message as its draft, a stopped turn's uploads handed back |
 | `test_draft_seen.py` | the send's compare-and-clear through the real routes, with the client's sequences (no save before the send): an autosave edited before Send cleared by `draft_seen`, a stopped or failed such send back as the sent text alone, another device's draft kept; a crash-left turn's swept text on top of the autosave: a failed send leaving `next\nhalf` (never the text twice), a tail named by `draft_seen` stripped, another device's tail kept; `turns.unclaimed_draft`'s rule; `draft_seen` bounded like a draft |
 | `test_isolation.py` | FKs on per connection, uid-keyed rows, every conversation route 404 for another user with zero upstream calls, lists never leak, admin group grants no read path; M9.2a: uploads into another user's project or folder 404, the same bytes from two users making two blobs, and every file-store route (37 attempts, `GET …/folders`, the five M9.4 routes and Alice's ids under Bob's own project and file included) 404 with nothing of Alice's changed, her ids sent to Bob's own move, delete-summary and delete all `gone`, and Bob's own folder list and `files/check` seeing only his own entries; one user's ids held to their own file and project (27 attempts, two attaches among them — a file's version under another file of hers, an entry of project P under project Q, an `older_than` from another file — plus an upload into P's folder through Q, all 404, and P's ids `gone` in Q's batch routes, each project's folder list only its own, with both projects, the blobs and the cache unchanged); attaching never crosses users: Bob attaches nothing of Alice's (her project, file or version, or his own file to her chat), nothing is written or rendered, and the row she attached is his 404 and her 200 |
 | `test_lifecycle.py` | DELETE mid-generation winds the task down (204, `cancelled` terminal, no orphan rows), waits out a settling persist, `conversation_gone` when the delete lands inside the pre-flight probe, lifespan shutdown draining to `conversations.draft`, and under a real `uvicorn.Server` SIGTERM (`should_exit`) reaching the drain only with `timeout_graceful_shutdown` |
 | `test_undo.py` | `POST …/undo`: after a reply, an empty reply, a user row alone; the draft merge (newest first, a newer typed draft prepended to, an attachment-only message leaving it alone); attachments unlinked not deleted, returned in the upload shape with `created_at` re-stamped, re-linked by the next send; 409 while a generation holds the conversation; 422 on empty and behind the seam (cutoff on the reply AND on the user message; an earlier cutoff allowed); 409 `stale` on ids that are no longer the latest; the title reset when the conversation empties, and a typed or renamed title kept; a send that passed its check before an Undo refusing to insert (`conversation_changed`, the returned draft intact); owner scoping, the CSRF content type |
-| `test_runs_persist.py` | a full run landing at `user_version` 24; migration 009's `context_probes` (unique per endpoint+model, cascade), the probe result persisted (the 202 start, then polled to its landing) and re-served by `GET …/measure-context` with `progress` while running, the in-flight slot released only after the store, the detail's per-row `runs`, the wizard progress GET carrying the stored `run` |
+| `test_regenerate.py`, `test_regenerate_mail.py`, `test_regenerate_automatic.py`, `test_regenerate_encrypted.py` | `POST …/regenerate` (M20): the same text, upload and level sent again as a new turn with the prefix draft kept (control: claiming it fails); a level no longer offered at the default; `stale` (an older turn, a wrong user id) and a model definitely down changing nothing; a fit refusal after the take-back returning the text merged above the draft with the upload's chip and the notice (control: no draft write); an Undo during the re-send's probe storing the text (`conversation_changed`); the title reset and re-set, a typed title kept; owner scoping; an upstream failure; a Stop in the re-send's pre-flight (text to the draft) and one before the take-back (`kept`); `behind_summary`; a file-changing reply taken back first, `files_changed` refusing, the later change kept and named in the notice; `attachment_gone` leaving the upload linked; an empty reply regenerated, a user row alone and a fork's copied turn `not_regenerable`; with mail: a request answered again (the old answer withdrawn), an answer already read with no text `not_regenerable`, carried notes riding the new turn; an automatic turn refused with the scheduler running; locked refused, unlocked sealed, a failure's draft sealed; an unexpected error after the take-back (with the write lock held once) and a request cancelled there both keeping the text; another generation started during the probe refusing with the reply still there; a buffered request cancelled while the new reply runs leaving the draft alone. Controls: each of R-1, R-2, S-3, S-4, N-2, the stored `conversation_changed` text, R-4, the re-carry, the held check, the error and cancel handlers, the lock retry and the shield removed, and `_answer` moved back inside the handler, fails its test |
+| `test_runs_persist.py` | a full run landing at `user_version` 33; migration 009's `context_probes` (unique per endpoint+model, cascade), the probe result persisted (the 202 start, then polled to its landing) and re-served by `GET …/measure-context` with `progress` while running, the in-flight slot released only after the store, the detail's per-row `runs`, the wizard progress GET carrying the stored `run` |
+| `test_crypto.py`, `test_codec.py`, `test_keyring.py`, `test_blobcrypt.py` | encrypted projects' primitives: the key derivation and wrapping, sealed values and `codec.Row`, the keyring's leases and expiry, the file chunk format against the golden vectors in `tests/golden/` (`file-*.bkf`, `file-key.hex`) |
+| `test_allowed_hosts.py` | which Host names are answered, in both modes, and the single-user name's off words |
+| `test_encrypted_unlocks.py` | guesses sent together, the per-user queue, unlocks racing a password change, what refreshes the idle clock, titles without the key, work that outlives the project |
+| `test_encrypted_restart.py` | a kill beside a locked encrypted project: its question comes back at the unlock, and the other projects' sweep and proposals rule hold |
+| `test_encrypted_projects.py`, `test_encrypted_files.py`, `test_encrypted_mail.py`, `test_encrypted_turns.py`, `test_encrypted_streams.py`, `test_encrypted_routes.py`, `test_chain_work.py` | encrypted projects end to end: create, unlock, lock and password change; files, previews, attachments and tools sealed on disk; mail and the chain key that lets automatic replies run; Undo; streams only to an unlocked browser; a locked project answering 423, never a 500 |
+| `test_encrypted_schema.py`, `test_encrypted_files_schema.py`, `test_encrypted_mail_schema.py`, `test_encrypted_sql.py`, `test_encrypted_canary.py` | the sealing triggers of migrations 029–031, no SQL computing on a sealed column, and a canary per sealed field searched for in the database and on disk |
 | `test_migration_reasoning_config.py` / `test_migration_usage_compaction.py` (007) / `test_migration_one_output_cap.py` (008) | each migration against a fixture DB at the prior version: 006's on/off-pair classification into presets with a proposal-less `wizard_runs` row and `composer_prefs` rewritten per shape; 007 additive and NULL with the seam FK `SET NULL`; 008 collapsing the two caps into one bounded to half the window, `messages.long_response` kept |
 | `test_migration_title_origin.py` | 013 against a v12 fixture (the runner then goes to the latest): `title_origin` backfilled per row (placeholder, auto-titled, auto-titled at the 60-char cut, renamed, renamed while empty, attachment-only first message titled from its first filename and one renamed), titles untouched, the CHECK refusing other values |
 | `test_migration_pdf_pages.py` | 011 against a v10 fixture with rows: the `attachments` rebuild keeps every row and link, `kind` admits `document`, `source_id`/`page` arrive NULL, the indexes and the self-referencing `ON DELETE SET NULL` survive the rename |
@@ -10072,7 +11062,7 @@ runs as an asyncio task and the test pokes it through other requests
 | `test_security_headers.py` | the literal CSP and companion headers on API, error, CSRF and SPA responses, `Cache-Control` `no-cache` for stable names vs `immutable` for hashed assets, `private, no-store` on every API body; M9.2a, the CSRF rules for the upload routes and the `upload_route`/`upload_kind` matchers: octet-stream refused outside the stream route, JSON and multipart at the stream route 415, the stream route without the upload header 403; the lone-surrogate guard — 422 `bad_character` with the security headers for a surrogate in any JSON field or key (a folder's `on_conflict` and `parent_id`, `files/check`'s `dir`, an over-long project name, a prompt body, raw `ED A0 80` bytes) and in a path value, a surrogate pair accepted, an octet-stream upload never read by it, a disconnected client ignored |
 | `test_settings.py` | `/api/settings`: `DEFAULT_SETTINGS` without a row, upsert, strict four-key validation and the id pattern on `color_scheme`/`font`/`text_size`, per-user rows |
 | `test_streamhub.py` | `Generation` replay-then-follow, `StreamHub` one-per-conversation, detached generations surviving subscriber disconnect, crashes as `internal`, the cancel contract (`begin_persist` / `settle` refusals, external cancel ≠ hub cancel, a cancel during a contended `finish()`), `wind_down` and `drain`; a cancel before the task first runs settling (`cancelled`, deregistered, the slot free) instead of wedging |
-| `test_streaming_routes.py` | the SSE relay end to end (`sse_events` asserts `event:` matches `type`), disconnect persistence, reattach replay, 409 `already_generating` with zero upstream calls, mid-stream error events incl. `code`, a rename surviving completion, message-row snapshots, reasoning stripped without `resend_reasoning`, `stream=false` sharing the in-flight machinery, always-stream upstream, a non-streaming endpoint failing loudly, `generating_since` |
+| `test_streaming_routes.py` | the SSE relay end to end (`sse_events` asserts `event:` matches `type`), disconnect persistence, reattach replay, frame ids and a reattach resuming after the one it names (another generation, an index never buffered or a malformed id replaying from 0), 409 `already_generating` with zero upstream calls, mid-stream error events incl. `code`, a rename surviving completion, message-row snapshots, reasoning stripped without `resend_reasoning`, `stream=false` sharing the in-flight machinery, always-stream upstream, a non-streaming endpoint failing loudly, `generating_since` |
 | `test_upstream.py` | `list_models` / `chat_completion` / `chat_completion_stream` / `probe_stream` with a `MockTransport` client: bearer header, cap param naming, clamp math incl. content parts, `PROBE_TIMEOUT_S` per request, the `upstream_timeout_s` contract (0 = no read timeout, `CONNECT_TIMEOUT_S` kept), error mapping with the `connect` flag, `UpstreamRejected.code` as a token (a trailing newline refused), a context refusal known by `error.code`/`error.type` alone, never the wording, usage capture and its degradations, `DETAIL_MAX_CHARS` scrubbing (echoed prompt or api_key drops the detail), `est_prompt_tokens`, `prompt_size`, `extra_body`; M8.10: the body streamed in pieces under an explicit Content-Length (no chunked transfer) decoding to exactly the `json=` shape on both the streamed and the plain call, `_BodyStream` chunking a three-part non-ASCII message part by part with `length` the joined bytes and the messages dropped behind the last chunk, `_SSEChunks` dropping the scrub shape once the status is in (kept for an error), the streamed path scrubbing an echoed text part; on all three paths an echoed tool argument (raw, escaped once and twice, a leaf alone), a tool result and a replayed trace blanked, each beside an unrelated body still relayed, 2,000-deep replayed arguments still giving an `UpstreamRejected`, and `_scrub_shape` keeping the replayed arguments only |
 | `test_wizard.py` | `run_wizard`'s nine `STEP_IDS` against the scripted policies: the ordered classification rules 1–5 and `classify_matrix`, the double-cap retry, `replay_verdict` on the recorded series, cap-name and usage `endpoint_flags`, reachability fail vs inconclusive, per-request timeout, no model output or key in the report, and the route (persisted run, report-only runs keeping `proposed`, the badge, progress polling, 404/403, never 500); the tools step: a model that calls and answers passing, the levels from the proposal (plain without a shape), each outcome proposing as its table row says (18 cases — a 500 after an accepted control refused, a 429 (with or without `router_busy`), a 502/503/504 or a router code unmeasured and carried), an unmeasured step carrying the row's value, a hung request, a refusal whose control failed too proving nothing, a warm-only refusal after a cold pass flaky and carried, the control before each level, no usage reported (and a control that carried usage counting), and a refusal of leg B echoing the argument kept out of the report with the code word; the picture step: a model that sees pictures in a tool result passing with its cost per picture recorded (portrait pages and the last round's square), a cost under the estimate recorded as the estimate, the largest cost across levels and shapes the one recorded, every level required and the order part of seeing, a blind model naming colours it wasn't shown failing, a control answering in colours a guess and an honest hedge not, each outcome proposing as its table says (a refusal after an accepted control, gateways and router codes carried, a cut answer retried, no usage inconclusive without a usage clause), a refusal after the same request saw flaky and a two-picture request always refused a refusal, a refusal whose control failed proving nothing and a control that failed alone leaving the cost unmeasured and saying so, a hung request unmeasured, the step running only when vision and tools passed (skipped measured or carried; a measured miss deciding over the other unmeasured), a gateway at the vision step leaving both unmeasured, pictures at the copy size in force, and the route measuring at the app's copy size with the proposal saving; `names_in_order`, `guesses`, the page pictures and `classify_pictures` as units |
 
@@ -10080,16 +11070,22 @@ runs as an asyncio task and the test pokes it through other requests
 
 | file | what it pins |
 |---|---|
-| `App.test.ts` | the shell mounted whole against a scripted `./lib/api` with `Settings`/`Admin`/`AdminDisk`/`AdminEndpoint`/`ProjectsHome`/`ProjectPage` stubbed: the window file-drop guard, `open()` on the active id keeping `pendingSend`/`pendingAttachments`/`pendingReasoningLevel`, every route on a cold load, admin routes refused for non-admins, the panel riding the URL, popstate, focus after navigation, the desktop sidebar hidden and shown (focus Hide → Show → Hide, Show only while hidden and without `aria-expanded`, the first render from the hint, a hide before the scoped read lands, uid-scoped persistence) and the drawer's Show and Hide (the backdrop too, focus back on Show, Show while open refocusing Hide), focus left in a sidebar a resize takes away moved to Show, the header rename; the trail: Settings › Admin and Settings › Admin › the endpoint's name (only the open endpoint's report counts), Projects on a project's page (a file open too, the name still renamable), Projects › *project* on its new-chat page and in its chats, none on a Simple chat; Project Mode: no switcher without it and one for an owner outside the group, a pick and the logo going to the mode's home, Settings (and a reload onto it) keeping the mode while a mode's page overrides the remembered one, `/p/<id>` (the page handed its chats, the project rename, back to `/p`), a deep link to a project chat through `meta` (its trail links to the project), an unknown id still not found, New project from the sidebar and from the home, deletes (from the page → `/p` with focus on the top bar; after leaving → left alone; while in one of its chats → `/p`; the open project chat → its project), a project gone elsewhere, a failed chats load keeping the rows, a slow lookup for a chat since left, the cap's refusal in the server's words, `/p/<id>/new` (titled New chat under its project); a cold `/p` saying nothing until identity and the list land (one list GET), a failed list said and retried on the next arrival, a deleted project chat refreshing its card's count, one Back leaving the home after a delete opened from it, the last project of a user who may not create more (list loaded or not) landing on `/`, `/p` redirected for such a user (an owner outside the group kept; a failed list keeps them on `/p`, saying so), the mode saved on every navigation, focus after a pick (the switcher on the same route, the top bar otherwise, Show when a pick in the drawer stays put), each arrival on `/p` refetching, an older list answer never overwriting a newer one, an answer that raced a create asked again, a project the list lacks joining it from its page's GET, no dud Back after an owner outside the group deletes their last project (nor a refetch of its chats), a page's GET never overwriting a held row nor adding one once left, a home loaded as `/p/` still stepped back to, a failed older list answer not reported while a newer one is out, a rename made on another device reaching the header through the page's GET, a chats GET out across a delete not bringing the chats back, deleting the open chat from the drawer focusing the top bar, the mode menu closing (and freeing Escape) when the sidebar collapses under it, closing the drawer leaving focus alone outside it, widening dropping the drawer and its backdrop; M9.2a: a file push not remounting the page nor moving focus, Back and replace reaching the `file` prop, a cold load of a file URL, `history.state.folder` surviving Back from a chat with `{from}` kept, a project deleted with a file open still leaving one Back to where the home came from; Project Mode turned off by an admin (every `me` mock carries `modes`, and the mocked project routes refuse and call the captured `onProjectModeOff` listener as the real hook does): no mode menu, the sidebar in Simple Mode and no project list or chats fetched; `/p`, a project's page, a file URL and `/p/<id>/new` the off page with its h1, text and link, no trail and the URL kept; `/p` staying the off page for an owner outside the group; a deep link to a project chat whose `meta` is refused the off page, never Not found (Go to Simple Mode then reaching a Simple chat); a refused send in an open project chat turning the page, focus moving from the composer to the top bar; becoming visible re-reading identity, back on bringing the page back and fetching the list and the chats again; a re-read answered after a refusal it did not see keeping the mode off; a refusal before identity lands winning over its answer, the boot then asking for no list; admins' "Turn it back on in Admin" link; the switch's `onmodes` turning the shell off at once and back on with the list refetched, the same state again asking nothing. (The block runs before the suite that resets the module graph: the page stubs must share App's Svelte runtime.); while Project Mode is off: the page turning back from the off page focusing the top bar, and a project chat's delete refused raising no alert; `/admin/disk` the Disk page under Settings › Admin, handed `me`, reached from Admin and left by its crumb, and replaced by `/` for a non-admin on a cold load and in-app; the project's chat list handed to a project chat and to its new-chat page for the `@` picker, with a refresh that reloads it; questions between chats: a project chat's delete asking with what it does to messages between chats (read just then), the plain question when nothing is named and no summary asked for a Simple chat, a summary that can't be read still asking and saying so, one question for a second click, no question or delete when Project Mode went off meanwhile; Open and answer opening the chat, which answers once (Back and Forward never answer again); a project's page reached back from one of its chats reading its chats (and counts) again; a `files` event re-reading the projects for the cards' counts on the Projects home and wherever the sidebar's cards show, never elsewhere, one that came while a project was open read when they show next |
-| `lib/ChatView.test.ts` | a draft refused as Project Mode off kept in this browser (no other refusal keeps anything) and put back on the next open — above a draft typed elsewhere, left alone when that already holds it — then forgotten; a load refused that way showing no error; terminal resync (`cancelled`/`error` refetch like `done`), the two-chunk streaming-OFF reveal and its stickiness, the truncation footer, attachments in transcript and send path with rollback stubs, per-turn notices, the system-prompt viewer leaving `scrollTop` alone, copy buttons, day separators, tap-to-reveal, the reasoning level (seed, stale notice, 422 refetch), the availability banner with Retry and the 30 s poll, the context meter, the compaction ladder confirms, the `context_overflow` notice; M8.10: the `images_over_budget` 422 as the same notice with Compact, the standing notice on arrival, hidden while a reply generates; Stop: the confirm (declined sends nothing; the reply and compaction questions), "Stopping…", the terminal wording the outcome in both orders against a 409 (`done` → finished-before-stop, `compacted` without an Undo hint, Streaming off via the buffered result), an outcome queued behind the dialog worded with no POST, a refusal queued behind it reported as itself, a missed terminal judged by the rows (a landed reply, an attachment-only rollback) and by the summary (a stopped and a finished compaction), the flags ending with their generation (a send, a compaction), a Stop that fails on the network re-arming with its notice (the reply's end not called a stop), an uncertain stop whose terminal was missed worded from what landed, a 409 before any event re-arming so a second press goes out, a 502 re-arming like a lost request, a too-early refusal corrected by a landed reply (finished wording) and cleared by an error, a landed stop followed by a dropped send reported as a stop, the stop flags ending with their reply (a later missed terminal and a later early refusal), a compaction's own lost-stop wording, Streaming off via the buffered result, a compaction Stop refused before its POST answered re-arming (then the finished wording) and one refused after it keeping Stopping…, a compaction found running on load counted as registered, our refused Stop not following us into another device's reply after an already_generating attach, an already_generating refusal queued behind the dialog voiding the Stop with no cancel request (a send, a compaction), either attach counting as registered, and a compaction's too-early notice cleared by its failure and by an error terminal, a cancel answer arriving after its generation leaving the next alone, a refused Stop followed by a dropped send reported as a send failure, and a compaction stopped in its pre-flight (`{cancelled: true}`, no stream followed); a project chat's composer given its project; the kept draft's `{text, files}` form (the plain form still read) and its one-time notice naming the files; leaving a project chat with chips and nothing to save asking `meta` (a refusal keeps the text and names; a Simple chat, or a project chat without chips, asks nothing); a send refused as Project Mode off kept even when the page unmounted first; a compaction's notices outlasting it; "Open in Files" calling `onnavigate` from a sent message and the pending bubble; a successful Undo moving focus to the composer (Simple and project chats); a send's `draft_seen` (the last save, not the text sent, streamed and buffered; a PUT on its way waited for and named, a failed one not, and nothing PUT after the reply once it lands); a message back after a Stop or an error judged by whole lines ("go" put above "going on…", left when a line of its own) |
+| `App.test.ts` | the shell mounted whole against a scripted `./lib/api` with `Settings`/`Admin`/`AdminDisk`/`AdminEndpoint`/`ProjectsHome`/`NewProjectPage`/`ProjectPage` stubbed: the window file-drop guard, `open()` on the active id keeping `pendingSend`/`pendingAttachments`/`pendingReasoningLevel`, every route on a cold load, admin routes refused for non-admins, the panel riding the URL, popstate, focus after navigation, the desktop sidebar hidden and shown (focus Hide → Show → Hide, Show only while hidden and without `aria-expanded`, the first render from the hint, a hide before the scoped read lands, uid-scoped persistence) and the drawer's Show and Hide (the backdrop too, focus back on Show, Show while open refocusing Hide), focus left in a sidebar a resize takes away moved to Show, the header rename; the trail: Settings › Admin and Settings › Admin › the endpoint's name (only the open endpoint's report counts), Projects on a project's page (a file open too, the name still renamable), Projects › *project* on its new-chat page and in its chats, none on a Simple chat; Project Mode: no switcher without it and one for an owner outside the group, a pick and the logo going to the mode's home, Settings (and a reload onto it) keeping the mode while a mode's page overrides the remembered one, `/p/<id>` (the page handed its chats, the project rename, back to `/p`), a deep link to a project chat through `meta` (its trail links to the project), an unknown id still not found, New project from the sidebar and from the home, deletes (from the page → `/p` with focus on the top bar; after leaving → left alone; while in one of its chats → `/p`; the open project chat → its project), a project gone elsewhere, a failed chats load keeping the rows, a slow lookup for a chat since left, the cap's refusal in the server's words, `/p/<id>/new` (titled New chat under its project); a cold `/p` saying nothing until identity and the list land (one list GET), a failed list said and retried on the next arrival, a deleted project chat refreshing its card's count, one Back leaving the home after a delete opened from it, the last project of a user who may not create more (list loaded or not) landing on `/`, `/p` redirected for such a user (an owner outside the group kept; a failed list keeps them on `/p`, saying so), the mode saved on every navigation, focus after a pick (the switcher on the same route, the top bar otherwise, Show when a pick in the drawer stays put), each arrival on `/p` refetching, an older list answer never overwriting a newer one, an answer that raced a create asked again, a project the list lacks joining it from its page's GET, no dud Back after an owner outside the group deletes their last project (nor a refetch of its chats), a page's GET never overwriting a held row nor adding one once left, a home loaded as `/p/` still stepped back to, a failed older list answer not reported while a newer one is out, a rename made on another device reaching the header through the page's GET, a chats GET out across a delete not bringing the chats back, deleting the open chat from the drawer focusing the top bar, the mode menu closing (and freeing Escape) when the sidebar collapses under it, closing the drawer leaving focus alone outside it, widening dropping the drawer and its backdrop; M9.2a: a file push not remounting the page nor moving focus, Back and replace reaching the `file` prop, a cold load of a file URL, `history.state.folder` surviving Back from a chat with `{from}` kept, a project deleted with a file open still leaving one Back to where the home came from; Project Mode turned off by an admin (every `me` mock carries `modes`, and the mocked project routes refuse and call the captured `onProjectModeOff` listener as the real hook does): no mode menu, the sidebar in Simple Mode and no project list or chats fetched; `/p`, a project's page, a file URL and `/p/<id>/new` the off page with its h1, text and link, no trail and the URL kept; `/p` staying the off page for an owner outside the group; a deep link to a project chat whose `meta` is refused the off page, never Not found (Go to Simple Mode then reaching a Simple chat); a refused send in an open project chat turning the page, focus moving from the composer to the top bar; becoming visible re-reading identity, back on bringing the page back and fetching the list and the chats again; a re-read answered after a refusal it did not see keeping the mode off; a refusal before identity lands winning over its answer, the boot then asking for no list; admins' "Turn it back on in Admin" link; the switch's `onmodes` turning the shell off at once and back on with the list refetched, the same state again asking nothing. (The block runs before the suite that resets the module graph: the page stubs must share App's Svelte runtime.); while Project Mode is off: the page turning back from the off page focusing the top bar, and a project chat's delete refused raising no alert; `/admin/disk` the Disk page under Settings › Admin, handed `me`, reached from Admin and left by its crumb, and replaced by `/` for a non-admin on a cold load and in-app; the project's chat list handed to a project chat and to its new-chat page for the `@` picker, with a refresh that reloads it; questions between chats: a project chat's delete asking with what it does to messages between chats (read just then), the plain question when nothing is named and no summary asked for a Simple chat, a summary that can't be read still asking and saying so, one question for a second click, no question or delete when Project Mode went off meanwhile; Open and answer opening the chat, which answers once (Back and Forward never answer again); a project's page reached back from one of its chats reading its chats (and counts) again; a `files` event re-reading the projects for the cards' counts on the Projects home and wherever the sidebar's cards show, never elsewhere, one that came while a project was open read when they show next; M15: the model chip kept in a project chat, its full name as its title (a Simple chat's too); M19: the sidebar's waiting line asking the project page for its waiting list (and done clearing the ask), All files from the page itself, a later navigation dropping the ask, a declined leave asking nothing, and the switcher's New project opening the naming form |
+| `lib/ChatView.drafts.test.ts`, `lib/keptDraft.test.ts` | the draft against a server that compares `seen`: two pages, a lost connection, retries and their pause during a send, the copy kept here and its end, a draft too long, the save on hiding the tab; the merge itself and `purgeKept` |
+| `lib/silence.test.ts` | every read's limit by name, a slow answer read to its end, one that stops given up, a write never |
+| `lib/ChatView.silence.test.ts` | a reply's connection that dies without a word, over the real SSE reader: followed again from its last frame, nothing lost or doubled; pings; a page that slept; the line while it can't be reached |
+| `lib/ChatView.test.ts` | a draft refused as Project Mode off kept in this browser (so is any other unsaved one) and put back on the next open — above a draft typed elsewhere, left alone when that already holds it — then forgotten; a load refused that way showing no error; terminal resync (`cancelled`/`error` refetch like `done`), the two-chunk streaming-OFF reveal and its stickiness, the truncation footer, attachments in transcript and send path with rollback stubs, per-turn notices, the system-prompt viewer leaving `scrollTop` alone, copy buttons, day separators, tap-to-reveal, the reasoning level (seed, stale notice, 422 refetch), the availability banner with Retry and the 30 s poll, the context meter, the compaction ladder confirms, the `context_overflow` notice; M8.10: the `images_over_budget` 422 as the same notice with Compact, the standing notice on arrival, hidden while a reply generates; Stop: the confirm (declined sends nothing; the reply and compaction questions), "Stopping…", the terminal wording the outcome in both orders against a 409 (`done` → finished-before-stop, `compacted` without an Undo hint, Streaming off via the buffered result), an outcome queued behind the dialog worded with no POST, a refusal queued behind it reported as itself, a missed terminal judged by the rows (a landed reply, an attachment-only rollback) and by the summary (a stopped and a finished compaction), the flags ending with their generation (a send, a compaction), a Stop that fails on the network re-arming with its notice (the reply's end not called a stop), an uncertain stop whose terminal was missed worded from what landed, a 409 before any event re-arming so a second press goes out, a 502 re-arming like a lost request, a too-early refusal corrected by a landed reply (finished wording) and cleared by an error, a landed stop followed by a dropped send reported as a stop, the stop flags ending with their reply (a later missed terminal and a later early refusal), a compaction's own lost-stop wording, Streaming off via the buffered result, a compaction Stop refused before its POST answered re-arming (then the finished wording) and one refused after it keeping Stopping…, a compaction found running on load counted as registered, our refused Stop not following us into another device's reply after an already_generating attach, an already_generating refusal queued behind the dialog voiding the Stop with no cancel request (a send, a compaction), either attach counting as registered, and a compaction's too-early notice cleared by its failure and by an error terminal, a cancel answer arriving after its generation leaving the next alone, a refused Stop followed by a dropped send reported as a send failure, and a compaction stopped in its pre-flight (`{cancelled: true}`, no stream followed); a project chat's composer given its project; the kept draft's `{text, files}` form (the plain form still read) and its one-time notice naming the files; leaving a project chat with chips and nothing to save asking `meta` (a refusal keeps the text and names; a Simple chat, or a project chat without chips, asks nothing); a send refused as Project Mode off kept even when the page unmounted first; a compaction's notices outlasting it; "Open in Files" calling `onnavigate` from a sent message and the pending bubble; a successful Undo moving focus to the composer (Simple and project chats); a send's `draft_seen` (the last save, not the text sent, streamed and buffered; a PUT on its way waited for and named, a failed one not, and nothing PUT after the reply once it lands); a message back after a Stop or an error judged by whole lines ("go" put above "going on…", left when a line of its own); M15: the nav's buttons named as before with their icons (always shown; Jump to latest greyed at the bottom), a banner arriving below the transcript leaving it at the bottom (the scroller observed), Copy beside a user bubble with text (none for an attachment-only message or the pending bubble), the user's text formatted (a kept line break, tags as typed), an automatic row as stored (a running automatic turn's too; an unknown origin not formatted), a Plain chat plain at its first paint, Plain showing both roles exactly as stored and remembered per chat across a remount (another chat's choice not reaching it), a live reply's text under Plain |
 | `lib/turns.test.ts` | `startsTurn` (its own id; a legacy user row), `groupTranscript` (results matched by call id, legacy rows positional, a tool row without its step), `pairCalls`, `lastTurn`, `foldLabel` (by tool name, failures apart, never a path; the notes a turn sent and "listed chats"; writes kept as proposals "proposed N changes", never failures, nor one proposed already, while a refused write with no proposal is a failure; an applied one its file's change alone), `slashParts`, `stepProgress`, `transcriptItems` (the user row, one fold, the answer — never a tool row); files viewed as pictures counted after reads ("viewed N files"), a failed view a failure; file changes first ("changed 2 files, created 1", distinct files, a created file not also changed), a deferred call neither counted nor a failure; `turnFiles` taking the base from the first ref and the last version |
 | `lib/ToolChip.test.ts` | the summary in a `<bdi>` behind a disclosure button, broken after each `/`; opening to pretty-printed arguments (a malformed call's raw text, never the replayed `{}`) and the result as text — markup literal; a clipped result fetched once, a failed fetch keeping the preview and saying so; an error chip quieter, classes only, no `style` attribute; an emoji-heavy clipped preview (the rule counts code points against `TOOL_PREVIEW_CHARS`) still fetching in full; a view's pictures: nothing loaded while closed, the pages after the result once opened, lazily, from the attachment route; a page opening the viewer at its own number of the PDF's count; an image one thumbnail held to the strip's height; a newer version's caption routed through the shell's navigation; no Pictures section without pictures (control); a write's change line (Show changes for this call, Open in Files, the three captions), its arguments as text (Replaced/With, the first 2,000 characters with the size and Show all fetching the whole call), a deferred call muted and never styled as an error; a `send_message` chip reading "Sent to Researcher · waiting" (then read, or why it wasn't delivered) from its row's `sent`, the asked wording, a shared title's number, opening to whom (an Open link, "(deleted)" when gone) and the message as text, clipped with Show all; `list_chats` showing no empty arguments; a question reading "Asked Researcher" with where its answer is, never "answers aren't on"; a write the reply had proposed already no failure, in the server's words, opening to what it would have written, with no change to show or open (a kept proposal's chip is `ToolChip.proposals.test.ts`'); bidi and invisible characters in the summary, paths and arguments (an edit's, a write's, a malformed call's) markers, an emoji's selector kept |
-| `lib/ChatView.tools.test.ts` | every listed non-terminal event keeping the turn running and showing what it says; live steps (plain chips, results, the step count), a long path wrapping, the wait line's continue wording under the steps and cleared by the next event; Streaming off (a step at its results, the buffered `step_messages` folding, a buffered step-limit refusal); a stored turn's fold, Undo naming the turn's first and last rows and the attachments it couldn't return; the tools-changed notice; landing (following: collapsed; scrolled up: open; focus in the live turn: open, focus to the fold); every early end's notice, slot and focus, the admin link, out of room with and without the Compact clause, Stop's step count, a removal during the Stop question, dropped attachments, Project Mode off mid-turn; a replayed step drawn once; the system prompt and tools button and viewer in project chats (a Simple chat as before, the control); the tools-flattened notice; dropped attachments on stream errors and on buffered 422/502/403/cancel bodies (the chip not restored, its sentence shown); focus to the composer after a Stop and a buffered removal; buffered and missed-terminal landing; user → fold → answer order on the buffered path; the step count's own live region unchanged by the clock; an engine reusing an older turn's call id leaving that fold whole; a fold after midnight under the new day's separator; a file viewed as pictures (the fold counting it, its chip drawing the pages only once opened and routing in the app) and an end after the reply ran out of pictures worded by that, never as a repeated call; model writes — a write's `change` kept on its live chip and telling the project's file views, a deferred live chip muted, Stop's question from the live counts asked within the click (nothing awaited first), the notice after naming and linking the files, every early end with files ("Your message is back in the composer.", never "Nothing was kept"), `files_pending` leaving the composer alone, the `earlier_reply_undone` notice (streamed and buffered) and a pre-flight `busy`, Undo asking `…/file-changes` only for a turn with changes, its busy guard, the digest sent back, 409 `files_changed` with its own notice and no resync, 503 `busy`, a failed check asking nothing; the changed-files callout at the top of the reply, above its fold and answer, naming each file and version (above the fold of a turn with no answer), Undo in it only on the reply Undo would take back (the same question and request, none while the next reply runs), the running reply's callout by each file's latest write (a refused or deferred write adding nothing) until the stored one lands; a step-limit end the server puts down to writes kept as proposals naming the rule, streamed and buffered, a loop-guard end never; the tools-changed notices |
+| `lib/ChatView.tools.test.ts` | every listed non-terminal event keeping the turn running and showing what it says; live steps (plain chips, results, the step count), a long path wrapping, the wait line's continue wording under the steps and cleared by the next event; Streaming off (a step at its results, the buffered `step_messages` folding, a buffered step-limit refusal); a stored turn's fold, Undo naming the turn's first and last rows and the attachments it couldn't return; the tools-changed notice; landing (following: collapsed; scrolled up: open; focus in the live turn: open, focus to the fold); every early end's notice, slot and focus, the admin link, out of room with and without the Compact clause, Stop's step count, a removal during the Stop question, dropped attachments, Project Mode off mid-turn; a replayed step drawn once; the system prompt and tools button and viewer in project chats (a Simple chat as before, the control); the tools-flattened notice; dropped attachments on stream errors and on buffered 422/502/403/cancel bodies (the chip not restored, its sentence shown); focus to the composer after a Stop and a buffered removal; buffered and missed-terminal landing; user → fold → answer order on the buffered path; the step count's own live region unchanged by the clock; an engine reusing an older turn's call id leaving that fold whole; a fold after midnight under the new day's separator; a file viewed as pictures (the fold counting it, its chip drawing the pages only once opened and routing in the app) and an end after the reply ran out of pictures worded by that, never as a repeated call; model writes — a write's `change` kept on its live chip and telling the project's file views, a deferred live chip muted, Stop's question from the live counts asked within the click (nothing awaited first), the notice after naming and linking the files, every early end with files ("Your message is back in the composer.", never "Nothing was kept"), `files_pending` leaving the composer alone, the `earlier_reply_undone` notice (streamed and buffered) and a pre-flight `busy`, Undo asking `…/file-changes` only for a turn with changes, its busy guard, the digest sent back, 409 `files_changed` with its own notice and no resync, 503 `busy`, a failed check asking nothing; the changed-files callout at the top of the reply, above its fold and answer, naming each file and version (above the fold of a turn with no answer), Undo in it only on the reply Undo would take back (the same question and request, none while the next reply runs), the running reply's callout by each file's latest write (a refused or deferred write adding nothing) until the stored one lands; a step-limit end the server puts down to writes kept as proposals naming the rule, streamed and buffered, a loop-guard end never; the tools-changed notices; M15: Plain in an open fold showing a step's text as stored |
 | `lib/ChatView.proposals.test.ts` | a reply that proposed file changes in an open chat: the callout at its top, above its fold, a line each and one Apply all, the fold saying "proposed", never failed, the chips carrying the lines; applying one listing it in the files callout at once with the reply's Undo, kept by the refetch, the chip showing it too; Apply all listing them first, with why, then reporting where it stopped; live, a write kept as a proposal (or proposed already) reading as one, never dashed, a real failure dashed (the control), hidden characters in its lines markers; while the reply runs its Apply waiting, freed by the landing; a change's view opened while it runs saying so once, fetched again when it lands and offering Apply; an Apply made elsewhere reaching the open chat on the feed's `files` event for its project (a burst read once, another project's ignored). The line under a reply whose proposals wait (all, a mix counted and no longer saying nothing changed, none once applied or once the rest can never apply; under the steps of a reply with no answer); after a reload, a kept end's words from `turn_end` by code and the `length` / `content_filter` footers from `finish_reason`; a kept end saying its proposed changes were applied once all are, after a reload and at once on the last Apply. Proposals that can't apply (`no_change`) read on opening the chat and counted by neither the title, the line nor Apply all, again after a reload; only the latest three replies' proposals read, each once. |
-| `lib/ProposedChanges.test.ts` | the proposals callout: a labelled group naming the count, a line each, no Apply all for one; two or more open, one Apply all worded with the open count; past three, "and N more" opening the fold; Apply all's list fetched first — why, each path with its lines added and removed — nothing applied until its button, which applies the listed ones in order, every line then reading applied, the report said and focused; the ones that can't apply saying why and left out (no button with none); a closed one never applied or stopped at, press after press; closing the list sending nothing and focus back on Apply all; where it stopped, and Apply kept or lost truthfully; a rewrite whose file was moved or deleted since listed so, and a path's hidden characters in a note markers; `aria-disabled` and inert while it runs, a line applies or the reply runs; the title counting only the open ones (a final why-not, both closed, a duplicate of an applied one) |
+| `lib/ProposedChanges.test.ts` | the proposals callout: a labelled group naming the count, a line each, no Apply all for one; a copied one with no Apply and not counted; two or more open, one Apply all worded with the open count; past three, "and N more" opening the fold; Apply all's list fetched first — why, each path with its lines added and removed — nothing applied until its button, which applies the listed ones in order, every line then reading applied, the report said and focused; the ones that can't apply saying why and left out (no button with none); a closed one never applied or stopped at, press after press; closing the list sending nothing and focus back on Apply all; where it stopped, and Apply kept or lost truthfully; a rewrite whose file was moved or deleted since listed so, and a path's hidden characters in a note markers; `aria-disabled` and inert while it runs, a line applies or the reply runs; the title counting only the open ones (a final why-not, both closed, a duplicate of an applied one) |
+| `lib/ChatView.fork.test.ts`, `lib/fork.test.ts` | the ⋯ menu and Fork from here, the dialog's dry run, the leave-out box and the disabled Fork, the forked-from line and the copied seam, Undo hidden on a copied turn, the banner's Continue with another model, the dialog's list (live models only, grouped by endpoint; none live says so), the copied reply's model label (only when it differs); the words |
+| `lib/ChatView.regenerate.test.ts` | Regenerate in the latest reply's ⋯ menu only (not an earlier reply's, not a person's message, not an automatic reply); the turn named with no question and the composer kept; asked first when the turn carried mail (cancelled: nothing sent; confirmed: both digests); a 409 `stale` before the take-back bringing the reply back with the composer untouched; a 503 `busy` said as Regenerate's; a 500 after the take-back putting the server's draft in the composer; a Stop that came first keeping it. Controls: each of the refused branch, the automatic check, `keepDraft`, the kept stop, the question and Regenerate's busy notice removed fails |
+| `lib/ChatView.reveal.test.ts` | the hover-reveal rules pinned in the source (jsdom computes no `:hover`): tool buttons hidden until revealed, and a tools row of its own (Undo beside a reply-less bubble, or after a fold) revealed by its neighbour, itself and keyboard focus |
 | `lib/ToolChip.proposals.test.ts` | a proposal on its chip: no failure, under the server's words, unopened, what it would do and where with Show change and Apply (an edit, an append, a new file worded so, still "Create" once applied); Apply sending once, then "Applied · v4" with Open, focus there and voiced; a row applied already reading so from the start; a file changed since asking, naming it — a yes sending again with `confirm_changed`, a no sending nothing more; an edit that no longer matches saying why and what to do, no Apply, Show change kept; a refusal a retry may pass said in the danger class with Apply kept; inert while applying and while its reply runs; a write proposed already no failure and no line (by its flag; the summary's words alone, the control, a refused write as before); Show change — the file as it is against it applied in the named dialog with Apply and no downloads, a new file all added, every why-not worded with no Apply, changed since said above the difference, and moved or deleted since said as such, never as changed, Apply there showing on the chip's line and focus back on close, why it was proposed, its reply running said once, keyboard focus moving to what is said, a change the server can't show not offered, the file read in part shown whole, gone and unloadable with Try again |
 | `lib/proposalBoard.test.ts`, `lib/proposals.test.ts`, `lib/invisible.test.ts` | the board: Apply sending once, patching its row and reading the transcript again; a file changed since asked about (yes → `confirm_changed`, no → nothing, left open); an edit that no longer matches, or whose file is missing, closed with its reason; a why-not dropped when a fetch no longer bears it out or another apply changed a file; the reply running said, not closed, and cleared by its landing; `check` reading each open proposal once (a `no_change` closed, a running one read again) and again after an apply elsewhere; applied elsewhere fetched and shown; gone, the write's own refusals and the network worded with Apply kept; Project Mode off left to the shell; a second press doing nothing; Apply all applying exactly the ones given, one at a time in order, never the server's whole-reply route, stopping at the first that can't (and saying where and why), asking at a changed file (a file moved or deleted since asked as a new file, an append's too, a no reported so), passing over one applied elsewhere meanwhile, or one that would by now change nothing, and saying so, reporting a limit or the network, leaving out applied ones; the question's path with hidden characters as markers; a call that can't be read back closed with its reason, a file that kept changing after a yes worded with what to do. The words: verbs, reasons, every why-not with what to do (worded as the file is now), which why-nots are final (`bad_arguments` among them), the changed-since question and note and their moved-or-deleted wording, `goneSince`, an apply's refusal never a dead end, Apply all's labels, sizes shown and read out, and its report (the ones passed over counted: applied already, would change nothing); a turn's well-formed proposals in order, a repeat told by its flag only; the callout's title and the line under the reply by applied and open counts (applied, partly applied, all closed, a duplicate). `revealHidden`: no hidden character one part; every bidi control, zero-width, invisible and tag character a marker; a joiner kept only between non-ASCII characters, a flag's tag run kept; every variation selector a marker but U+FE0E/U+FE0F right after an emoji (a ZWJ sequence, a keycap; after a bare digit marked) |
-| `lib/ChatView.mail.test.ts` | mail in an open chat: a user turn drawing what it carried first, then its text with mentions as links (a Simple chat's as typed, token and all), mail never in the composer; the waiting line — Send offered with nothing typed, the pending bubble drawing the notes, the line waiting out the send (and, the control, no Send with nothing waiting); Don't send taking the last one and focus to the composer, a note no longer waiting refetching; Undo asking the server for a turn that carried or sent notes, naming them, sending the digest, saying what it did (a 409 `mail_changed` resyncing with nothing undone; a failed check naming the notes; the control asking nothing for a turn with neither), a notes-only send returning nothing to the composer and saying so; Stop's question naming the notes sent and carried; the tools-changed wording (`messaging`, gained with them, any other change); the picker's list (the shell's chats but this one, refreshed as it opens, following the chat's tools); a send chip telling two chats of one title apart |
+| `lib/ChatView.mail.test.ts` | mail in an open chat: a user turn drawing what it carried first, then its text with mentions as links (a Simple chat's as typed, token and all; M15: Copy giving a mention as the name shown; a chat-list change re-rendering only the text holding a mention; a mention opens its chat on a plain click only, a mention-shaped link in a reply opening nothing), mail never in the composer; the waiting line — Send offered with nothing typed, the pending bubble drawing the notes, the line waiting out the send (and, the control, no Send with nothing waiting); Don't send taking the last one and focus to the composer, a note no longer waiting refetching; Undo asking the server for a turn that carried or sent notes, naming them, sending the digest, saying what it did (a 409 `mail_changed` resyncing with nothing undone; a failed check naming the notes; the control asking nothing for a turn with neither), a notes-only send returning nothing to the composer and saying so; Stop's question naming the notes sent and carried; the tools-changed wording (`messaging`, gained with them, any other change); the picker's list (the shell's chats but this one, refreshed as it opens, following the chat's tools); a send chip telling two chats of one title apart |
 | `lib/Composer.mentions.test.ts` | the `@` picker in a project composer: the other chats listed with the box as the combobox pointing at the first row; narrowing by title (case ignored) and number; only at a word start; a spaced query that matches nothing as plain text; a refresh per opening; loading and no-other-chat states; at most 50 with the count; a shared title's number; the arrows wrapping with the caret kept; Enter and Tab picking (a following space reused), Shift+Tab moving on; Escape closing and that `@` staying closed; Enter a newline and Tab moving on when nothing is listed; Ctrl/Cmd+Enter sending without picking; an input method's keys ignored; a click picking with focus kept; closing on blur, busy and a changed text; a chat without tools (or whose tools can't send) explaining instead of listing; the "Mentions:" echo (names, `#N`, "(deleted)"; absent without a token); a Simple composer with no picker, no combobox and no echo; `MentionPicker` a lazy chunk; no style attribute, rem sizes |
 | `lib/mentions.test.ts` | `mentionTitle` (cleaning, 60 code points, always parsing back), `mentionToken`, `mentionQueryAt` (at a word start only; none after a space, newline, bracket or another `@`, nor past a title's length), `filterChats` (all but this chat, by title ignoring case and width, by number), `spliceMention`, `mentionParts` (current titles linked, a deleted number named from the text, an unknown list unlinked, a shared title numbered), `mentionsIn`, `sharedTitles`/`chatTitle`, the counts and can't-message sentences, `messagingOf` and `messagingOfModel` |
 | `lib/mail.test.ts` | `sentState` for each state (withdrawn read as not delivered when the chat was deleted, by the reason or the gone chat; a read note stays read), `sentLabel` with the asked wording and a shared title's number, `partyName`, `kindLabel`, `mailClipped` by code points, `messageArguments` whole, clipped and malformed |
@@ -10112,19 +11108,25 @@ runs as an asyncio task and the test pokes it through other requests
 | `lib/automatic.test.ts` | every wording of `automatic.ts` and `activityWords.ts` (a step-limit failure the server puts down to writes kept as proposals naming the rule, a loop-guard one never), and never "inbox", "chain", "take the chat", "Send failed" or "pause until" |
 | `lib/ActivityBar.test.ts` | the bar: the running line and its links, progress, the unvoiced clock, the queue and its cause (`held` with nothing running; only "queued" beside the reply still running), needs you, the banners and their routes (Allow, Let them continue, Leave paused, one Resume for a restart's runs, the project's Stop behind its confirm and Resume), a 409 as done, a button in use inert, hidden banners and Show, the first-run line once, only this project's activity |
 | `lib/ChatView.automatic.test.ts` | an automatic reply in an open chat: the bubble and its meta, who holds the chat, the greyed Send with its reason and Stop, draft saves going on, a 409 `automatic_busy` on a send and on Compact said aloud and followed, Stop's give-up question and the notices by reason, a failure worded for the question, finished before Stop, Undo's automatic wording, the third wait line (`held` too — behind the project's running reply, for an answer waiting to be read, and from the detail — an unknown cause saying nothing, and never for a question with a `hold`, a paused run or a stopped project); while the server holds every automatic reply, Answer, Answer with a note…, Send now and an ordinary message each moving held work on by hand; a step-limit failure the server puts down to writes kept as proposals naming the rule |
-| `lib/AdminEndpoint.test.ts` | against a scripted global `fetch`: the struct editor and preset picker, validation mirroring the server, the `verified` badge, the wizard (confirm, one POST, progress poll, report, "Use proposal" → PUT), cap-parameter chips, the two-step context probe, runs restored across navigation via `runViews`, poll/POST races, the button ladders; the Tools checkbox (in every PUT body), its warning after a definitive refusal or info run and not after an unmeasured one, the Tools column, the report's Tools row and eighth step; the Tool pictures box (under Tools, shown only while Tools is on, seeded from the row; the PUT sending it, and off with Tools off), its warning after a failed picture check and the box described by it, none after a skipped, unmeasured or passed check or one from before the step; the report's picture step (levels as rows of pictures seen, no raw figures; the proposal's two rows; Use proposal ticking the box and setting the cost), its no-usage caveat written once, and "Not measurable" keeping the current setting |
+| `lib/AdminEndpoint.test.ts` | against a scripted global `fetch`: the struct editor and preset picker, validation mirroring the server, the `verified` badge, the wizard (confirm, one POST, progress poll, report, "Use proposal" → PUT), cap-parameter chips, the two-step context probe, runs restored across navigation via `runViews`, poll/POST races, the button ladders; the Tools checkbox (in every PUT body), its warning after a definitive refusal or info run and not after an unmeasured one, the Tools column, the report's Tools row and eighth step; the Tool pictures box (under Tools, shown only while Tools is on, seeded from the row; the PUT sending it, and off with Tools off), its warning after a failed picture check and the box described by it, none after a skipped, unmeasured or passed check or one from before the step; the report's picture step (levels as rows of pictures seen, no raw figures; the proposal's two rows; Use proposal ticking the box and setting the cost), its no-usage caveat written once, and "Not measurable" keeping the current setting; M16: the compact model list (A2), the endpoint page's items (A4), and a default output cap staying blank and following the context (A3) |
 | `lib/theme.test.ts` | `SCHEMES` against `tokens.css` and `public/prepaint.js`: ten schemes, complete token blocks, the monochrome pair exact mirrors of each other with a `styles/bw.css` layer scoped to both and written only in `var(--fg)`/`var(--bg)` (no shadow on any floating surface, the mode menu's and a file row's "⋯" menu included; inset rings for a project's chat rows, and ProjectPage's own; the file store's monochrome twins pinned rule by rule, M9.4's included: a selected row an inner rule, the move picker's strip outlined, Move here never faded and its focus ring inset, in one rule with the Disk page's `.admin-disk button`; the move picker's tree: the chosen row an inner rule and an outline on `--bg`, not a tint, hover and focus an outline on the row, a row that can't be chosen lighter and dithered with no opacity, the rows at normal weight in a rule after the dim-text list's `.forms label`, the tag lighter, no `.move-picker .folder` rule left — and, read from `MovePicker.svelte`, the colour schemes' tint with its inner rule, the bold current folder, the row's focus ring and the forced-colors outline), checkboxes under `forms.css` keeping the browser's focus ring (computed styles, a text field as the control), WCAG contrast computed from the tokens (seventeen pairs), `applyScheme`/`resolveScheme`, prepaint executed in jsdom, `favicon.svg` fills as `var()`; `lib/text.test.ts` — `FONTS`/`TEXT_SIZES` against `fonts.css` (a rule per face and step, every `@font-face` file shipped with an OFL beside it), `prepaint.js`'s hint keys and shape rule, apply/resolve/current, and that no `font-size` in `src/` is in px; the project-files-in-chats B&W rules (each class found in its component) and AA contrast, in all ten schemes, of the caption and its link on the user bubble, the saved chip's text and the version line with its link and "Now" line, read from the components' own CSS; the file tools' B&W rules (each class found in its component, a failed chip dashed and never faded) and AA contrast, in all ten schemes, of the tool chips, the fold, the live chips, the step count, the viewer's lines, the new-chat hint and the Tools warning; pictures from project files: the Tool pictures warning, an unmeasured cost and the viewer's pages line with monochrome twins, and clearing AA on their surfaces, read from the components; model writes: the changed-files callout, a call not run yet, the diff's lines and the preview with monochrome twins (the added line's rule solid, the removed one's dashed, a deferred chip never dashed), and the diff, the preview's lines, the files callout, the write chips and History's chat links clearing AA on their surfaces, read from the components; mail: the mail blocks, mentions, the picker (its active row an inset bar, never a tint alone), the waiting line and Recent notes with monochrome twins, and their text clearing AA on their surfaces; questions: the question blocks, the answers-arrived line, the strip, the line under a reply and the project page's waiting lists with monochrome twins (a closed question dashed, busy buttons dithered), and their text clearing AA on their surfaces in every scheme, read from the components; the relayed-text sentence lighter and a card's changed-files line heavier in the monochrome pair, both clearing AA and a changed file's mark 3:1 in every scheme, read from the components; proposed changes: the callout, each line, Apply and Apply all, on the callout and on a chip, and the change's view clearing AA in every scheme, and their monochrome twins (the callout on paper, Apply heavier and in use dashed and dithered, never faded), read from the components |
+| `lib/markdown.user.test.ts` | `renderUserMarkdown`: a raw-HTML corpus (incl. a raw `javascript:` link, a doctype, CDATA) leaves only allowed elements with the typed text shown, `javascript:` links inline and by reference, a markdown image as in model output, a chat title holding HTML as the label's text, a token in code as text, breaks, no math, the delimiter cap, mention links (deleted, Simple), no forged mention from model output or typed HTML |
 | `lib/markdown.test.ts` | `renderMarkdown` as the sanitization boundary: scripts, handlers, `javascript:`, iframes, form controls, `style`, `hidden`, `details` stripped; benign GFM kept; M8.12: MathML lengths capped in em whatever the unit (`49em`, `1000px`, `1e9px`, `-49em`, an unlisted unit dropped; `10em`, `300px`, `50%` kept), `scriptlevel` bounded, the same attribute names untouched outside MathML; `lib/math.test.ts` — the math extension through the same boundary: source text before the engine, every delimiter after, pandoc's dollar rule plus the letter-glued closer (`$HOME/$PATH` prose, `$n$-th` math), escapes, code precedence, bad TeX as text, no `style`/link from a formula, the reload hint on `.math-src` after a failed load; `lib/Reasoning.test.ts` also covers the live tail cap (a 20k-char open formula shown as `pre.plain-text`, a short tail rendered) |
 | `lib/blocks.test.ts` | `segmentBlocks`/`advanceSegments`: lossless reassembly and frozen closed blocks at every chunk (refdefs, CRLF, the straddling-relex guard), `openFenceTail`; a `$$`/`\[` display block with an interior blank line is one closed block and an unclosed one waits in the tail |
-| `lib/Admin.test.ts`, `lib/Admin.editor.test.ts` | the admin list/create/preset editor and the endpoint page's merge, `api_key` semantics and delete; neither page with a heading or links row of its own, the endpoint page's `onname` on load, after a renaming save and null when not found; the editor keyed on the row being edited; M8.7: the Uploads section — effective values and sources, a Save PUTting only the changed key, Use default sending null, a non-number never reaching the server; M8.8: the memory line, each input's `max` from the server's ceiling, the clamp note naming saved, in-force and ceiling; M8.10: the Sends line (images per conversation) under a real limit and under the host fallback; M9.2a: the Project files section (its GB hints, the storage lines with the cache's measured time, "not measured yet" before the janitor's first sweep, a disk key's clamp note naming its ceiling rather than memory, a Save sending only that section's edited keys, Use default, the low-disk and janitor notices — the paused one "Review them on the Disk page." with its link routed in-app), the mocks carrying all five keys and `storage`; Modes: the section first with "Simple Mode — Always on." and the switch as the server has it (a `role="switch"` checkbox, its hint through `aria-describedby`), turning it on saving at once without a confirm (the PUT body, the outcome line, `onmodes`), turning it off asking the exact confirm (Cancel sending nothing and leaving it on; OK saving, saying so and telling the shell), a refused save said with the switch put back and the shell told nothing but the first read, a failed GET said in the switch's place; the first read handed to `onmodes`; focus kept through a save (`aria-disabled`, never disabled; a press meanwhile changing nothing); the switch following later changes of the shell's mode, not what it held at first; the Project files section's "Disk and cleanup ›" link (the › `aria-hidden`) shown whatever the limits did, a plain click routed and a modified one left to the browser; the Project chats section with its step limit, "Messages per reply" (`max_messages`), the two automatic limits (in a row 1–100, at once 0–8 with the hold's hint, 0 saved like any value) and its own Save, and no empty form when the server doesn't serve the key. The integrity banner shows only for `integrity.ok: false`, at the top, not dismissible. |
+| `lib/Admin.test.ts`, `lib/Admin.editor.test.ts` | the admin list/create/preset editor and the endpoint page's merge, `api_key` semantics and delete; neither page with a heading or links row of its own, the endpoint page's `onname` on load, after a renaming save and null when not found; the editor keyed on the row being edited; M8.7: the Uploads section — effective values and sources, a Save PUTting only the changed key, Use default sending null, a non-number never reaching the server; M8.8: the memory line, each input's `max` from the server's ceiling, the clamp note naming saved, in-force and ceiling; M8.10: the Sends line (images per conversation) under a real limit and under the host fallback; M9.2a: the Project files section (its GB hints, the storage lines with the cache's measured time, "not measured yet" before the janitor's first sweep, a disk key's clamp note naming its ceiling rather than memory, a Save sending only that section's edited keys, Use default, the low-disk and janitor notices — the paused one "Review them on the Disk page." with its link routed in-app), the mocks carrying all five keys and `storage`; Modes: the section first with "Simple Mode — Always on." and the switch as the server has it (a `role="switch"` checkbox, its hint through `aria-describedby`), turning it on saving at once without a confirm (the PUT body, the outcome line, `onmodes`), turning it off asking the exact confirm (Cancel sending nothing and leaving it on; OK saving, saying so and telling the shell), a refused save said with the switch put back and the shell told nothing but the first read, a failed GET said in the switch's place; the first read handed to `onmodes`; focus kept through a save (`aria-disabled`, never disabled; a press meanwhile changing nothing); the switch following later changes of the shell's mode, not what it held at first; the Project files section's "Disk and cleanup ›" link (the › `aria-hidden`) shown whatever the limits did, a plain click routed and a modified one left to the browser; the Project chats section with its step limit, "Messages per reply" (`max_messages`), the two automatic limits (in a row 1–100, at once 0–8 with the hold's hint, 0 saved like any value) and its own Save, and no empty form when the server doesn't serve the key. The integrity banner shows only for `integrity.ok: false`, at the top, not dismissible. M16: with Project Mode off the project limit forms replaced by one line (storage and the Disk link staying), and the endpoint delete — the confirm saying what is erased when chats use it (declined sends nothing; a 204 navigates back), the plain one when unused, chats made after the page loaded counted, a failed recount falling back to the loaded count. |
 | `lib/AdminDisk.test.ts` | the Disk page against a scripted global `fetch`: the app-wide lines (the cache "not measured yet" before its first measure, the low-disk notice); space by person — sizes only, a captioned table with scoped headers, the others line singular, plural and absent, nobody listed said, a shared username's uid in the table and the forms; a non-admin getting a line and no request; each form's fieldset with nobody picked, All and None, the days field at 90 and what counts, and the Project form's line while Project Mode is off; the live figure asked once 300 ms after the last change in the table's order, an older answer dropped whether it lands after the newer one or during the wait, the live region holding only settled values; out-of-range days and All/None saying so without asking; an `aria-disabled` Delete doing nothing; the confirms (count, the people matched, "and 1 other" / "and 2 others", the days, the size, "it" and one day singular); OK sending the preview's own cutoff and count, the report with what was kept and the previews, never "Deleted 0", then the figures and the live line again; 409 `changed` updating the figure and resending nothing, `busy`, `cleanup_running` and a failure mid-run; Clear preview cache and Run cleanup now (their busy labels, the per-job report, "Nothing to remove.", 409 `busy`); the stray section only while paused, its fresh figures, confirm and pinned removal, the pause lifting leaving the report, singular wording and the `changed`, `not_paused` and `all_strays` refusals; from the source, no inline style, rem sizes, wrapping names, tabular digits, the stacking grid and the root's `admin-disk` class; the attachment copies line ("not measured yet" with the cache) and "unused attachment copies" in the report |
-| `lib/adminModels.test.ts`, `lib/format.test.ts`, `lib/CapParamChips.test.ts` | the pure admin helpers (merge, badges, form validation and payloads, preset matching, report readers), error wording (a structured refusal's `message` alone) and `sortByName`, the chip widget; the nine step ids and "about 70", `applyProposal` keeping the form's tools for an old run (and its tool pictures and cost), `toolsRefused`, `picturesRefused` (a failed step with a measured false only), `pictureCost`, the tool pictures payload (only with tools, an unmeasured cost omitted), `pictureRows` and the picture step's figures never shown as raw keys, `stepNote`, `matrixHeading`, the tools step's `overhead` kept out, the reserved-key mirror; `TEMPLATE_RESERVED_KEYS` refused inside `chat_template_kwargs`; `unmeasuredNote`'s wording when tools could not be measured, and tool pictures named in words and kept at the current setting like tools |
-| `lib/attachments.test.ts`, `lib/Composer.test.ts`, `lib/NewChat.test.ts`, `lib/reasoningControl.test.ts` | the composer's upload chips and cap, its per-shape reasoning control, NewChat's prompt picker and live-only model picker with its refetch, the pure level rules; M8.6: `groupAttachments`/`pageCount`, PDFs in the accept list under vision only, a document dropped with the images on a model switch, the composer's one chip per PDF (first page, page count, tokens), the transcript card with a four-page strip and `+N more` opening the viewer at that page; NewChat's optional title (trimmed into the create, blank sent as null, `maxlength` 60; restored from and written to its uid-scoped key, cleared on create); NewChat in a project: the same picker, the create carrying the project, the per-project model/draft/title keys and the fallbacks to the user's model; M9.2a: `formatSize`'s GB tier, `describeUploadError` passing a structured `message` through and its 411/429/507 lines; `baseName`, `pastedName`, `droppedItems`, `planDrop` and the pages' base names; the project composer — the attach menu (its keys, focus and the no-vision hint), drops, pastes and picks planned into Uploads/ as a `first` batch and never the Simple upload, a folder and the per-message cap refused at once, the clash strip with its hint (a file named Uploads asked like any clash), ready, saved and failed chips, × on a project chip only forgetting it, × handing focus on in both modes, focus following a chip that changes state, Retry (waiting at the cap), picked files past the slots failed on chips, an attach across a model switch run again, a chip's refusal over its batch's notice, the live region the only voice and never speaking progress, named Dismiss buttons, Send waiting on busy chips; NewChat attaching for the picked model and saying a dropped project file stays in the project, and on a project's page saying under the picker whether the model reads files (nothing when the list doesn't say, nothing in a Simple chat); `pageNumbers`, `pageRanges`, `isCompletePageSet` (pages 1..n, and n the count when known) and `pageSetLabel` (an attachment's count as before, a tool's pages by number and the PDF's count); NewChat saying the picked model also sees pictures when its tools may show them, and not when only its row lacks tools, and its `@` picker listing the project's chats with messaging following the picked model |
-| `lib/ProjectsHome.test.ts`, `lib/ProjectPage.test.ts` | the home's cards (count and time) and inline New project (a refusal, Escape back to the button, no button without the right), "Loading…" before the list, a failure said rather than "none"; the page's chats as links, New chat, the empty/loading/failed states, Delete's confirm naming the project as it is now, a project already gone, a page left while Delete fetches never asking, the 404 state, no `.delete` class, nothing reported by a page left before its GET lands; M9.2a (through `ProjectPageHost.test.svelte`): tabs at every width (no container query or ResizeObserver in the source, the stable gutter kept), tabpanels labelled by their tabs with both mounted, the tabs' ARIA and keys, the remembered tab (a late read ignored after a pick, a file forcing Files unsaved), Chats closing an open viewer, the queue above the tabs, the confirm with and without files and with uploads running, cancelling it leaving the uploads alone and accepting it cancelling them before the DELETE and closing the viewer before `ondeleted`; a project deleted elsewhere (a 404 loading the page, or at Delete) cancelling what its queue holds, decisions included; dismissing the queue's last batch handing focus to the tab shown; deleting the open file with no row after it focusing the Files tab; the Chats tab's models line (display names sorted, an unlisted model by its id, a shared name with its endpoint's, nothing without chats or before the names arrive), a model whose chats read files marked "(reads files)"; the Chats tab reading Recent notes again when chosen again; what waits shown above Recent notes, counted on the Chats tab's label and read again when Chats is chosen again; a dismissal there telling the shell; each chat row's static waiting count, only where something waits; a card counting the files a chat changed since the owner last looked (nothing for none, or from an older server); the Files tab marked seen once its listing is shown — not while the remembered tab is unknown, not on Chats; a switch to Files listing, then marking |
+| `lib/adminModels.test.ts`, `lib/format.test.ts`, `lib/CapParamChips.test.ts` | the pure admin helpers (merge, badges, form validation and payloads, preset matching, report readers), error wording (a structured refusal's `message` alone) and `sortByName`, the chip widget; the nine step ids and "about 70", `applyProposal` keeping the form's tools for an old run (and its tool pictures and cost), `toolsRefused`, `picturesRefused` (a failed step with a measured false only), `pictureCost`, the tool pictures payload (only with tools, an unmeasured cost omitted), `pictureRows` and the picture step's figures never shown as raw keys, `stepNote`, `matrixHeading`, the tools step's `overhead` kept out, the reserved-key mirror; `TEMPLATE_RESERVED_KEYS` refused inside `chat_template_kwargs`; `unmeasuredNote`'s wording when tools could not be measured, and tool pictures named in words and kept at the current setting like tools; M16: the default output cap (A3) and the endpoint delete confirm (A1) |
+| `lib/attachments.test.ts`, `lib/Composer.test.ts`, `lib/NewChat.test.ts`, `lib/reasoningControl.test.ts` | the composer's upload chips and cap, its per-shape reasoning control, NewChat's prompt picker and live-only model picker with its refetch (M14: a remount starts from the latest refetched list, not the older boot list; M15: one group per endpoint in the list's order with the last-used choice preselected, none for one endpoint, none for an endpoint with every model hidden, an inconclusive refetch keeping each group as it was), the pure level rules; M8.6: `groupAttachments`/`pageCount`, PDFs in the accept list under vision only, a document dropped with the images on a model switch, the composer's one chip per PDF (first page, page count, tokens), the transcript card with a four-page strip and `+N more` opening the viewer at that page; NewChat's optional title (trimmed into the create, blank sent as null, `maxlength` 60; restored from and written to its uid-scoped key, cleared on create); NewChat in a project: the same picker, the create carrying the project, the per-project model/draft/title keys and the fallbacks to the user's model; M9.2a: `formatSize`'s GB tier, `describeUploadError` passing a structured `message` through and its 411/429/507 lines; `baseName`, `pastedName`, `droppedItems`, `planDrop` and the pages' base names; the project composer — the attach menu (its keys, focus and the no-vision hint), drops, pastes and picks planned into Uploads/ as a `first` batch and never the Simple upload, a folder and the per-message cap refused at once, the clash strip with its hint (a file named Uploads asked like any clash), ready, saved and failed chips, × on a project chip only forgetting it, × handing focus on in both modes, focus following a chip that changes state, Retry (waiting at the cap), picked files past the slots failed on chips, an attach across a model switch run again, a chip's refusal over its batch's notice, the live region the only voice and never speaking progress, named Dismiss buttons, Send waiting on busy chips; NewChat attaching for the picked model and saying a dropped project file stays in the project, and on a project's page saying under the picker whether the model reads files (nothing when the list doesn't say, nothing in a Simple chat); `pageNumbers`, `pageRanges`, `isCompletePageSet` (pages 1..n, and n the count when known) and `pageSetLabel` (an attachment's count as before, a tool's pages by number and the PDF's count); NewChat saying the picked model also sees pictures when its tools may show them, and not when only its row lacks tools, and its `@` picker listing the project's chats with messaging following the picked model |
+| `lib/NewProjectPage.test.ts`, `lib/PasswordInput.test.ts` | New project's page: focus, a plain create sending no password, Encrypt only when allowed, the name-not-encrypted note, the password rules, a refusal keeping the name and clearing the passwords, Cancel and Escape, no form without the right; the toggle: starts hidden, spell check / capitalise / correct off and the autocomplete token in both states, focus and caret kept, never submits, a password field again when the form's handler runs, hidden when emptied and on a fresh mount |
+| `lib/ProjectsHome.test.ts`, `lib/ProjectPage.test.ts` | the home's cards (count and time; a locked one by its name with a lock, "Locked project" for a null name) and New project as a link to `/p/new` (none without the right), "Loading…" before the list, a failure said rather than "none"; the page's chats as links, New chat, the empty/loading/failed states, Delete's confirm naming the project as it is now, a project already gone, a page left while Delete fetches never asking, the 404 state, no `.delete` class, nothing reported by a page left before its GET lands; M9.2a (through `ProjectPageHost.test.svelte`): tabs at every width (no container query or ResizeObserver in the source, the stable gutter kept), tabpanels labelled by their tabs with both mounted, the tabs' ARIA and keys, the remembered tab (a late read ignored after a pick, a file forcing Files unsaved), Chats closing an open viewer, the queue above the tabs, the confirm with and without files and with uploads running, cancelling it leaving the uploads alone and accepting it cancelling them before the DELETE and closing the viewer before `ondeleted`; a project deleted elsewhere (a 404 loading the page, or at Delete) cancelling what its queue holds, decisions included; dismissing the queue's last batch handing focus to the tab shown; deleting the open file with no row after it focusing the Files tab; the Chats tab's models line (display names sorted, an unlisted model by its id, a shared name with its endpoint's, nothing without chats or before the names arrive), a model whose chats read files marked "(reads files)"; the Chats tab reading Recent notes again when chosen again; what waits shown above Recent notes, counted on the Chats tab's label and read again when Chats is chosen again; a dismissal there telling the shell; each chat row's static waiting count, only where something waits; a card counting the files a chat changed since the owner last looked (nothing for none, or from an older server); the Files tab marked seen once its listing is shown — not while the remembered tab is unknown, not on Chats; a switch to Files listing, then marking; M19: a page request taken once per seq (and one set as the page mounts still focusing the heading), focusing the first waiting heading or the Chats tab, refused by a declined leave, ignored for another project |
+| `lib/ProjectPage.encrypted.svelte.test.ts` | an encrypted project's page: locked, the unlock form, a wrong password, Lock, the earlier expiry, Change password and the Files tab |
+| `lib/Sidebar.drilled.test.ts` | M19, a drilled project: the switcher (split from the name link, current first and eight others, All projects (N) past nine, New project only with create, waiting marks, closing on Escape and on a project change); the waiting line's count and words; Chats capped at five with Show N older and its marks, Show fewer withheld while the open chat is older, folding with "open chat inside" and the folded state stored; Recent files (rows, path, mark or time, fetching on revisions, never while folded, a failed refetch keeping rows, Retry) |
+| `lib/fileEdits.test.ts` | M19: every `api.files` and `api.projects` method classified as a file edit or not (an unclassified key fails), each edit bumping `fileEditRevision` once on success and not at all on a refusal; the feed's `files` event bumping `uploadRevision`, not `fileEditRevision` |
 | `lib/Trail.test.ts` | the header trail: a Breadcrumb nav of `li` ancestors with router hrefs, separators `aria-hidden`, a plain click routed and a modified one left to the browser, the flex weights and minimums that keep the title whole (from the source), the stub capped at the measured steps and re-measured on a face or size change, the phone rule's breakpoint read from the source and held to `DRAWER_QUERY` |
+| `lib/leaveGuard.test.ts` | the unsaved-work check: one confirm per navigation while the text is unchanged, asking again once it changes; declining (or a blocked confirm) asks every time; a clean editor asks nothing; a new guard or clearing forgets an answer |
 | `lib/FileBrowser.test.ts` (through `FileBrowserHost.test.svelte`) | the listing, the breadcrumb (always shown, first, All files current at the top; its size and weight from the source) and opening a folder (writing `history.state.folder` merged), new folder and its 409, rename, delete with the summary confirm, the drop handlers' `preventDefault`, the empty state, Upload folder hidden without `webkitdirectory`, opening and closing a file (scroll restored, focus on the heading and back on the row), the viewer's breadcrumb (focus on the folder's name), a folder opened from its row or the breadcrumb focusing its name at the top, a gone file, a delete and a rename made in the viewer (the row dropped at once, the list refreshed), the inputs' linked error messages; an upload landing mid-navigation re-asking the folder being opened; a drop going into the folder shown when it was dropped while a big folder is still read, named as the breadcrumb names it; an unreadable dropped folder refused alone; an upload replacing the open file refreshing the viewer; a failed folder open keeping the listing under an alert with Retry; after a failed open, an upload landing re-listing the folder shown; a popstate back to the folder shown winning over a late listing; a refresh of the folder shown keeping a failed open's error and its focused Retry, one of that folder clearing it, and a refresh landing a navigation in flight clearing it; Retry reading "Retrying…", taking no second press, a repeat failure a new alert; focus back on a menu's toggle after a cancelled delete, a failed summary or Download; Create/Save and Cancel buttons; the narrow row (markup, and the container query read from the source, since jsdom evaluates none); M9.4: each row's labelled checkbox outside the name, toggling and counted by the bar; Shift-click ranges both ways to the clicked box's state and the anchor moving; Shift+Space on keydown cancelling the keyup's click, and a Shift mousedown starting no text selection; Select all's checked, indeterminate and clearing states; Clear and Escape in the bar, focus on Select all; the selection cleared by another folder, pruned by a refresh, kept across opening a file and never saved; Delete with one selected asking the row's question and with more the union's, the rows dropped and the notice; a failed summary or delete keeping the selection; while a delete runs, the bar's Delete and Move… `aria-disabled`, never disabled, and a second press doing nothing; the live region emptied when the selection changes under it, so the next line is heard though it reads the same; the row menu's Move to… acting on its own row with more selected (the picker's own tree in place of the list, the folder being moved a disabled radio), Cancel and Escape returning focus to its opener; after a move the refresh, the cleared selection (the rest of it kept after a row's own Move to…), the notice and focus as after a delete; a refresh an upload's overtook asked again, focus on a row of the fresh list; a move whose refresh fails saying so with Retry, focus on the heading; a file opening (Back or Forward to it) closing the picker, which stays closed when the file does; rows keeping a scroll margin of the sticky bar's height, wrapped or not, and the row whose tick brings the bar scrolled clear of it; file drops off while the picker is open, and an upload landing refetching its tree and re-listing the hidden folder behind it; the marks — a dot and screen-reader words on a changed file and folder (none on an older server's rows), the listing first then one seen mark with an empty body, up to the listing's `seen_upto` (null included; none from an older server), the visit's later listings against the replaced stamp (the floor when never looked, none without word), one asked meanwhile waiting for it, the mark's own refresh keeping the marks and a change taken back losing its own, nothing marked seen while hidden or by a visit that ends first, nor while the browser tab is in the background (its return listing afresh and marking then), the next visit's listing cleared, a failed mark quiet |
 | `lib/MovePicker.test.ts` (through `MovePickerHost.test.svelte`, whose `bump()` moves `revision` on) | the action row pinned (sticky, rows keeping a scroll margin of its measured height); the heading focused on open and every folder in one GET, fully expanded under All files as nested lists, with no breadcrumb, `aria-current` or button left of the old navigation; the tree built from `parent_id` whatever the flat order, each level in the order sent, a folder whose parent isn't listed left out; sixteen levels deep, `--levels` set from the deepest, each radio described by where it sits; a native radio group — a fieldset with the Destination legend, a labelled radio per row, one checked (All files at first) with the highlight following it, the descriptions `hidden` and outside the rows, choosing sending nothing; only the current folder's row `.current` and tagged "current folder", the picker still opening at All files; a folder being moved disabled with everything under it, and only it saying why; Move here `aria-disabled` with the current folder chosen, sending nothing, and live anywhere else; New folder made inside the chosen folder ("In All files › docs"), then the tree refetched, the new folder chosen and Move here focused, a taken name said, Escape leaving only the naming; New folder at the top by default, and one made whose refetch failed shown and chosen anyway; New folder into a chosen folder that has gone saying so and falling back to All files without a notice; a change of revision refetching the tree, the chosen folder kept while it is there, and one gone or now inside a folder being moved falling back to All files with its notice, choosing again clearing it; "Moving…" taking no second press, then handing over the answer and the destination; a refusal said with the picker kept and the tree refetched, choosing elsewhere clearing it, a destination gone said and falling back to All files without a notice; Cancel and Escape; a failed folder list said with Move here still aimed at All files, a revision then loading the tree; the clashes asked one at a time, Merge only for a folder meeting a folder and never Replace, the last answer sending them all; Keep both and Skip for a file meeting a folder and a folder meeting a file; "Do the same": Merge answering only the merges listed (and saying so), Keep both and Skip then every clash listed, from the first question covering everything listed, never reaching a name a merge finds later (it comes back and is asked), and past the listed clashes or the answer cap a standing choice for just what of each kind is left; a merge's next 409 asking only what is new under its lead line, sending every answer so far; past the answer cap one question per kind left, from the counts, the rest of the merges getting Merge; the strip's Cancel and Escape sending nothing ("Nothing was moved."), the same folder still chosen and a fresh press starting over; a change of revision while a clash is asked refetching the tree only once the strip is cancelled; a 409 with nothing to ask shown as a refusal and not resent |
-| `lib/FileViewer.test.ts`, `lib/fileWords.test.ts` | the never-swap banner (an upload landing, back on the tab, a chat's newer version, deleting the held version; Show it and Show changes; the live announcement), who wrote each version in History and the facts line (the verbs, " · undone", "put back to v3 (reply undone)", a clipped and linked title, "a deleted chat", one applied from a proposal "applied by you, proposed by “Writer”"); each reader's body (text and `.md` Rendered/Source with the truncated note, image, PDF pages with the limited note, a page failing to load asking for the pages once more and reloading those that failed and another failure ending it, `no_preview` reloading into the card, the stored card), History (paging, View and its banner, Restore hidden for the current bytes, the delete confirm worded from `frees_bytes`), Download following the version shown, a stale body answer dropped, rename (with Save and Cancel buttons), file delete, close, the gone file; the heading focused once it names the file, and not when focus went somewhere shown meanwhile; uploads landing reloading the entry and History as far as it was paged (through `FileViewerHost.test.svelte`); a version deleted from an older page keeping that page, focus on its neighbour; the folder label, delete, version ("uploaded with Replace") and type wording; M9.4: Delete all older versions shown beside the History heading only with older versions, asking from the summary for the version shown as current (cancelling sends nothing, focus kept), on confirm deleting below it, back to current, refreshed, focus on History and announced, `aria-disabled` while another action runs, never disabled, so focus stays, a refusal said; a summary of none asking nothing, re-fetching the entry and History, saying so, focus on History; none removed (deleted while it asked) said as none left, never "Deleted 0"; Delete file keeping focus through its summary and a dismissed confirm; the live region emptied as Delete all older versions, Restore and a version delete start, so the same outcome twice is heard twice; the words for deleting several, deleting older versions (nothing about space for empty ones), the selection count, each clash kind (the upload's three unchanged, and the merge), the coverage hint, the "for the rest" questions, the move's leads and what a move did ("Nothing was moved." for a folder whose merge moved nothing) — with no Replace anywhere; a version's confirm naming the chats keeping it; the attach wording (`cantAttachReason` with the UTF-8 remedy, `attachRefusal` from every structured refusal and the plain 404s, `notAttached`), `sentVersionLine`'s cases and `pathChanged` on a shortened label; `changedFilesLine` (none, or anything but a whole count, saying nothing) |
+| `lib/FileViewer.test.ts`, `lib/fileWords.test.ts` | the never-swap banner (an upload landing, back on the tab, a chat's newer version, deleting the held version; Show it and Show changes; the live announcement), who wrote each version in History and the facts line (the verbs, " · undone", "put back to v3 (reply undone)", a clipped and linked title, "a deleted chat", one applied from a proposal "applied by you, proposed by “Writer”"); each reader's body (text and `.md` Rendered/Source with the truncated note, image, PDF pages with the limited note, a page failing to load asking for the pages once more and reloading those that failed and another failure ending it, `no_preview` reloading into the card, the stored card), History (paging, View and its banner, Restore hidden for the current bytes, the delete confirm worded from `frees_bytes`), Download following the version shown, a stale body answer dropped, rename (with Save and Cancel buttons), file delete, close, the gone file; the heading focused once it names the file, and not when focus went somewhere shown meanwhile; uploads landing reloading the entry and History as far as it was paged (through `FileViewerHost.test.svelte`); a version deleted from an older page keeping that page, focus on its neighbour; the folder label, delete, version ("uploaded with Replace") and type wording; M9.4: Delete all older versions shown beside the History heading only with older versions, asking from the summary for the version shown as current (cancelling sends nothing, focus kept), on confirm deleting below it, back to current, refreshed, focus on History and announced, `aria-disabled` while another action runs, never disabled, so focus stays, a refusal said; a summary of none asking nothing, re-fetching the entry and History, saying so, focus on History; none removed (deleted while it asked) said as none left, never "Deleted 0"; Delete file keeping focus through its summary and a dismissed confirm; the live region emptied as Delete all older versions, Restore and a version delete start, so the same outcome twice is heard twice; the words for deleting several, deleting older versions (nothing about space for empty ones), the selection count, each clash kind (the upload's three unchanged, and the merge), the coverage hint, the "for the rest" questions, the move's leads and what a move did ("Nothing was moved." for a folder whose merge moved nothing) — with no Replace anywhere; a version's confirm naming the chats keeping it; the attach wording (`cantAttachReason` with the UTF-8 remedy, `attachRefusal` from every structured refusal and the plain 404s, `notAttached`), `sentVersionLine`'s cases and `pathChanged` on a shortened label; `changedFilesLine` (none, or anything but a whole count, saying nothing); M17's hand edit: offered only on the current whole text without old Mac breaks, a CRLF text opened and left not dirty, Save, changed since with Show changes and Overwrite, an Overwrite refused or moved again keeping the text, Cancel and the leave guard (one confirm per Overwrite press; an accepted leave with the viewer still open asking again once more is typed), a refresh never re-seeding and a file gone elsewhere keeping the text |
 | `lib/diff.test.ts`, `lib/DiffView.test.ts`, `lib/ChangedFiles.test.ts` | the line diff (the common head and tail trimmed, Myers on small cases, blocks with three lines of context and never a one-line gap, line endings alone, a missing final break marked, both bounds answering `too_many` quickly); the view's `<ins>`/`<del>` with hidden labels and text nodes only, gaps opening in place, the summary, every state (loading, failed with Try again, this version or the earlier one deleted — with an edit's fallback — not text, too large, too many, no change, line endings), the whole text's first 500 hidden characters boxed and the rest marker text, given `texts` past the bounds or with the file read in part the text applying it would leave, whole, with nothing to download, a bidi control or zero-width character a marker and never live in the line (an emoji's joiner kept, each line isolated), and that `DiffView` and `diff.ts` are only ever imported dynamically; the changed-files callout (one line per distinct file with its version, Created vs Changed, a deleted file's wording, at most three then "and N more" opening the fold, Show changes from the turn base to the reply's last version, Open; Undo only when given, named for the reply and inert while Undo asks; while the reply runs the server's lines, first changed first, nothing to open and no Undo; a path's hidden characters markers in both; each callout's group named by its own title) |
 | `lib/scrollContainment.test.ts` | the transcript scroller (`ChatView`'s `.scroll`) and the before/after view's (`DiffView`'s `.diff`) are positioned boxes, so the screen-reader-only text inside them (`.sr-only`, absolutely positioned) is clipped by them instead of stretching the page — read from the components' own CSS (on a phone the chat had scrolled below the whole app once a reply changed files); the waiting line's list and Recent notes likewise; the questions above the composer, the project page's waiting lists and the sidebar's list (a project chat row's hidden count) likewise. The `.waiting-stack` is a positioned, capped scroller and the only child of `.bottom`'s flex column that shrinks; `.scroll-wrap` keeps a floor, the activity bar a `dvh`/rem cap that counts its padding and border (`box-sizing: border-box`), and the waiting lists have no cap of their own at any width. |
 | `lib/TextBody.test.ts`, `lib/preview.test.ts`, `lib/PreviewFrame.test.ts` | the view chips (Rendered/Preview/Source/Text, then Changes comparing the shown version with its `previous_id`; a page too large to preview opening as Source with its line); the preview's name rule, conservative size limit (UTF-16 at 1.5×) and the scripts-or-stylesheet test; the frame's `sandbox=""` pinned (never `allow-scripts` or `allow-same-origin`, source and DOM), its title and no referrer, a drawing's `<img>` falling back on `error`, the hint and the note |
@@ -10137,7 +11139,7 @@ runs as an asyncio task and the test pokes it through other requests
 | `lib/api.test.ts`, `lib/sse.test.ts`, `lib/sendFailure.test.ts`, `lib/router.test.ts`, `lib/time.test.ts` | fetch-level contracts (abort, keepalive, wire bodies; the project routes' paths and bodies, `project_id` only when given; `admin.modes`' GET and JSON PUT; every `admin.disk` call's path, method, JSON type and body, and a refusal keeping its structured detail; the Project Mode hook firing once per refusal from `request()`, a send in both shapes, reattach, `saveDraft`, `attachments.text` and the upload XHR with the caller still getting the `ApiError`, never for another 403, the code on another status, a 403 without a JSON body or the XHR's other refusals, and a replaced or unregistered listener not called; M9.2a: every files endpoint's path, method and body (`folders` one GET unwrapped to the list; M9.4: move, delete several and delete older versions — ids in bodies, the version in the query), the byte URLs, and the upload XHR — headers, ids-only query, `send(file)`, progress and `onSent`, a structured 429 with `retryAfter`, a proxy's HTML error, abort, network failure), the 422 guards `isContextOverflow` and `isImagesOverBudget` with their malformed-body controls and `isMoveConflicts` recognising a move's 409 by its shape and nothing else, `parseSSE`, the send-failure → availability mapping, the `images_over_budget` sentence, path ↔ route round trips (the file suffix and its null paths; `/admin/disk`, admin-only, with `/admin/disk/x`, `/admin/disks` and `/disk` null), UTC parsing, server-clock skew and `relativeTime` (the year of another year's date, the server clock by default); `files.attach`'s path and body, `attachments.text` refusing an octet-stream answer; an end after the reply ran out of pictures worded by that, on the stream and in a buffered body (`sendFailure`); a send's `carry` on both shapes and no `carry` key when there is none; the waiting view's and the mail summary's routes; a send answering a question that no longer waited worded as that, never as a reply running elsewhere (`sendFailure`); `filesSeen`'s bodies (empty, a listing's stamp or null) and a listing's `?since=`, encoded; `proposals.get`, `apply` and `applyAll`'s paths (ids encoded) and bodies (`confirm_changed` only when given), and `proposalRefusalOf` reading status, code, message and `gone` from the detail or the body and nothing else; an end the relayed-text rule brought about (`relayed_refusals`) worded by it with no advice, streamed and buffered, the count read only when it is one, a loop-guard end never, and the other ends unchanged; a send's `draft_seen` on both shapes (null kept, omitted left out); `upstream_failed` with `files_pending` never saying the message is back |
 | `lib/toggles.test.ts`, `lib/sidebarState.test.ts`, `lib/runViews.test.ts`, `lib/contextMeter.test.ts`, `lib/copy.test.ts` | server-synced defaults with the uid-scoped mirror, the sidebar key/hint pair, the viewed-runs record, meter arithmetic and compact reasons, clipboard outcomes |
 | `lib/morph.test.ts`, `lib/Markdown.live.test.ts`, `lib/Markdown.static.test.ts` | in-place patching keeping node identity across chunks, the live vs `{@html}` paths, one copy button per `<pre>`; the math engine landing swaps source text for MathML on both paths |
-| `lib/Dialog.test.ts`, `lib/Panel.test.ts`, `lib/SummaryDialog.test.ts`, `lib/SystemPromptViewer.test.ts`, `lib/TextAttachmentViewer.test.ts`, `lib/Icon.test.ts`, `lib/Sidebar.test.ts`, `lib/Settings.test.ts` | the modal and non-modal shells (`showModal` vs `show()`, close paths, focus), the three viewers rendering exact text (and the attachment viewer's Rendered/Source switch for a `.md` name: sanitized render, the `<pre>` on Source, the size ceiling, no switch for `.txt` or a stub), the SVG icons (twelve names, each its own drawing), the sidebar hidden on desktop (`hidden` on the aside, not inert; the source's `.sidebar[hidden]` rule; the drawer ignoring the flag), its Hide beside the logo and `focusToggle`, the gear geometry, the project card's upload line and its wording, the sidebar's modes (the switcher as a disclosure — keys never navigate; Escape from the button or, mouse-opened, from anywhere; a press outside or focus moving out closes it, a blur to nowhere does not — the tinted Project Mode, project cards, the list's loading/failed/empty states, inline New project, a project's chats and their states, `aria-current` on its own page, the grouping on the server's clock), the settings page; the Text section: four sizes and ten faces with the server's choice checked and applied, a click applying at once with its hint and the full four-key PUT, the default removing the attribute; the text viewer for a project attachment: the five version lines, "Open it in Files" closing the viewer before navigating, one file GET adding "Now" (a shortened label compared by its tail), the download named by the base name; the system-prompt viewer's intro saying the model sees pictures of the files, naming `view_file`, when it is among the tools; the sidebar's project chat rows with a static waiting count, spoken inside the link and in the tooltip; a sidebar project card's changed-files line after its other lines |
+| `lib/Dialog.test.ts`, `lib/Panel.test.ts`, `lib/SummaryDialog.test.ts`, `lib/SystemPromptViewer.test.ts`, `lib/TextAttachmentViewer.test.ts`, `lib/Icon.test.ts`, `lib/Sidebar.test.ts`, `lib/Settings.test.ts` | the modal and non-modal shells (`showModal` vs `show()`, close paths, focus), the three viewers rendering exact text (and the attachment viewer's Rendered/Source switch for a `.md` name: sanitized render, the `<pre>` on Source, the size ceiling, no switch for `.txt` or a stub), the SVG icons (sixteen names, each its own drawing), the sidebar hidden on desktop (`hidden` on the aside, not inert; the source's `.sidebar[hidden]` rule; the drawer ignoring the flag), its Hide beside the logo and `focusToggle`, the gear geometry, the project card's upload line and its wording, the sidebar's modes (the switcher as a disclosure — keys never navigate; Escape from the button or, mouse-opened, from anywhere; a press outside or focus moving out closes it, a blur to nowhere does not — the tinted Project Mode, project cards, the list's loading/failed/empty states, inline New project, a project's chats and their states, `aria-current` on its own page, the grouping on the server's clock), the settings page; the Text section: four sizes and ten faces with the server's choice checked and applied, a click applying at once with its hint and the full four-key PUT, the default removing the attribute; the text viewer for a project attachment: the five version lines, "Open it in Files" closing the viewer before navigating, one file GET adding "Now" (a shortened label compared by its tail), the download named by the base name; the system-prompt viewer's intro saying the model sees pictures of the files, naming `view_file`, when it is among the tools; the sidebar's project chat rows with a static waiting count, spoken inside the link and in the tooltip; a sidebar project card's changed-files line after its other lines |
 
 jsdom lays out nothing and cascades no styles (the suites shim `matchMedia`,
 `showModal` and `scrollIntoView`), so the frontend suites assert tokens,
@@ -10151,11 +11153,16 @@ element geometry.
 Two stages. `node:18-alpine` runs `npm ci` and `npm run build` in `web/`;
 `python:3.12-slim` copies `pyproject.toml`, `README.md`, `LICENSE` and
 `bungalow/`, runs `pip install --no-cache-dir .` (no apt step), then copies
-the built bundle to `/app/web/dist`. `main._static_dir` looks for `web/dist`
+the built bundle to `/app/web/dist`. It sets
+`MALLOC_MMAP_THRESHOLD_=1048576` and `MALLOC_TRIM_THRESHOLD_=0` (glibc
+otherwise kept ~2.6× an image-bearing send's bytes resident after its
+reply) and `EXPOSE 8000`. `main._static_dir` looks for `web/dist`
 relative to the cwd first (`WORKDIR /app`), then relative to the package, so
 the same code serves the container and a repo-root dev run. `pyproject.toml`
 ships `bungalow/migrations/*.sql` as package data; an install without them
-has no schema.
+has no schema. The hand-run down scripts in `bungalow/migrations/down/` are not
+package data: a pip install lacks them, while the image has them through
+its copy of `bungalow/`.
 
 `CMD` is `uvicorn --factory bungalow.main:create_app --host 0.0.0.0 --port
 8000 --timeout-graceful-shutdown 3`. The flag is load-bearing: without it
@@ -10166,9 +11173,11 @@ Docker's stop grace SIGKILLs the process. At 3 s uvicorn cancels the
 request-handler tasks (subscribers only — the generation task is hub-owned and
 is what the drain winds down). Accepted trade-off: a client attached at
 shutdown misses the `cancelled` terminal event and refetches on reconnect; the
-drain guarantees DB integrity, not delivery. Budget: 3 s + the 5 s drain bound
-(`streamhub.WIND_DOWN_TIMEOUT_S`) + client close must fit inside the
-container's stop grace.
+drain guarantees DB integrity, not delivery. Budget: 3 s + 5 s (the
+concurrent waits for stopped probes, finalizers, renders and disk actions,
+`main.PROBE_SHUTDOWN_WAIT_S` / `filestore.FINALIZE_WIND_DOWN_S`) + 5 s (the
+drain, `streamhub.WIND_DOWN_TIMEOUT_S`) + client close — 13 s at worst —
+must fit inside the container's stop grace.
 
 `.dockerignore` keeps `.git`, `.venv`, `data`, `node_modules`, `web/node_modules`,
 `web/dist`, `__pycache__`, `*.egg-info`, `.pytest_cache`, `docs`, `.github`,
@@ -10180,8 +11189,10 @@ container's stop grace.
 |---|---|---|
 | `ports` | `127.0.0.1:8080:8000` | a bare `docker compose up` must never publish an auth-less port on every interface |
 | `volumes` | `./data:/data` | the DB and the `attachments/` and `project-files/` trees — one volume, the only copy of user data (`cache/` beside them is derived and never backed up) |
-| `stop_grace_period` | `15s` | fits the shutdown budget above (the scheduler's wait runs inside the drain's bound, adding none); Docker's default 10 s leaves under 2 s for the drain's rollback commits |
-| `mem_limit` | `4g` | the number the app reads back (`bungalow.memory`) to derive its upload ceilings (`limits.ceilings`: a sixteenth for the upload, a page per 64 MiB); must cover the app's ~100 MB baseline, the image-decode envelope (~4x raw RGBA per decode at `attachments.MAX_IMAGE_PIXELS`, `TRANSCODE_CONCURRENCY = 2` → ~800 MB), two `pdf.RENDER_CONCURRENCY` render children (budgeted at `limits.RENDER_ENVELOPE_BYTES`, 160 MiB each, under a 512 MB address space), up to `limits.UPLOAD_CONCURRENCY` (4) upload bodies at `UPLOAD_READ_FACTOR` 2x their size while read (the app-wide `_upload_gate`, one per user through `_upload_slot`, at the cap in force), and a send's images at ~1.7x their stored size while its request is built and sent (weighed at `WEIGHT_FACTOR` 3). The fixed terms are `limits.fixed_envelope(cap)`: 100 + 800 + 320 = 1220 MiB plus the upload reads (160 MiB at the 20 MB default, 2 GiB at a 256 MB cap); what is left is the send budget |
+| `ulimits: core: 0` | — | no core dumps (key material; see "Backend modules: encrypted projects") |
+| `stop_grace_period` | `15s` | fits the shutdown budget above (the scheduler's wait runs inside the drain's bound, adding none); Docker's default 10 s is under the 13 s worst case and would cut the drain off |
+| `memswap_limit` | `4g` | equal to `mem_limit` means no swap: Docker otherwise grants as much again as swap, so the app would page past the number it sized its budgets by |
+| `mem_limit` | `4g` | the number the app reads back (`bungalow.memory`) to derive its upload ceilings (`limits.ceilings`: a sixteenth for the upload, a page per 64 MiB); must cover the app's ~100 MB baseline, the image-decode envelope (~4x raw RGBA per decode at `attachments.MAX_IMAGE_PIXELS`, `TRANSCODE_CONCURRENCY = 2` → ~800 MB), two `pdf.RENDER_CONCURRENCY` render children (budgeted at `limits.RENDER_ENVELOPE_BYTES`, 160 MiB each, under a 512 MB address space), up to `limits.UPLOAD_CONCURRENCY` (4) upload bodies at `UPLOAD_READ_FACTOR` 2x their size while read (the app-wide `_upload_gate`, one per user through `_upload_slot`, at the cap in force), and a send's images at ~1.7x their stored size while its request is built and sent (weighed at `WEIGHT_FACTOR` 3). The fixed terms are `limits.fixed_envelope(cap)`: 100 + 800 + 320 + 256 (one password derivation, `KDF_ENVELOPE_BYTES`) = 1476 MiB plus the upload reads (160 MiB at the 20 MB default, 2 GiB at a 256 MB cap); what is left is the send budget |
 | `logging` | `json-file`, `max-size: "10m"`, `max-file: "5"` | Docker's json-file default never rotates; applies when the container is recreated, not on a restart |
 | `restart` | `unless-stopped` | an OOM kill under `mem_limit` must not leave users without the app; an explicit `docker compose stop` still sticks |
 | `environment` | bare `BUNGALOW_*` names (the three file-store limits, `BUNGALOW_MAX_TOOL_STEPS`, `BUNGALOW_MAX_FILE_CHANGES`, `BUNGALOW_MAX_MESSAGES`, `BUNGALOW_HOP_BUDGET` and `BUNGALOW_AUTO_CAP` among them) | host pass-through; a host variable that is set but empty arrives as an empty string, which `config.py` reads as the default — except `BUNGALOW_ADMIN_GROUP` (empty = no group confers admin) and `BUNGALOW_ADMIN_USERS` (empty = no fallback admins), which keep a literal read |

@@ -11,7 +11,12 @@ are added one at a time, only when they earn their place. See
 ![Bot Bungalow — a conversation](docs/screenshots/chat.png)
 
 <details>
-<summary>More screenshots — code blocks, and the mobile layout</summary>
+<summary>More screenshots — Project Mode, code blocks, and the mobile layout</summary>
+
+In Project Mode a chat reads and changes the project's files, and its
+reply lists the files it changed, with an Undo:
+
+![A project chat that created a file](docs/screenshots/project.png)
 
 ![Fenced code blocks in a reply](docs/screenshots/code.png)
 
@@ -34,16 +39,27 @@ a model, chat. [Project Mode](#projects) starts off; turn it on under
 *Modes* at the top of the same page if you want projects. Data lives in
 `./data/` (the SQLite database and the `attachments/` and `project-files/`
 trees beside it) — that directory is the
-only copy of all user data; back it up. The database runs in WAL mode, so copy it with
-`sqlite3 data/bungalow.db ".backup <file>"` (or copy the `-wal` file with
-it); a bare `cp` mid-write can be inconsistent. Take the database first and
+only copy of all user data; back it up. While the app runs, a plain copy of
+`bungalow.db` is not a backup: recent changes are in the `-wal` file beside it.
+Copy it with
+
+```sh
+docker compose exec bungalow python -m bungalow.maintenance backup /data/backup.db
+```
+
+which checks the copy too. It lands in `./data/backup.db`, owned by root like
+everything there; it never overwrites a file, so give each copy its own name. Take the database first and
 the files after it: then every file the copy's rows name is in the copy,
 unless a file was deleted in the app between the two copies.
 `data/cache/` holds previews made on demand and `*.part` files are uploads
 in progress; neither needs backing up (see [Project files](#project-files)).
 
 The shipped compose file binds `127.0.0.1` only. **Never expose single-user
-mode on a network** — it trusts every request. Multi-user means a reverse
+mode on a network** — it trusts every request. It answers at `localhost`, at
+a bare IP address and at the names in `BUNGALOW_ALLOWED_HOSTS`
+(comma-separated), and refuses any other: a web page could otherwise point
+its own name at your machine and act as you. The variable holds your user
+name; to turn the mode off, unset it (`false` or `0` refuses to start). Multi-user means a reverse
 proxy (below). Deployment-specific overrides (real port, network, header
 names) belong in an uncommitted `compose.override.yml`.
 
@@ -62,13 +78,17 @@ those headers and nothing else. Header names are configurable:
 | `BUNGALOW_ADMIN_GROUP` | members of this group are admins | `admins` |
 | `BUNGALOW_ADMIN_USERS` | comma-separated uid fallback for proxies that don't forward groups | *(empty)* |
 | `BUNGALOW_PROXY_SECRET` | optional shared secret the proxy must send (see the hard requirements below) | *(empty = off)* |
+| `BUNGALOW_ALLOWED_HOSTS` | host names the app answers to, comma-separated, beside `localhost` and bare IP addresses | *(empty = any)* |
 | `BUNGALOW_PROXY_SECRET_HEADER` | the header it arrives in | `X-Bungalow-Proxy-Secret` |
 
 A variable set to an empty value reads as its default — `NAME=` in an env
 file, or a compose pass-through of a host variable that is set but empty —
 for every variable except two whose empty value means something:
 `BUNGALOW_ADMIN_GROUP` empty means no group confers admin, and
-`BUNGALOW_ADMIN_USERS` empty means no fallback admins. (An empty
+`BUNGALOW_ADMIN_USERS` empty means no fallback admins. Names, groups and the
+proxy secret are read as UTF-8 (before 0.3.0, as Latin-1); a uid with other letters keeps
+the reading it always had, and `BUNGALOW_ADMIN_USERS` matches it as you write
+it. (An empty
 `BUNGALOW_PROXY_SECRET` is simply off, not a required empty secret.)
 
 Requests without the uid header are rejected (401). There is no default user
@@ -113,13 +133,19 @@ Two rules the deployer must enforce — Bungalow cannot enforce them for you:
    loopback-only port bind (or an internal Docker network). A client who can
    reach the app directly can be anyone — including an admin.
 
+Rule 2 covers browsers too: where one can reach the app's port directly, a
+web page can point its own name at that address and write the identity
+headers itself. Set the secret below, or list the app's own names in
+`BUNGALOW_ALLOWED_HOSTS` (then `localhost`, bare IP addresses and those names
+are the only ones answered).
+
 If you cannot guarantee rule 2 — the app shares a Docker network with
 services you do not fully trust, say, because the LLM endpoint's hostname
 only resolves there — set `BUNGALOW_PROXY_SECRET` and have the proxy send it
 on every request. With it set, a request that does not carry the matching
 value in `BUNGALOW_PROXY_SECRET_HEADER` is refused (401) before its identity
 headers are read, so a neighbour that can reach the port directly gets
-nothing. Mint one with `openssl rand -hex 32` and keep it out of version
+no data: only the empty page and the API's description answer without it. Mint one with `openssl rand -hex 32` and keep it out of version
 control (the compose override or an env file). Caddy:
 
 ```
@@ -142,7 +168,7 @@ the direct-reach path only. Single-user mode ignores it.
 ## Conversations
 
 A conversation pins its endpoint and model when it is created and never
-switches. Each one has a URL, `/c/<id>`, that survives a reload and can be
+switches; to carry it on with another model, [fork it](#forking). Each one has a URL, `/c/<id>`, that survives a reload and can be
 bookmarked or opened on another of your devices; an id that is not yours —
 or no longer exists — lands on a not-found page offering a new chat, the
 same either way. A new conversation takes its title from the start of your
@@ -168,10 +194,43 @@ the two apart, it stops nothing and says "Another of your devices is also
 sending here. Stop it from that device, or try again in a moment." In a
 project, Stop and Undo also work on a reply a chat wrote by
 itself to answer another chat, as [Automatic answers](#automatic-answers)
-describes. In the composer,
+describes. **Regenerate**, in the ⋯ menu under the latest reply, asks the
+model again: the reply is taken back as Undo takes it, and the same message
+(text, attachments and reasoning level) goes again to the chat's model as
+it is set now, while whatever you have typed in the composer stays where it
+is. It asks first only when Undo would (the reply changed files, or sent or
+carried messages); the old reply is not kept, so fork first to compare. If
+the message can't be sent again — the model's window shrank, say — it comes
+back to the composer instead. It isn't offered on a reply a chat wrote by
+itself. In the composer,
 Enter starts a new line; Ctrl+Enter (Cmd+Enter on a Mac) sends, as does the
 Send button — on a phone, where the on-screen keyboard's Enter is a newline
 too, the button is the way.
+
+### Forking
+
+**Fork from here**, in the ⋯ menu beside any of your messages and under
+any reply, starts a new chat holding a copy of the conversation up to that
+point. You choose its title (the old one plus " (fork)" by default) and its
+model — any model available now, so a fork is also how a conversation
+moves to another model. Forking from one of your messages copies what came
+before it and puts that message in the new chat's composer, as a draft
+(its attachments are not copied; attach them again). The dialog first works
+out whether the copy fits the model you picked; when it doesn't, fork from
+an earlier message, or tick *Leave out the oldest part*, which keeps the
+oldest exchanges on screen but doesn't send them; the model is told only
+that they were left out (and keeps the source's own summary, if it had one).
+The fork stays in the same project as its source (a Simple chat forks to a
+Simple chat), with a line at the top saying where it was copied from and a
+marker after the last copied message. Copied replies show, in grey, the
+model that wrote them when it isn't the fork's. Copied history is history
+only: Undo and *Apply* on a copied reply's proposed changes work in the
+chat it came from, never in the fork, and the notes and questions the
+source sent stay with it. The copy is independent: what you later undo or
+delete in the source stays in the fork, and the fork's uploads count
+toward your usage figure again (on disk they share the bytes). When the source's endpoint was removed or its model
+is unavailable, the notice above the composer offers *Continue with
+another model*, which opens the same dialog at the last finished reply.
 
 The conversation list is a sidebar on a wide screen and a drawer on a
 phone. On a wide screen the button beside the logo hides the sidebar
@@ -180,8 +239,9 @@ is remembered on that device, per user, and the page paints that way from
 the first frame. On a phone the header button opens the drawer, and the
 button beside the logo or a tap outside closes it.
 
-Every assistant reply has a copy button that copies the reply's markdown
-source, and every code block has one of its own. Copying shows "Copied" for
+Every message has a copy button — a reply's copies its markdown source,
+yours (**Copy message**, beside it) its text — and every code block has one
+of its own. Copying shows "Copied" for
 a moment; when the browser exposes no clipboard API — plain `http` on
 anything but `localhost` is the usual reason — the button says so instead of
 silently doing nothing.
@@ -200,13 +260,25 @@ without one; if the renderer fails to load, formulas stay as written and
 say so on hover until the page is reloaded. Reasoning traces and rendered markdown attachments get the
 same treatment; a compaction summary is shown as plain text and does not.
 
+Replies and your own messages are shown formatted. **Show plain text**, in the header, shows
+every message and its reasoning exactly as stored instead (**Show
+formatted** goes back); the choice is remembered for that chat in this
+browser.
+
+Three buttons in the conversation's right margin move through it:
+**Previous user message** and **Next user message** (also Alt+↑ and
+Alt+↓) jump between your messages, and **Jump to latest** goes to the end
+(greyed while you are already there). They are always shown, in a margin
+the conversation keeps clear, so they never cover text.
+
 Timestamps are stored in UTC and shown in your local time zone: hover a
 message on a desktop, tap it on a phone. A date line separates one day's
-messages from the next.
+messages from the next. With models from more than one endpoint, the
+new-chat picker groups them under each endpoint's name.
 
 The composer's reasoning control depends on the model: a **Reasoning**
-checkbox for a model with a real off switch, a **Reasoning effort** select
-for one that takes an effort level but cannot be turned off, and no control
+checkbox for a model with a real off switch, a **Reasoning** select (its
+accessible name *Reasoning effort*) for one that takes an effort level but cannot be turned off, and no control
 at all for one that reasons on its own terms (or not at all) — the admin
 decides which, per model (see [Reasoning presets](#reasoning-presets)). A
 new conversation starts at the model's default; the conversation then
@@ -229,14 +301,19 @@ its number of chats and when it was last active — and, once a chat has
 changed some of its files since you last looked at them, how many ("2 files
 changed"; see [Changing files](#changing-files)).
 
-Create a project with *New project* and a name, in the sidebar or on the
-Projects page. A project's page, `/p/<id>`, holds its [files](#files) and
+Create a project with *New project*, in the sidebar or on the Projects
+page: it opens its own page, `/p/new`, for the name. A project's page, `/p/<id>`, holds its [files](#files) and
 its chats, starts a new chat and deletes the project; Files and Chats are
 two tabs, and the page remembers the tab you last chose for that project on
 that device. Its name is renamed in the header like a chat title. The header
 leads back up: "Projects › Garden" on a project's page, "Projects › Garden ›
-Beds" in one of its chats, each step a link (on a phone, only the nearest). Opening a project turns the sidebar into its list of chats, with
-*New chat* at the top and a link back to all projects. A chat in a project
+Beds" in one of its chats, each step a link (on a phone, only the nearest). Opening a project turns the sidebar into that project: a link back to all
+projects, its name, and beside it an arrow that switches to another project
+(or starts a new one); *New chat*; a line saying how many questions and
+answers wait in its chats, which opens their list on the project's page;
+its five most recent chats, with *Show N older*; and *Recent files*, the six
+files changed most recently, a dot on those a chat changed since you last
+looked. Chats and Recent files each fold, and stay folded on that device. A chat in a project
 is an ordinary conversation — one model, its own optional system prompt,
 its own title, sent to the model exactly as a Simple chat would be, save
 the [notes, questions and answers other chats of the project leave
@@ -286,6 +363,75 @@ its attachments, which a notice names so they can be attached again), and the
 hourly [janitor](#project-files) keeps running. While it is off nobody can open, change or delete a project or its
 chats — only an admin's Project cleanup on the [Disk](#disk) page still
 deletes idle projects; Simple Mode never notices.
+
+### Encrypted projects
+
+A project can be **encrypted** when it is created: tick *Encrypt this
+project* on the New project page and choose a password (12 characters or
+more; the eye button beside a password field shows what you typed). Its
+chats' titles, drafts, system prompts and summaries, and every message and
+reasoning in it are stored encrypted with a key only that password opens.
+**Its name is not encrypted**: it is stored in plain text, so it shows
+while the project is locked, and anyone with the database or a backup can
+read it. **There is no recovery**: forget the password and
+nobody can open the project, an admin included, and there is no way to
+export it or turn the encryption off later.
+
+The project opens with its password, in that browser only. It stays open
+until 2 hours pass with nothing done in it (looking at your list of projects,
+or leaving one of its chats open, doesn't count), or 12 hours after you unlocked
+it, whichever comes first; the project's page says until when. If you were
+editing a file by hand when it closed, your changes come back once you unlock
+it on that same page; *Lock* asks before discarding them. A restart of
+the app locks every project. *Lock* on the project's page locks it on every
+device at once: a reply you are having written finishes and is saved, but
+stops showing until the project is unlocked again; an automatic reply
+stops (below). *Change password* asks
+for the current one and locks it on your other devices. It changes only
+what opens the project's key, not the key: an old copy of the database
+still opens with the old password. Locked, the
+project shows its name with a lock, its number of chats and when it was
+last active, and opening it, or any of its chats, asks for the password.
+
+Its Files work as in any project, and so do its chats' attachments and
+file tools: the files, their previews, the attachments and the file and
+folder names are stored encrypted too. While it is locked the Files tab
+and Recent files are hidden. A system prompt saved to *My prompts* from
+one of its chats is stored in the library unencrypted (the page says so
+first).
+
+Its chats send messages to each other and answer automatically, as in any
+project; the messages, the chat titles they carry and a run's first words
+are stored encrypted. Automatic replies need the project's key, so the key
+stays on the server until the automatic replies your message set off have
+finished, wait for you or pause — even with the tab closed — and never
+longer than 30 minutes after your last message, *Resume* or *Allow*. While
+it does, the project's page says "Key on the server for automatic replies
+until …" and a key mark shows beside the project's name in the sidebar.
+*Lock*, from any device, a password change or the 30 minutes passing stop
+the automatic reply being written (its question waits to be answered
+again) and pause the rest: "the project's key is no longer on the server".
+*Resume* carries on, for up to 30 minutes more; locked, it asks for the
+password first. A restart pauses them as in any project. What the
+encryption does and doesn't protect is in
+[SECURITY.md](SECURITY.md#encrypted-projects).
+
+Who may create them is an admin setting, read from the database: no one
+until it is set. It offers *Encrypt this project* either to everyone who
+may create projects or only to the uids it lists. No restart is needed:
+
+```sh
+docker compose exec bungalow python -m bungalow.maintenance encrypted-projects all
+docker compose exec bungalow python -m bungalow.maintenance encrypted-projects only <uid> <uid>
+docker compose exec bungalow python -m bungalow.maintenance encrypted-projects off
+```
+
+With nothing after `encrypted-projects` it says who may now. The browser keeps
+the unlock in a cookie it sends over HTTPS only (and, in Chromium, to
+`localhost`), so on a plain `http://` address an encrypted project can't stay
+unlocked: put the app behind HTTPS.
+Unlocking takes about 256 MB of memory for a moment (one at a time), which
+the app counts in its memory budget.
 
 ### Files
 
@@ -428,8 +574,9 @@ open file look again whenever you come back to the browser tab.
 History says who made each version: "v3 · uploaded with Replace", "v4 ·
 edited by “Planner”" for one a chat's reply wrote (created, rewritten,
 edited or extended by — the chat's title, cut at 24 characters and linked
-to the chat; "by a deleted chat" once it is gone), "v5 · put back to v3
-(reply undone)" for one Stop or Undo made, "v6 · edited, applied by you,
+to the chat; "by a deleted chat" once it is gone), "v5 · edited by you"
+for one you [edited by hand](#editing-by-hand), "v6 · put back to v3
+(reply undone)" for one Stop or Undo made, "v7 · edited, applied by you,
 proposed by “Planner”" for one you applied from a chat's
 [proposal](#proposed-changes), and " · undone" on a reply's version that
 was taken back (see [Changing files](#changing-files)); the open file's
@@ -447,6 +594,20 @@ what the two have in common) or more than 2,000 changed lines says it
 can't be shown line by line; either way both versions are offered to
 download. The earlier version deleted, or not text, says so. The comparison is worked out in your browser, and its code
 loads only when first used.
+
+<a id="editing-by-hand"></a>**Editing by hand.** A text file shown whole —
+its current version, under the megabyte the preview shows, with ordinary
+line breaks — has an **Edit** button: the text becomes editable in place,
+and **Save** stores it as a new version ("Saved as version 6."; saving
+unchanged text stores nothing). The file keeps its encoding, byte-order
+mark and line endings. If the file changed while you were editing — a
+chat's reply wrote it, or you saved it on another device — Save stops and
+says so, with *Show changes* and *Overwrite*, which saves your text as the
+newest version over that one (it stays in History). Cancel, closing the
+file, switching to the Chats tab, or leaving the page asks before
+discarding changes. A hand edit is yours: it counts toward your storage
+and versions like an upload, Undo of a chat's reply never takes it back,
+and it never marks the file as changed by a chat.
 
 **Previews.** Opening a file shows it:
 
@@ -519,7 +680,8 @@ message box, as on the Files tab — Replace, Keep both or Skip, with *Do the
 same for the other N* — and **Skip uploads and attaches nothing**; to attach
 the file already in `Uploads`, use *From project files*. A pasted screenshot
 the browser calls `image.png` is saved as `Pasted image 2026-09-27
-14.03.22.png`, so pastes don't clash. A folder can't be dropped on the
+14.03.22.png`, so pastes don't clash. Text copied with a picture of itself,
+as Office does, is pasted as text. A folder can't be dropped on the
 message box — upload it on the Files tab. **Leaving the chat while a file is
 still uploading doesn't stop it**: it keeps going into `Uploads`, shown on
 the Files tab and the project's sidebar card, but it is not attached; attach
@@ -608,7 +770,9 @@ the answer counts only merges that changed something. `GET
 /api/projects/{id}/folders` lists every folder of the project as `{folders:
 [{id, name, parent_id, changed_unseen}]}` (`parent_id` null at the top;
 `changed_unseen` as [Changing files](#changing-files) says) — the move
-picker's tree. Deleting several is `POST …/entries/delete` with `{ids}`
+picker's tree. `GET /api/projects/{id}/files/recent?limit=6` (1–20) lists the
+files whose content changed most recently, newest first, each with its
+folder `path`. Deleting several is `POST …/entries/delete` with `{ids}`
 (up to 5,000; its confirm's figures from `POST …/entries/delete-summary`),
 and `DELETE …/files/{file}/versions?older_than={version}` deletes every
 version numbered below that one. On every route, a JSON body or path holding a lone UTF-16
@@ -624,7 +788,7 @@ project's files, read its text files and search them on its own, while it
 writes a reply — when its model also has **tool pictures** and **vision**,
 look at the project's images and PDF pages
 ([below](#pictures-view_file)) — and, on an endpoint that reports reply
-length (*Send include_usage*, on by default), change its text files
+length (*Send stream_options.include_usage*, on by default), change its text files
 ([below](#changing-files)): create them, rewrite them, edit a passage or
 add to the end, each change a new version — and leave notes for, or ask
 questions of, the project's other chats ([below](#messages-between-chats)). The tools reach only that
@@ -748,7 +912,8 @@ in this chat. … Ask about a smaller part (one folder, or part of a file)",
 adding ", or Compact and send again" when Compact can run — also said when
 the engine itself refuses a later request as over its window, if it names
 that refusal: llama.cpp does, vLLM doesn't, and its refusal reads as the
-model failing); a call cut off at the output cap; and Project Mode being
+model failing; a reply that had been writing files is first asked for once
+more with what it wrote shortened); a call cut off at the output cap; and Project Mode being
 turned off, which stops the reply at its next step (a request already out
 finishes first; one still waiting at the send gate doesn't go). Nothing of a reply
 that ended early is kept, and the file changes it made are taken back too
@@ -762,8 +927,10 @@ messages within the limit delivered; and, in a chat whose replies
 [propose](#proposed-changes), one that proposes the same change a third
 time or reaches the step limit after proposing, its proposals kept for you
 to apply. The same
-goes for a reply a crash left part-way: the next start takes it back to
-its draft, its file changes with it. An attachment whose file was deleted
+goes for a reply a crash left part-way after a tool step: the next start
+takes it back to its draft, its file changes with it. A reply killed before
+any tool step leaves your message in the chat with no reply; Undo puts it
+back in the composer. An attachment whose file was deleted
 meanwhile comes back dropped, as *In chats* above says. When the next send
 in that chat is what takes it back, its text joins whatever is in the
 composer and you are told: "Your earlier unfinished message was put back in
@@ -785,9 +952,13 @@ Headless: the `error` terminal is `upstream_failed` (502 for a send without
 **A reply that was cut off.** A reply that stopped at the output cap is
 kept, with "Cut off at the maximum response length — ask to continue."
 under it; one the model's content filter stopped is kept with "Cut off
-here by the model's content filter." Both stay marked after a reload.
+here by the model's content filter."; and one whose connection to the model
+just ended, with no error, is kept with "The connection to the model ended
+early, so this reply may be incomplete". All stay marked after a reload. An
+automatic answer cut off that last way isn't passed on: its question goes
+back to you.
 Headless: the conversation detail's assistant rows carry `finish_reason`
-(`length`, `content_filter`, or null for a whole reply), and every row
+(`length`, `content_filter`, `cut`, or null for a whole reply), and every row
 `turn_end` (null, or on the last row of a reply that ended kept:
 `changes_limit`, `proposal_repeated`, `step_limit` or `messages_limit`).
 
@@ -809,10 +980,11 @@ definitions — a notice above the composer says so until the next reply
 lands, since that reply re-reads the whole conversation: "This chat can now
 read the project's files. Your next reply will take longer: the model
 re-reads the whole conversation once." ("This chat can now read and change
-the project's files, and send notes to other chats in this project. …"
-when it gains the write and message tools with them, and likewise when it
-can no longer read them); "This chat can now send notes to other chats in
-this project. …" when the message tools are all that is new — as every
+the project's files, and send notes and questions to other chats in this
+project. …" when it gains the write and message tools with them, "This chat
+can now read and change the project's files. …" when it gains the write
+tools alone, and likewise when it can no longer read them); "This chat can
+now send notes and questions to other chats in this project. …" when the message tools are all that is new — as every
 chat with tools on an endpoint that reports usage says once after
 upgrading to the release that has them; or "This chat's tools changed (an
 update or a setting). …", as when an admin turns the endpoint's usage off
@@ -829,7 +1001,8 @@ limit}`: `n` steps stored, the next request beginning), `tool_call`
 stored); none carries arguments or results. In every chat `reasoning` and
 `content` deltas arrive merged: after each request's first, one event per
 0.1 s, sooner once 2,048 characters wait. `done` adds `turn_id` and `steps` (the tool steps stored),
-and on the change limit's end `content: ""` and `notices: [{code: "changes_limit", detail}]`;
+and on a kept end `content: ""` and `notices: [{code, detail}]` (`changes_limit`,
+`proposal_repeated`, `step_limit` or `messages_limit`);
 `cancelled` and every send `error` add `steps`; the early ends are `error`
 terminals `step_limit` (with `limit`), `loop_guard`, `out_of_room`,
 `tool_call_cut_off` and `project_mode_off` (`status` 403), each with
@@ -959,7 +1132,7 @@ none. An early end in the used-up state adds `pictures_exhausted` —
 `"reply_limit"` (the reply's 32) or `"byte_room"` (what one send can
 carry) — to its `loop_guard` or `step_limit` terminal and to the buffered
 422, and an `out_of_room` end after the reply showed pictures adds
-`pictures_viewed: true`. `GET /api/models` carries each model's
+`pictures_viewed: true`, one whose steps read nothing `only_wrote: true`. `GET /api/models` carries each model's
 `tool_pictures` — true only when a project chat on it is offered
 `view_file` (*Tools*, *Tool pictures* and *Vision* all on) — and
 `picture_tokens`, what one picture counts for on it; the conversation
@@ -969,7 +1142,7 @@ detail carries its model's `picture_tokens` too.
 
 **Which chats.** Every project chat whose model has *Tools* is offered
 three more tools — `write_file`, `edit_file` and `append_file` — when its
-endpoint reports reply length (*Send include_usage* under
+endpoint reports reply length (*Send stream_options.include_usage* under
 [Endpoints](#endpoints), on by default). Without that report a change cut
 off at the model's output cap couldn't be told from a finished one, so a
 chat on such an endpoint only reads, and its labels say so. There is no
@@ -1061,15 +1234,28 @@ change call that fails is, like any other.
 **Long files.** The tools' descriptions tell the model to write a long file
 in parts of a few hundred lines — `write_file`, then `append_file` for each
 part — since a call cut off at the output cap ends the reply and takes back
-its changes. Later requests send a saved write's content as a short
-stand-in ("[1,234 lines, 48.2 KB, saved as version 4 of notes/plan.md;
-read_file shows them]"; content shorter than that goes as it is), so
-writing in parts doesn't fill the conversation — and a big write in a
-fairly full chat is judged by its stand-in, so it isn't refused for room
-its content won't take up. A write that wasn't saved goes whole, since the
+its changes. For the rest of the reply that wrote it, a saved write's
+content goes to the model as it was written, up to 32,000 characters, so
+the model can see what it saved instead of reading it back — unless the
+chat has no room for that, when it goes as a short stand-in ("[1,234
+lines, 48.2 KB, saved as version 4 of notes/plan.md; read_file shows
+them]"; content shorter than that goes as it is). Later replies, and a
+longer write, always get the stand-in, so writing in parts doesn't fill
+the conversation — and a write is judged by its stand-in, so it isn't
+refused for room its content won't take up. A write that wasn't saved goes whole, since the
 model is asked to send it again; only one refused because the chat had no
 room left goes as "[1,234 lines, 48.2 KB; not saved]". The chat itself
 keeps the whole call, and its chip shows it.
+The 32,000 is a chosen default, not a measured one, and it has a cost:
+when the next reply starts, those writes go as stand-ins, so the model
+reads the conversation again from the first of them, which a slow model
+with long writes feels on that first request. The environment variable
+`BUNGALOW_ARM_WRITE_REPLAY_CAP` sets it (0 to 1,000,000; 0 always sends
+the stand-in); the shipped `compose.yml` doesn't pass it through, so add it
+to your `compose.override.yml`'s `environment:`.
+The context meter, once the reply has ended, counts the writes at their
+stand-ins but erring a little high, since the size it takes off is an
+estimate.
 `write_file`'s description also asks for a web page's or an SVG's CSS in a
 `style` element, with no script, link or external image, since the
 [preview](#files) runs and fetches nothing.
@@ -1240,9 +1426,14 @@ yours, `by` `{kind: "you"}`), `applied` (true for a version you applied
 from that chat's proposal), `undone`, `previous_id`
 (the nearest older version), `parent_version_id` and
 `turn_base_version_id`, and its `action` may be `created`, `written`,
-`edited`, `appended` or `reverted`. `GET /api/models` carries each model's
+`edited`, `appended` or `reverted` — or, beside your own `uploaded`,
+`replaced` and `restored`, `hand_edited` for one you [edited by
+hand](#editing-by-hand) (`PUT /api/projects/{id}/files/{file_id}/text`
+with `{text, base_version_id}`: 201 `{outcome: "edited", entry}`, 200
+`{outcome: "unchanged", entry}`; 409 `changed_since` with the file as it is
+now; 422 `not_text`, `too_large`, `damaged`, `bare_cr` or `bad_text`). `GET /api/models` carries each model's
 `tool_writes` — true when a project chat on it is offered the write tools
-(*Tools*, on an endpoint with *Send include_usage*).
+(*Tools*, on an endpoint with *Send stream_options.include_usage*).
 
 ### Messages between chats
 
@@ -1542,8 +1733,8 @@ an automatic reply, see [Automatic answers](#automatic-answers).
 
 **After upgrading** to the release with messages, the tools list of every
 chat that can change files grows by two, so its next reply re-reads the
-whole conversation once and says so: "This chat can now send notes to
-other chats in this project. Your next reply will take longer: the model
+whole conversation once and says so: "This chat can now send notes and
+questions to other chats in this project. Your next reply will take longer: the model
 re-reads the whole conversation once." A chat that never carries a message
 from another chat sends exactly what it sent before; the release that adds
 questions changes no tools list, so nothing re-reads for it.
@@ -1837,7 +2028,8 @@ an `append_file` whose file is no longer at its path, goes ahead), answers 200 `
 the version as a write's tool row carries `change` — or 409 `{error,
 message?, gone?}` (`changed_since`, with `gone: true` when no file is at
 its path now; `edit_no_match` with the refusal's own words,
-`applied`, `turn_running`), 422 `{error, message?}` with the write's own
+`applied`, `turn_running`, `copied` — a fork's copy, which applies only in
+its source chat), 422 `{error, message?}` with the write's own
 refusal (`path`, `is_folder`, `too_large`, `quota`, `low_disk`,
 `too_many`, `too_deep`, `not_text`, `not_found`, `gone`, `no_change`,
 `bad_arguments` when the call can't be read back, and the like), or 503
@@ -2064,21 +2256,23 @@ an automatic reply runs answers 409 `{error: "stale", generation_id, for}`
 and leaves it alone. An automatic reply's stream never carries `draft`:
 its `cancelled` terminal carries `outcome` — `gave_up` (a Stop, or the
 project's), `requeued` (your send, a delete, a question taken back),
-`paused` (a restart, Project Mode off), `aborted` (what started it was
+`paused` (a restart, Project Mode off, an encrypted project's key leaving
+the server), `aborted` (what started it was
 taken, or the chat changed, before it wrote anything) or `pending` (it
 couldn't be taken back just now; its end follows as above) — and `reason`,
 the cancel's (`stop`, `project_stop`, `preempted`, `request_withdrawn`,
-`delete`, `drain` or `mode_off`; null for `aborted`); its `error` terminal
+`delete`, `drain`, `mode_off` or `key`; null for `aborted`); its `error` terminal
 carries `outcome` `failed`, `paused`, `requeued` or `pending`; a
 kept end's `done` carries the `changes_limit` notice with the automatic
 wording. `POST /api/projects/{id}/automatic/stop` answers `{auto_paused:
 "stopped", stopped: [generation ids]}`, `…/automatic/resume` `{auto_paused:
 null, resumed: [ids]}` (lifting the project's Stop and every run paused by
-it, by a restart or by Project Mode off; one paused at a limit needs
+it, by a restart, by Project Mode off or by the project's key leaving the
+server; one paused at a limit needs
 Allow). A paused run's `POST /api/projects/{id}/chains/{chain}/allow`
 (adds the current limit to a replies pause, *File changes per reply* to a
-file-changes pause), `…/resume` (a restart's, Project Mode off's or a
-Stop's) and `…/hide` (Leave paused) answer `{chain, reason, first_words,
+file-changes pause), `…/resume` (a restart's, Project Mode off's, a
+key's or a Stop's) and `…/hide` (Leave paused) answer `{chain, reason, first_words,
 used, budget, changes, changes_allowed, seconds, hidden, more}` (`more`:
 what Allow adds — the replies limit in force at a replies pause, *File
 changes per reply* at a file-changes one, else null), 409 `{error:
@@ -2124,7 +2318,8 @@ it happens.
 
 The connection reconnects on its own after a drop, and ends when Project
 Mode goes off. Headless: `GET /api/projects/activity` is the snapshot —
-`{projects: {id: {running, queued, cause, auto_paused, paused, needs_you}},
+`{projects: {id: {running, queued, cause, auto_paused, paused, needs_you,
+key_until}},
 chats: {id: {project, busy, generation_id, kind, for, work, since, unread,
 waiting_requests, waiting_answers}}}`, listing only projects and chats with
 something to show; `running` is `{chat, title, generation_id, for, work,
@@ -2156,7 +2351,11 @@ for it), which the feed's `turn_started` carries back; `POST …/cancel`
 with `{send_id}` stops that send or Compact only — its reply, or its start
 — and is `nothing_to_cancel` otherwise. A Stop that names neither while two
 of your sends are starting in the chat is 409 `{error: "stale"}` and stops
-nothing. A send also takes an optional `draft_seen` (a string, at most a
+nothing. `PUT …/draft` takes an optional `seen`, the draft the client last
+saved (`""` for none): if another device has changed the draft since, it is
+409 `{error: "draft_changed", draft}` with that draft, and nothing is
+written. Without it the draft is overwritten. `GET …/draft` returns
+`{draft, latest}`, `latest` being the last message's id. A send also takes an optional `draft_seen` (a string, at most a
 draft's 64,000 characters): the draft the client last saved. When the send
 starts, the stored draft is cleared if it is null, equal to `draft_seen`,
 or (surrounding whitespace aside) the start of `content`; if that send's own
@@ -2176,7 +2375,7 @@ when the model reappears the banner clears and the conversation continues
 where it left off. Bungalow performs no orchestration — it does not start a
 model itself.
 
-The banner names one of three reasons, two of them actionable:
+The banner names one of four reasons:
 
 - **its endpoint is unreachable** — the endpoint refused the connection,
   never answered, or answered the listing with an error;
@@ -2185,7 +2384,15 @@ The banner names one of three reasons, two of them actionable:
   on-demand model that has been unloaded, typically);
 - **disabled by an admin** — the model's settings row was disabled or
   removed. This one has no *Retry* button: a re-check provably cannot help,
-  and the conversation resumes when an admin re-enables the model.
+  and the conversation resumes when an admin re-enables the model;
+- **its endpoint was removed** — an admin removed the endpoint (see
+  [Endpoints](#endpoints)); the chat stays readable but can never continue
+  on it, so there is no *Retry* either.
+
+Every banner offers *Continue with another model* once the chat has a
+finished reply: it opens the [fork](#forking) dialog at that reply, so the
+conversation can carry on elsewhere. The removed-endpoint banner also
+offers to start a new chat.
 
 *Retry* is disabled and reads "Checking…" while a check is in flight. It
 buys latency, not recovery — "I just started it, check now" is the gesture
@@ -2194,8 +2401,11 @@ it exists for.
 **Slow is not down.** Only a definitive answer changes what you see: a
 listing without the model, a connection refused, a host that never
 answered, a 4xx, or a 503. A listing that times out (Bungalow bounds its
-own probe at five seconds), or a 504 or 502 from a router in front of the
-engine, is *inconclusive*: the banner and the new-chat picker keep their
+own probe at five seconds), a connection reset or protocol error after the
+host answered, a 504 or 502 from a router in front of the engine, or an
+empty listing while Bungalow itself has a request running on that
+endpoint (a reply, a compaction, a wizard run or a probe — or within 15
+seconds of one ending; a busy engine can list nothing then), is *inconclusive*: the banner and the new-chat picker keep their
 current state and the check is retried on the next tick. A check that
 cannot reach *Bungalow itself* — a phone in a dead spot, a proxy hiccup —
 is inconclusive for the same reason: it observed nothing about the model,
@@ -2329,6 +2539,13 @@ to move, "Page 3 of 12" between them, and "Download PDF" for the original.
 Clicking the page opens that page's image in a new tab, like an image
 thumbnail, so zoom and save are the browser's.
 
+A picture stored in a way that would take too much work to open (a JPEG with
+more than 50 passes over the picture, a TIFF with a tile over 25 megapixels) is
+refused: save it again as a normal JPEG or PNG. The server opens at most four
+uploads at once, one for each person; the rest wait their turn, up to two
+minutes ("The server is busy with other uploads"), and an upload averaging
+under 2 KB a second is dropped.
+
 Each file is capped at `BUNGALOW_MAX_UPLOAD_MB` (default 20; an admin can
 change the cap in force under Uploads on the admin page). When the server's
 data disk is low (the floor under [Project files](#project-files)), an
@@ -2351,7 +2568,7 @@ it into a sent message are deleted after 24 hours.
 Because every image and PDF page is re-read and encoded into each request,
 a conversation heavy with them costs memory on the server while its
 request is built and sent — measured at about 1.7 times their stored size
-at the peak, and back to idle within a couple of seconds of the request
+at the peak on the deployment it was measured on, and back to idle within a couple of seconds of the request
 going out, since the body is streamed piece by piece and nothing keeps the
 encoded images afterwards. Sends are admitted against a budget: the
 container's memory less what uploads, image decodes and PDF renders can
@@ -2409,7 +2626,8 @@ itself, not in front of another person's text upload. The shipped
 memory knob: the app reads that limit back from its cgroup and derives the
 upload ceilings from it (see [Uploads](#uploads) under Administration),
 and the number must also cover the app's baseline, two concurrent decodes
-at the pixel limit, two PDF render processes, and a send's images while
+at the pixel limit, two PDF render processes, one password derivation for
+encrypted projects (256 MB), and a send's images while
 its request is built.
 
 ## Context and compaction
@@ -2431,7 +2649,7 @@ Compact as the remedy.
 **Where the number comes from.** When the engine reports token usage on a
 reply, the meter shows the engine's own count of that request's prompt —
 ground truth, not a guess (streamed requests ask for it with
-`stream_options.include_usage`, which the endpoint's *Send include_usage*
+`stream_options.include_usage`, which the endpoint's *Send stream_options.include_usage*
 setting controls). Whatever was added since — the reply itself and your
 draft — is estimated at four characters per token (each picture at the
 model's picture count, described under [Attachments](#attachments)); the hover text names
@@ -2502,7 +2720,7 @@ every request and count toward the context — the meter includes them — and
 what a reply read belongs to its exchange: its steps and results are sent
 again on every turn, and counted, until Compact — what a reply
 [wrote](#changing-files) only as a short stand-in naming the version it
-saved. When the chat's tools
+saved (in full, up to 32,000 characters, for the rest of its own reply). When the chat's tools
 change, the model's last count is adjusted by the difference (by more when
 the chat gains them, since the model's software adds its own text around
 them), never thrown away. Compact keeps a reply's steps with their exchange
@@ -2569,7 +2787,13 @@ The gear at the bottom of the sidebar opens `/settings`:
 All of it is stored server-side under your user id, so your phone and your
 desktop agree. So is the message you are typing: a chat open on two
 devices keeps one draft, and a send from either clears it only where it
-is the text that was sent. On a phone, what waits above the composer —
+is the text that was sent. If both change it, both changes are kept, one
+above the other where they are in the same place. A draft that can't be
+saved — no connection, or more than 64,000 characters — is kept in that
+browser, readable to anyone who uses the same browser profile, until a save
+works, the message is sent, the chat is gone or 30 days have passed. An
+encrypted project's is kept only in the open tab, and is lost on a reload.
+On a phone, what waits above the composer —
 questions, messages from other chats, the line about proposed changes —
 scrolls as one block, and the activity bar has a cap of its own, so the
 conversation always keeps part of the screen. The colour scheme is additionally cached in the browser and
@@ -2596,7 +2820,9 @@ between people, and the logs carry ids and sizes, never file names or
 content hashes. This does
 **not** protect against someone with shell access to the host reading the
 SQLite file, the `attachments/` and `project-files/` trees, or the previews
-and attachment copies under `cache/`; true admin-proof privacy would
+and attachment copies under `cache/` — except the contents of an
+[encrypted project](#encrypted-projects), which are stored encrypted (its
+name is not; see SECURITY.md); true admin-proof privacy would
 require client-side encryption, which is incompatible with the server
 relaying plaintext to an LLM. Attachment bytes and system prompts cross that
 boundary exactly like message text: they go to the model endpoint, on every
@@ -2608,7 +2834,11 @@ model, then on every later turn of that chat, like any attachment; what was
 read stays in that chat after the file is deleted, and a version a model
 viewed is kept, like an attached one, until the chat is. What a model
 [changes](#changing-files) stays in that project, as versions of its files
-that the owner sees in History and can put back or delete.
+that the owner sees in History and can put back or delete. A
+[fork](#forking) onto a model on another endpoint sends that endpoint the
+whole conversation copied so far — every message, attachment and file text
+the source's model saw — from its first turn; the fork dialog says so
+before you fork.
 
 **Messages widen where a chat's text can go — within its project.** A
 model that can [message other chats](#messages-between-chats) may put
@@ -2632,7 +2862,7 @@ The [Disk](#disk) page's cleanups can delete a departed user's chats and
 projects once they have had no interaction for a day or more, but not their
 prompts, their settings or their user row, so removing everything is shell
 access to the host with the container stopped, using `sqlite3` against the
-database file.
+database file, as root (`sudo -s`): the container's files are root's.
 Attachment rows must go explicitly: deleting a message only *unlinks* its
 attachments, it does not remove them. Find the directory first. The server
 derives it from the uid (`uid_segment` in `bungalow/attachments.py`): the uid
@@ -2702,7 +2932,7 @@ directly. Its header reads "Settings › Admin", and an endpoint's page adds
 the endpoint's name and the Disk page "Disk", each step a link back. The
 panel manages what admins manage — whether [Project Mode](#projects) is on,
 endpoints, per-model settings, shared system-prompt presets, the limits on
-uploads, project files and project chats' tool steps and file changes, and, on its [Disk](#disk) page, each person's
+uploads, project files and project chats' tool steps, file changes, messages and automatic replies, and, on its [Disk](#disk) page, each person's
 space and the cleanups of idle chats and projects — and nothing else; it
 never shows what anyone's chats or files contain.
 Every `/api/admin/*` route requires an admin identity (403 otherwise)
@@ -2711,7 +2941,9 @@ however it is called; the panel is a convenience, not the gate.
 ### Endpoints
 
 An endpoint is any OpenAI-compatible `/v1` API — vLLM, llama.cpp, a local
-router, a commercial API. `/admin` lists them and has the create form:
+router, a commercial API. `/admin` lists them and has the create form (the
+first four fields below; *Send stream_options.include_usage* is on the endpoint's own
+page):
 
 - **name** and **base URL** — stored **without** the `/v1` suffix
   (`http://llm-host:8000`, not `…:8000/v1`).
@@ -2729,7 +2961,7 @@ router, a commercial API. `/admin` lists them and has the create form:
   fill it on click. The [configuration wizard](#the-configuration-wizard)
   measures which name the endpoint actually honours and flags this field
   when the two disagree.
-- **Send include_usage** — whether streamed requests ask the engine for a
+- **Send stream_options.include_usage** — whether streamed requests ask the engine for a
   token-usage block (`stream_options.include_usage`). On by default, as an
   off-switch for shims that reject the field. With it on, every chat send
   asks, and the engine's own prompt count on the reply is what the
@@ -2749,8 +2981,15 @@ because one endpoint routinely serves models with different conventions,
 and a fragment that is right for one of them is silently ignored by the
 next.
 
-Deleting an endpoint is refused (409) while conversations still pin it —
-their pin must keep resolving. Opening an endpoint (`/admin/endpoints/<id>`)
+**Delete endpoint**, at the foot of its page, deletes an endpoint no
+conversation uses outright. One that chats still use is removed instead:
+its name is kept so those chats can say what they ran on, but its address,
+key, and every model's settings and measurements are erased, with no undo
+(the confirm says how many chats use it). Those chats stay readable, any
+reply running on it is stopped, and each offers *Continue with another
+model* (a [fork](#forking)); a removed endpoint is gone from the admin
+pages and the new-chat picker, and is deleted for good once its last chat
+is. Opening an endpoint (`/admin/endpoints/<id>`)
 shows its fields for editing plus the model table.
 
 ### Models: discover, enable, verify
@@ -2767,7 +3006,8 @@ row, each badged **new** (listed, not yet configured — disabled and
 invisible), **ok** (listed and configured), or **not listed** (configured but
 absent from the listing right now — the row is kept, never auto-deleted;
 disappearing is often temporary, and the conversations pinned to it wait it
-out). Removing a row is an explicit action on the table.
+out). Removing a row is an explicit action: *Delete row*, in that row's
+form.
 
 Enabling a model is a short form. The normal path to a filled row is the
 [configuration wizard](#the-configuration-wizard); the form stands on its
@@ -2812,7 +3052,8 @@ own for an endpoint that is down or metered:
   back from the context, so the meter's room and the server's fit check are
   the same line and an admitted send always gets its whole cap. Blank means
   a quarter of the context length, between 1,024 and 16,384 and never more
-  than half the window; it may be set to at most half the context length.
+  than half the window, and stays blank: a later change to the context
+  length moves it. It may be set to at most half the context length.
   Users never see the number.
 - **Display name** — optional, shown in the picker instead of the model id.
 - **Reasoning** — a [preset](#reasoning-presets), the wizard's proposal, or
@@ -2968,7 +3209,7 @@ the flag decides for them as for any turn.
 
 ### The configuration wizard
 
-A settings row is a set of claims about a model. **Run configuration
+A settings row is a set of claims about a model. **Run
 wizard**, per model on the endpoint page, turns the measurable ones into
 observed facts and *proposes* the row: the reasoning configuration, the
 replay flag, vision, tools, tool pictures and what one picture costs come
@@ -3018,7 +3259,7 @@ or `inconclusive` with a one-line detail and its data:
    flags the endpoint's *Output cap parameter* when it is the other one.
    Both names rejected ends the run here, report only.
 3. **streaming and usage** — a streamed request asking for a usage block,
-   whatever the endpoint's *Send include_usage* says: whether usage arrived
+   whatever the endpoint's *Send stream_options.include_usage* says: whether usage arrived
    is reported, and the endpoint field is flagged when they disagree.
 4. **reasoning shape** — a two-digit multiplication sent plain, with the
    switch off form, with the switch on form, and with the effort dial at
@@ -3134,7 +3375,7 @@ or `inconclusive` with a one-line detail and its data:
    yet asserted" for a row-less model. The opt-in measurement is the
    separate action below.
 
-Endpoint-level fields — the cap parameter's name and *Send include_usage*
+Endpoint-level fields — the cap parameter's name and *Send stream_options.include_usage*
 — are **reported, not written**: a mismatch is a flag in the report with a
 link to the endpoint form. The report is shown on the model page and kept
 with the model, so the badge keeps meaning "the row equals what was last
@@ -3227,6 +3468,72 @@ same way. A restart of the app while a measurement runs stops it like
 to the model's row or to the wizard's stored run; like the wizard's
 proposal, it is confirmed through the form.
 
+### Upgrading from 0.2.2
+
+Stop the app first (`docker compose stop`): the steps below copy its files.
+
+1. **Is your data on the volume?** `ls -l data/bungalow.db` shows your
+   database, with a recent date, when it is: go on to step 2. If it isn't
+   there, the data is inside the container, and an upgrade, which recreates
+   the container, deletes it. Copy it out first. Where it is depends on how
+   it got there:
+
+   - `BUNGALOW_DATA_DIR` was set to a path (in `.env`, the shell or an
+     override file): that path.
+   - The variable was set but empty: `/app`.
+   - The app was started with `docker run` and no `-v`: `/app/data`.
+
+   ```sh
+   C=$(docker compose ps -aq bungalow)   # for docker run: the container's name
+   FROM=/app/data                        # the path from the list above
+   mkdir -p data
+   for f in bungalow.db bungalow.db-wal bungalow.db-shm attachments; do
+     sudo docker cp "$C:$FROM/$f" data/
+   done
+   sudo ls -l data
+   ```
+
+   "Could not find the file" is normal for `-wal`, `-shm` and, if nobody ever
+   attached a file, `attachments`; for `bungalow.db` it means the path is
+   wrong. Don't go on until `bungalow.db` is listed. Then unset the variable.
+
+   The volume line in `compose.yml` is what decides where data lives on the
+   host; to keep it elsewhere, change that line's left side in
+   `compose.override.yml`.
+2. **Take a snapshot**; it is the only way back:
+
+   ```sh
+   sudo cp -a data data-before-0.3.0
+   ```
+
+   On a small disk, check the room first: the upgrade writes about the
+   database's own size again while it runs.
+3. **Build and start.** A plain `up` would start the old image again:
+
+   ```sh
+   git pull && docker compose up -d --build
+   docker compose logs bungalow
+   ```
+
+   The database moves from schema 12 to 33 at the first start. A step that
+   fails is undone, named in the log, and tried again at the next start.
+4. **Check what may need you.**
+   - Single-user mode opened by a name (`box.lan`, a domain in front of it):
+     list the name in `BUNGALOW_ALLOWED_HOSTS`, or the page answers 403. Behind
+     a proxy, that is the name the proxy passes on in `Host`.
+   - `BUNGALOW_SINGLE_USER` set to `false`, `0`, `no` or `off`: it refuses to
+     start. Unset it. (It holds a user name; any value turned the mode on.)
+   - A numeric setting that isn't a number refuses to start, naming itself.
+   - Uploads now stop when the disk has too little free: 20 GB, or a tenth of
+     a smaller disk. Change it under *Project files* on the admin page, or with
+     `BUNGALOW_MIN_FREE_DISK_MB` (512 at least).
+   - `BUNGALOW_ADMIN_GROUP` with accents or other non-English letters: write the
+     group's real name. 0.2.2 matched only its garbled form.
+   - Project Mode is off until you turn it on under *Modes*.
+
+To go back to 0.2.2, stop the app, put the snapshot back in place of `data/`,
+and run the old version: 0.2.2 refuses a database this one has opened.
+
 ### Upgrading from 0.1.0
 
 The upgrade migration (see the [changelog](CHANGELOG.md)) maps every
@@ -3263,6 +3570,33 @@ older build once sent a PDF's raw bytes to the model as a text block). To
 go back, run the build that wrote the file, or restore the snapshot taken
 before it migrated — never point an older build at a newer file.
 
+This build's schema is 33. No published version sits between 0.2.2 (schema 12)
+and this one, so for a release the snapshot is the way back. For builds made
+from the repository in between, the last eight migrations also have a way back
+that keeps your rows, in `bungalow/migrations/down/` (in the repository and
+the image; a `pip install` leaves them out): `033_raw_write_excess.sql` back
+to 32, `032_plain_project_names.sql` back to 31, `031_encrypted_mail.sql`
+back to 30, `030_encrypted_files.sql` back to 29,
+`029_encrypted_projects.sql` back to 28, `028_copied_model.sql` back to 27,
+`027_fork.sql` back to 26 and `026_admin.sql` back to 25. The app never
+runs them. To use them, take a snapshot first, stop the app, and run them
+newest first down to the schema the older build expects, with the host's
+`sqlite3` as root, for example
+`sudo sqlite3 data/bungalow.db < bungalow/migrations/down/033_raw_write_excess.sql`.
+Each checks the schema it finds and changes nothing on another one.
+What each gives up: 033 drops the measured size of the writes a reply saw
+replayed, which only a schema-33 build reads; 032 refuses while any encrypted project has a plain name (without
+its key the name can't be sealed again); 031, 030 and 029 refuse while any
+encrypted project exists (an older build can't read one; delete them first),
+and otherwise give up nothing; 028 drops the label naming the model that
+wrote a copied reply; 027 leaves forks as ordinary chats that lose the words
+their copied turns carried from other chats, and with them the rule that
+keeps their replies' changes as proposals (delete forks first to avoid
+that); 026 deletes removed endpoints no chat uses, and leaves a used one
+with an empty address, so its chats fail to connect instead of saying it
+was removed.
+Older migrations have no way back but the snapshot.
+
 ### Uploads
 
 The admin page's *Uploads* section holds the two caps on what users may
@@ -3287,7 +3621,9 @@ is read into memory at about twice its size before it is checked, with
 several allowed at once, and every page of a PDF is re-sent on every turn of
 its conversation. So the container's memory limit is the whole knob: raise
 it and both ceilings rise with it. The fixed costs — the idle process, two
-image decodes at the pixel limit, two PDF renders, and four uploads being
+image decodes at the pixel limit, two PDF renders, one password derivation
+for encrypted projects (256 MB, set aside even while no one uses them),
+and four uploads being
 read at the file cap in force (one per user at a time, and a body that sends
 nothing for 30 seconds is dropped with a 408, so a stalled upload cannot
 hold a slot and one user holds at most one) — come off the top, and what is
@@ -3301,6 +3637,8 @@ an override; the response's `memory` carries `send_budget_bytes` and
 
 ### Project files
 
+While Project Mode is off, this section and *Project chats* show "Project
+Mode is off; these limits apply when it is on." in place of their forms.
 The admin page's *Project files* section holds the three limits on
 people's [project files](#files), in MB, with the size in GB beside each
 field as you type:
@@ -3312,8 +3650,8 @@ field as you type:
   once, old versions until they are deleted. Lowering it keeps what is
   stored and refuses new bytes past it;
 - **Keep free on the data disk** (`BUNGALOW_MIN_FREE_DISK_MB`, default
-  20480 — 20 GB; a value saved here is at least 4 GB): the floor below which
-  uploads, and chats' changes to files, stop.
+  20 GB, or a tenth of the disk where that is less; at least 512 MB): the floor
+  below which uploads, and chats' changes to files, stop.
 
 As with the upload caps, the environment sets the defaults, a value saved
 here applies to the next upload with no restart, *Use default* hands it
@@ -3323,9 +3661,9 @@ disk, not the container's memory: each field's most is a fixed hard cap,
 and an environment default above it is clamped to it ("The default is
 200000, in force 102400: the most allowed is 102400."). The lower bounds
 hold too: an environment default below one is raised to it (the disk floor
-never goes under 4 GB, so `BUNGALOW_MIN_FREE_DISK_MB=0` still keeps 4 GB
-free), said in the log and on the field ("The default is 0, in force 4096:
-the least allowed is 4096."). The section shows
+never goes under 512 MB, so `BUNGALOW_MIN_FREE_DISK_MB=0` still keeps 512 MB
+free), said in the log and on the field ("The default is 0, in force 512:
+the least allowed is 512."). The section shows
 totals across all users — "Stored across all users" and the preview cache's
 size as last measured ("1.1 GB (measured 12 min ago)", or "not measured
 yet" before the janitor's first sweep after a start) — beside the free
@@ -3359,11 +3697,16 @@ the disk low) goes as a note, and the reply says so once.
 
 **Low disk.** The floor is what must stay free for the rest of the host
 once the uploads in progress are counted as written. The data directory
-usually shares its disk with everything else on the host, so the 20 GB
-default leaves a margin for it. When free space would drop below the floor,
+usually shares its disk with everything else on the host, so the default
+leaves a margin for it. When free space would drop below the floor,
 project uploads, chat attachment uploads (both 507) and new previews are
 refused and the section says so, until space is freed or the floor is
-lowered; chats, downloads and previews already made keep working. Attaching
+lowered; chats, downloads and previews already made keep working. On a disk
+with nothing left at all, chats and files can still be read, and whatever
+can't be saved says "The server's disk is full" (507 `disk_full`); a message
+stays in the composer. Stopped and started with nothing left, the app can't
+open its database: it says so in the log and exits, and under the shipped
+compose file it comes up by itself once there is room. Attaching
 a project file whose pictures must be made is refused too (507), and a
 picture that must be made again for a send goes as a note instead. An upload
 in progress is re-checked every 64 MB.
@@ -3573,7 +3916,7 @@ and settings alike.
 **The database file.** Chat text lives in `data/bungalow.db` (and its
 `-wal`, which the figure includes). Deleting chats frees space inside the
 file, which new chats reuse, but the file keeps its size on the disk. To
-shrink it, stop the app and compact the file offline:
+shrink it, stop the app and compact the file offline, as root:
 
 ```sh
 sqlite3 data/bungalow.db 'VACUUM;'
@@ -3614,7 +3957,7 @@ Turn Project Mode on — it starts off (see [Projects](#projects)).
 false}` (a JSON boolean; anything else, an extra key included, is 422) and
 answers `{"project": …}` as stored; `GET` the same path reads it, and every
 user's `GET /api/me` carries it as `"modes": {"project": …}` beside `uid`,
-`username`, `is_admin` and `may_create_projects`:
+`username`, `is_admin`, `may_create_projects` and `may_encrypt`:
 
 ```sh
 curl -sS -X PUT http://localhost:8080/api/admin/modes \
@@ -3735,6 +4078,10 @@ the path as-is or percent-encoded (`org%2Fname`); both reach the route.
 `PUT` replaces all mutable fields of the row but `tools`, `tool_pictures`
 and `picture_tokens`, which it keeps when the body leaves them out; the
 answer, like every settings row the admin routes return, carries all three.
+Leaving `max_output_tokens` out (or null) stores the default cap, worked
+out from the context length, and the row's `max_output_is_default` says
+so; it is worked out again on every save, so the form shows the cap blank
+and a later context change moves it.
 
 The preset ids of `GET /api/admin/reasoning-presets` are
 `switch_enable_thinking`, `dial_reasoning_effort`,
@@ -3783,11 +4130,14 @@ janitor runs, the four calls that change something answer 409 `busy` — a
 cleanup while another cleanup runs answers `cleanup_running` — and the
 figures and a preview still answer.
 
-The rest: `GET /api/admin/endpoints` lists endpoints (keys masked); `PUT
+The rest: `GET /api/admin/endpoints` lists endpoints (keys masked, each
+with `chats`, how many conversations use it); `PUT
 /api/admin/endpoints/$EP` updates one (`name`, `base_url`,
 `output_cap_param`, `send_include_usage`; `api_key` is the one keep-on-omit
 field — omitted or `null` keeps the stored key, `""` clears it); `DELETE
-/api/admin/endpoints/$EP` removes one (409 while conversations pin it);
+/api/admin/endpoints/$EP` answers 204 either way — deleted outright when
+no conversation uses it, otherwise removed as [Endpoints](#endpoints)
+describes, after which every admin route answers 404 for it;
 `DELETE /api/admin/endpoints/$EP/models/{model}` removes a settings row
 (the wizard's stored run stays, so a re-created row that matches it is
 verified at once); `/api/admin/prompts` (`GET`, `POST`, `PUT /{id}`,
@@ -3804,14 +4154,15 @@ database, never in this repo.
 
 | var | default | purpose |
 |---|---|---|
-| `BUNGALOW_DATA_DIR` | `/data` (falls back to `./data` off-container) | SQLite database + the `attachments/` and `project-files/` trees (+ `cache/`, derived) |
+| `BUNGALOW_DATA_DIR` | `/data` (falls back to `./data` off-container; not passed by `compose.yml`, where only the volume decides) | SQLite database + the `attachments/` and `project-files/` trees (+ `cache/`, derived) |
 | `BUNGALOW_UID_HEADER` | `X-Forwarded-User` | stable user id — **all data is keyed on this** |
 | `BUNGALOW_USERNAME_HEADER` | `X-Forwarded-Preferred-Username` | display name only |
 | `BUNGALOW_GROUPS_HEADER` | `X-Forwarded-Groups` | group membership |
 | `BUNGALOW_GROUPS_SEPARATOR` | `\|` | separator within the groups header |
 | `BUNGALOW_ADMIN_GROUP` | `admins` | group conferring admin; empty means no group does |
 | `BUNGALOW_ADMIN_USERS` | *(empty)* | comma-separated uid fallback for proxies that forward no groups |
-| `BUNGALOW_SINGLE_USER` | *(unset)* | single-user mode: bypass header auth entirely; this user is admin |
+| `BUNGALOW_SINGLE_USER` | *(unset)* | single-user mode: bypass header auth entirely; this user is admin. A user name: `false`, `0`, `no` and `off` refuse to start |
+| `BUNGALOW_ALLOWED_HOSTS` | *(empty)* | host names answered beside `localhost` and bare IP addresses, comma-separated. Empty: in single-user mode no other name is answered, in header mode any is |
 | `BUNGALOW_PROXY_SECRET` | *(empty = off)* | proxy shared secret; see the hard deployment requirements under [Reverse-proxy auth](#reverse-proxy-auth) |
 | `BUNGALOW_PROXY_SECRET_HEADER` | `X-Bungalow-Proxy-Secret` | the header the proxy sends it in |
 | `BUNGALOW_PROJECTS_GROUP` | *(empty = everyone)* | group whose members may create [projects](#projects); someone outside it keeps full use of the projects they own |
@@ -3820,7 +4171,7 @@ database, never in this repo.
 | `BUNGALOW_PDF_MAX_PAGES` | `20` | pages a PDF may have; more is rejected (413), and a longer project PDF can't be attached. The default, likewise adjustable on the admin page up to a memory-derived ceiling |
 | `BUNGALOW_PROJECT_FILE_MAX_MB` | `1024` | largest [project file](#files), in MB; a larger upload is refused (413). The default: an admin can override it under Project files on the admin page, up to 102400, no restart |
 | `BUNGALOW_PROJECT_QUOTA_MB` | `10240` | what one person may store across all their projects, in MB; past it an upload is refused (507). Admin-adjustable likewise |
-| `BUNGALOW_MIN_FREE_DISK_MB` | `20480` | free space on the data disk, in MB, below which uploads and new previews are refused (507) and chats' file changes aren't written, counting what uploads in progress still have to write. Admin-adjustable likewise; a value below 4096 from here is raised to 4096, and the admin page refuses to save less (see [Project files](#project-files)) |
+| `BUNGALOW_MIN_FREE_DISK_MB` | *(empty: 20480, or a tenth of a smaller disk)* | free space on the data disk, in MB, below which uploads and new previews are refused (507) and chats' file changes aren't written, counting what uploads in progress still have to write. Admin-adjustable likewise; a value below 512 from here is raised to 512, and the admin page refuses to save less (see [Project files](#project-files)) |
 | `BUNGALOW_MAX_IMAGE_DIM` | `2048` | longest side, in pixels, an uploaded image is downscaled to (and a project image's preview, and the pictures made when a project file is attached — each attachment keeps the size it was made at) |
 | `BUNGALOW_MAX_TOOL_STEPS` | `20` | [tool steps](#file-tools) one reply in a project chat may take before it is stopped (1–50). The default: an admin can override it under Project chats on the admin page, no restart |
 | `BUNGALOW_MAX_FILE_CHANGES` | `32` | [file changes](#changing-files) one reply in a project chat may make — a new version, or a folder made for one (1–200). The default: an admin can override it under Project chats on the admin page, no restart |
@@ -3829,7 +4180,7 @@ database, never in this repo.
 | `BUNGALOW_AUTO_CAP` | `1` | automatic replies running at once on the whole server, one per project at most (0–8; 0 holds every automatic reply). The default: an admin can override it under Project chats on the admin page, no restart |
 | `BUNGALOW_MAX_BODY_KB` | `256` | cap on every request body other than an upload (an attachment has `BUNGALOW_MAX_UPLOAD_MB`, a project file its own cap and quota); a larger body is refused (413). The largest move of [project files](#files) — 5,000 items with 500 answers — needs at least 195 here, so a lower value refuses the biggest moves |
 
-The shipped `compose.yml` passes every variable above through by name from
+The shipped `compose.yml` passes every variable above but `BUNGALOW_DATA_DIR` through by name from
 the shell or `.env`. Its `environment` list is an allow-list: a variable
 missing from it never reaches the container, so a test fails when the app
 reads one the list lacks.
@@ -3846,20 +4197,30 @@ a different memory limit) belong in an uncommitted `compose.override.yml`.
 ## Development
 
 ```sh
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+python3 -m venv .venv && .venv/bin/pip install -c constraints.txt -e '.[dev]'
 .venv/bin/python -m ruff check . && .venv/bin/python -m pytest tests -q   # backend lint + tests
 .venv/bin/uvicorn --factory bungalow.main:create_app --port 8080         # backend
-cd web && npm install && npm test                                        # frontend tests (vitest)
+cd web && npm ci && npm test                                             # frontend tests (vitest)
 cd web && npm run dev                                                    # frontend dev server, proxies /api
 ```
 
 The tests need no model: the backend suite runs against an in-process fake
 OpenAI endpoint, and the frontend suite against a scripted `fetch`. The
-running server also serves FastAPI's interactive API reference at `/docs`
-(and the OpenAPI document at `/openapi.json`); both sit outside the identity
-gate and describe shapes only. Those are the only two: `/redoc` and
-`/docs/oauth2-redirect` are turned off and get the app's page like any other
-unknown path.
+running server also serves its OpenAPI document at `/openapi.json`, for any
+viewer you like; it sits outside the identity gate and describes shapes only.
+
+The Python packages are pinned in `constraints.txt`, the frontend's in
+`web/package-lock.json`, and the image and CI use both, so what you build is
+what was tested. To refresh the Python set, install without it in a new venv,
+run the suite, and write the result back:
+
+```sh
+python3 -m venv /tmp/fresh && /tmp/fresh/bin/pip install '.[dev]'
+/tmp/fresh/bin/python -m pytest tests -q
+/tmp/fresh/bin/pip freeze | grep -v bungalow > constraints.txt
+```
+
+CI's `newest` job does the first two every week and never blocks anything.
 
 `BUNGALOW_SINGLE_USER=<name>` doubles as the local-dev identity — there is no
 separate fake-user mechanism.
@@ -3868,4 +4229,5 @@ separate fake-user mechanism.
 
 0BSD. The bundled fonts under `web/public/fonts/` are third-party work
 under the SIL Open Font License, each family with its licence text beside
-it; the math renderer, Temml, is MIT.
+it; the notices of the packages in the page's code are served with it, at
+`/LICENSES.txt`.

@@ -265,7 +265,8 @@ describe("a reply that proposed file changes", () => {
     mountView();
     await until(() => proposed() !== null, "the callout");
     const callout = proposed()!;
-    expect(callout.previousElementSibling?.classList.contains("user-msg")).toBe(true);
+    expect(callout.previousElementSibling?.classList.contains("user-tools")).toBe(true);
+    expect(callout.previousElementSibling?.previousElementSibling?.classList.contains("user-msg")).toBe(true);
     expect(callout.nextElementSibling).toBe(document.querySelector(".tool-fold"));
     expect(proposedLines()).toEqual(["Edit notes/a.md · Show change · Apply", "Edit notes/b.md · Show change · Apply"]);
     expect(callout.querySelector("button.apply-all")?.textContent).toBe("Apply all 2 changes");

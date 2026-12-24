@@ -255,12 +255,41 @@ async def test_the_stream_upload_route_takes_octet_stream_with_the_header_only(
     assert cross.json() == {"detail": "cross-site request rejected"}
 
 
+async def test_the_sealed_attachment_upload_is_gated_like_the_file_upload(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    """E2: an encrypted project's raw attachment upload needs the upload
+    header and octet-stream, and cross-site is refused before either."""
+    response = await client.post("/api/projects", json={"name": "P"}, headers=as_user("alice"))
+    url = f"/api/projects/{response.json()['id']}/attachments"
+    identity = as_user("alice")
+    octet = {"Content-Type": "application/octet-stream"}
+    named = {"X-Bungalow-Filename": "a.txt"}
+    ungated = await client.post(url, content=b"hi", headers=identity | octet | named)
+    assert ungated.status_code == 403
+    assert ungated.json() == {"detail": "missing upload header"}
+    as_json = await client.post(url, json={"x": 1}, headers=identity | UPLOAD_HEADERS)
+    assert as_json.status_code == 415
+    cross = await client.post(
+        url,
+        content=b"hi",
+        headers=identity | octet | named | UPLOAD_HEADERS | {"Sec-Fetch-Site": "cross-site"},
+    )
+    assert cross.status_code == 403
+    assert cross.json() == {"detail": "cross-site request rejected"}
+    plain = await client.post(url, content=b"hi", headers=identity | octet | named | UPLOAD_HEADERS)
+    assert plain.status_code == 409
+    assert_security_headers(plain)
+
+
 def test_upload_route_and_kind_matchers() -> None:
     from bungalow.security import upload_kind, upload_route
 
     assert upload_route("POST", "/api/attachments") == "multipart"
     assert upload_route("POST", "/api/projects/p1/files") == "stream"
+    assert upload_route("POST", "/api/projects/p1/attachments") == "stream"
     for method, path in (
+        ("POST", "/api/projects/p1/attachments/x"),
         ("PUT", "/api/projects/p1/files"),
         ("POST", "/api/projects/p1/files/x"),
         ("POST", "/api/projects//files"),

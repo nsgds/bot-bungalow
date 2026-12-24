@@ -60,7 +60,7 @@ from typing import Any
 import aiosqlite
 from fastapi import FastAPI
 
-from bungalow import limits, mail, modes, turnrun, turns
+from bungalow import codec, keyring, limits, mail, modes, turnrun, turns
 from bungalow.db import connect, db_path
 from bungalow.feed import feed
 from bungalow.log import logger
@@ -172,6 +172,7 @@ class Scheduler:
         self._event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._timers: set[asyncio.TimerHandle] = set()
+        self._key_timer: asyncio.TimerHandle | None = None
         self._unlisten: Callable[[], None] | None = None
         self._last_owner: str | None = None
         self._last_project: dict[str, str] = {}
@@ -199,6 +200,9 @@ class Scheduler:
         for timer in self._timers:
             timer.cancel()
         self._timers.clear()
+        if self._key_timer is not None:
+            self._key_timer.cancel()
+            self._key_timer = None
         if self._unlisten is not None:
             self._unlisten()
             self._unlisten = None
@@ -333,6 +337,9 @@ class Scheduler:
             cap = (await limits.in_force(conn, settings))["auto_cap"]
             items = await mail.ready(conn)
             items = await self._pause_spent(conn, items)
+            await self._expire_keys(conn)
+            items = await self._pause_keyless(conn, items)
+            await self._drop_idle_keys(conn)
         finally:
             await conn.close()
         if self._cap_sets == cap_sets:  # else a PUT's, newer than this read
@@ -365,6 +372,88 @@ class Scheduler:
         }:
             feed.refresh_project(owner, project)
         return [item for item in items if item.chain not in spent]
+
+    # --- chain keys (encrypted projects) ------------------------------------
+
+    async def _expire_keys(self, conn: aiosqlite.Connection) -> None:
+        """Chain keys past their deadline: dropped, the running delivery of
+        each cancelled (put back to wait), the chain paused ``key``."""
+        late = keyring.expired_chains()
+        for found in late:
+            self.stop_key(found.project_id, chain_id=found.chain_id)
+        await self._pause_key(conn, [found.chain_id for found in late])
+        for owner, project in await mail.chain_owners(conn, [f.chain_id for f in late]):
+            feed.refresh_project(owner, project)
+        wait = keyring.next_deadline()
+        if wait is not None:
+            self._key_timer_at(wait)
+
+    async def _pause_keyless(
+        self, conn: aiosqlite.Connection, items: list[mail.Ready]
+    ) -> list[mail.Ready]:
+        """An encrypted project's work runs only under its chain's key: work
+        whose chain has none pauses it (``key``) instead."""
+        keep: list[mail.Ready] = []
+        keyless: list[str] = []
+        for item in items:
+            if codec.is_encrypted(item.project_id):
+                found = keyring.chain_key(item.chain)
+                if found is None or found.project_id != item.project_id:
+                    keyless.append(item.chain)
+                    continue
+            keep.append(item)
+        await self._pause_key(conn, keyless)
+        return keep
+
+    async def _pause_key(self, conn: aiosqlite.Connection, chain_ids: list[str]) -> None:
+        if not chain_ids:
+            return
+        paused = await mail.pause_chains(conn, chain_ids, "key")
+        await conn.commit()
+        if paused:
+            logger.info("automatic replies paused for their key chains=%d", len(paused))
+            for owner, project in await mail.chain_owners(conn, paused):
+                feed.refresh_project(owner, project)
+
+    async def _drop_idle_keys(self, conn: aiosqlite.Connection) -> None:
+        """A chain key goes once automatic work can no longer carry its chain
+        on (done, waiting on the user, or paused) and nothing of it runs."""
+        armed = [found.chain_id for found in keyring.armed()]
+        if not armed:
+            return
+        running = {delivery.item.chain for delivery in self.running.values()}
+        busy = await mail.chains_with_work(conn, armed)
+        dropped = [
+            chain_id for chain_id in armed if chain_id not in busy and chain_id not in running
+        ]
+        for chain_id in dropped:
+            keyring.drop_chain(chain_id)
+        for owner, project in await mail.chain_owners(conn, dropped):
+            feed.refresh_project(owner, project)
+
+    def _key_timer_at(self, delay: float) -> None:
+        if self._key_timer is not None:
+            self._key_timer.cancel()
+        self._key_timer = asyncio.get_running_loop().call_later(delay + 0.05, self.wake)
+
+    def stop_key(self, project_id: str, *, chain_id: str | None = None) -> list[str]:
+        """The project's key left the server (a Lock, a password change, its
+        delete) or one chain's deadline passed: the running automatic turn
+        of the project (of that chain) is cancelled — removed whole, its
+        question put back to wait, its chain paused ``key``; one still in
+        its pre-flight stops. → the generation ids cancelled."""
+        cancelled: list[str] = []
+        delivery = self.running.get(project_id)
+        if delivery is None or (chain_id is not None and delivery.item.chain != chain_id):
+            return cancelled
+        if delivery.generation is None:
+            delivery.stop.stop("key")
+            return cancelled
+        generation = delivery.generation
+        with contextlib.suppress(Stale):
+            if hub.cancel(generation.conversation_id, reason="key", generation_id=generation.id):
+                cancelled.append(generation.id)
+        return cancelled
 
     def _dispatch_ready(self, items: list[mail.Ready], cap: int) -> None:
         """Sync from the first check to each dispatch: no await between them."""
@@ -459,7 +548,17 @@ class Scheduler:
         self.running[item.project_id] = delivery
         self._last_owner = item.owner_uid
         self._last_project[item.owner_uid] = item.project_id
-        task = asyncio.ensure_future(self._deliver(delivery))
+        work = self._deliver(delivery)
+        if codec.is_encrypted(item.project_id):
+            found = keyring.chain_key(item.chain)
+            if found is None or found.project_id != item.project_id:
+                work.close()
+                del self.running[item.project_id]
+                hub.end_preflight(item.chat, delivery.stop)
+                self.wake()
+                return
+            work = keyring.under_chain(work, found)
+        task = asyncio.ensure_future(work)
         delivery.task = task
         task.add_done_callback(functools.partial(self._release, delivery))
 

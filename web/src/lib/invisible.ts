@@ -3,7 +3,8 @@
  * the bidi controls, zero-width and other default-ignorable characters,
  * variation selectors and tag characters. A joiner between two non-ASCII
  * characters (emoji, Indic and Persian scripts), an emoji's own
- * presentation selector and a flag's tag run stay as they are. Pure. */
+ * presentation selector and the tag run of the three flags that have one stay
+ * as they are. Pure. */
 
 const HIDDEN =
   /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{1D173}-\u{1D17A}\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
@@ -14,6 +15,14 @@ const PRESENTATION = new Set([0xfe0e, 0xfe0f]);
 const EMOJI = /^[\p{Emoji}\p{Extended_Pictographic}]$/u;
 const KEYCAP = 0x20e3;
 const BLACK_FLAG = 0x1f3f4;
+
+/* The three flags there are (England, Scotland, Wales), as the tag characters
+ * after the black flag. Any other run draws as a plain flag, or as nothing,
+ * whatever it says. */
+const FLAG_TAGS = ["gbeng", "gbsct", "gbwls"].map((name) =>
+  String.fromCodePoint(...[...name].map((letter) => 0xe0000 + letter.charCodeAt(0)), 0xe007f),
+);
+const LONGEST_FLAG = 6;
 
 export interface TextPart {
   text: string;
@@ -52,11 +61,11 @@ function kept(text: string, at: number, cp: number): boolean {
     let back = at;
     for (;;) {
       const before = codePointBefore(text, back);
-      if (before === undefined) return false;
-      if (before === BLACK_FLAG) return true;
-      if (!isTag(before)) return false;
+      if (before === BLACK_FLAG) break;
+      if (before === undefined || !isTag(before) || at - back > 2 * LONGEST_FLAG) return false;
       back -= 2;
     }
+    return FLAG_TAGS.some((tags) => text.startsWith(tags, back) && at < back + tags.length);
   }
   return false;
 }

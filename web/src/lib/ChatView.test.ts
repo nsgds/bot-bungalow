@@ -58,6 +58,7 @@ import {
   type UploadResult,
 } from "./api";
 import { COMPACT_BLOCKED } from "./contextMeter";
+import { withFrameId } from "./sse";
 
 /* A point in a scripted stream where the generator suspends until the test
  * releases it, so the mid-generation DOM can be observed. */
@@ -82,10 +83,21 @@ const state = vi.hoisted(() => ({
    * no stream was attached); null = never. */
   reattach404After: null as number | null,
   reattachCalls: 0,
+  /* What each reattach named as `after`, and per-call scripts (one shifted
+   * per call while any are queued; otherwise `script`). */
+  reattachAfters: [] as Array<string | null>,
+  reattachScripts: [] as Array<
+    Array<StreamEvent | { promise: Promise<void>; release: () => void } | { throw: unknown }>
+  >,
+  /* Detail fetches that fail (network) before the scripted answers resume. */
+  getFailures: 0,
   yielded: 0,
   /* What a buffered (stream: false) sendMessage resolves with. */
   sendPromise: new Promise<unknown>(() => {}),
   sendCalls: [] as Array<{ content: string; opts: Record<string, unknown> }>,
+  /* What `sends/{id}` answers, one per ask (the last repeats). */
+  sendStates: ["back"] as Array<"running" | "landed" | "back" | "unknown" | Error>,
+  sendStateCalls: [] as string[],
   /* What the composer's api.attachments.upload resolves with. */
   uploadResult: null as UploadResult | null,
   uploadCalls: 0,
@@ -123,9 +135,9 @@ const state = vi.hoisted(() => ({
 
 vi.mock("./api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api")>();
-  const scripted = (): AsyncGenerator<StreamEvent, void, void> =>
+  const scripted = (script = state.script): AsyncGenerator<StreamEvent, void, void> =>
     (async function* () {
-      for (const item of state.script) {
+      for (const item of script) {
         if ("release" in item) {
           await item.promise;
         } else if ("throw" in item) {
@@ -142,7 +154,17 @@ vi.mock("./api", async (importOriginal) => {
       ...actual.api,
       conversations: {
         ...actual.api.conversations,
+        sendState: async (_id: string, sendId: string) => {
+          state.sendStateCalls.push(sendId);
+          const answer = state.sendStates.length > 1 ? state.sendStates.shift()! : state.sendStates[0];
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
         get: async (): Promise<ConversationDetail> => {
+          if (state.getFailures > 0) {
+            state.getFailures -= 1;
+            throw new TypeError("Failed to fetch");
+          }
           const index = Math.min(state.getCalls, state.details.length - 1);
           state.getCalls += 1;
           return structuredClone(state.details[index]);
@@ -195,8 +217,11 @@ vi.mock("./api", async (importOriginal) => {
         },
       },
     },
-    reattachStream: () => {
+    reattachStream: (_id: string, _signal?: AbortSignal, after: string | null = null) => {
       state.reattachCalls += 1;
+      state.reattachAfters.push(after);
+      const queued = state.reattachScripts.shift();
+      if (queued !== undefined) return scripted(queued);
       if (state.reattach404After !== null && state.reattachCalls > state.reattach404After) {
         return (async function* (): AsyncGenerator<StreamEvent, void, void> {
           throw new actual.ApiError(404, { error: "not_generating" });
@@ -224,6 +249,7 @@ vi.mock("./toggles", async (importOriginal) => {
     writeScopedItem: async (base: string, value: string | null) => {
       if (value === null) delete scoped.values[base];
       else scoped.values[base] = value;
+      return true;
     },
   };
 });
@@ -401,6 +427,8 @@ beforeEach(() => {
   state.yielded = 0;
   state.sendPromise = new Promise<unknown>(() => {});
   state.sendCalls = [];
+  state.sendStates = ["back"];
+  state.sendStateCalls = [];
   state.uploadResult = null;
   state.uploadCalls = 0;
   state.availabilityResults = [{ available: true, reason: null }];
@@ -411,6 +439,9 @@ beforeEach(() => {
   state.cancelHook = null;
   state.reattach404After = null;
   state.reattachCalls = 0;
+  state.reattachAfters = [];
+  state.reattachScripts = [];
+  state.getFailures = 0;
   state.undoCalls = 0;
   state.undoBodies = [];
   state.undoFailure = null;
@@ -473,10 +504,14 @@ describe("a draft kept while Project Mode is off", () => {
       /* The page turns to the off page: the unmount's flush is refused too. */
       unmount(component!);
       component = null;
-      await until(
-        () => scoped.values["bungalow.unsent.c1"] === JSON.stringify({ text: "half a thought", files: [] }),
-        "the text kept",
-      );
+      await until(() => scoped.values["bungalow.unsent.c1"] !== undefined, "the text kept");
+      expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toEqual({
+        text: "half a thought",
+        files: [],
+        seen: "",
+        at: expect.any(Number),
+        project: "p1",
+      });
     } finally {
       (saveDraft as unknown as Mock).mockReset();
       (saveDraft as unknown as Mock).mockImplementation(async () => ({ draft: null, composer_prefs: null }));
@@ -495,7 +530,7 @@ describe("a draft kept while Project Mode is off", () => {
     }
   });
 
-  it("any other refusal keeps nothing", async () => {
+  it("any other failure keeps it too", async () => {
     state.details = [detail({})];
     (saveDraft as unknown as Mock).mockRejectedValue(new ApiError(500, "boom"));
     try {
@@ -505,8 +540,8 @@ describe("a draft kept while Project Mode is off", () => {
       flushSync();
       unmount(component!);
       component = null;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(scoped.values).toEqual({});
+      await until(() => scoped.values["bungalow.unsent.c1"] !== undefined, "the text kept");
+      expect(JSON.parse(scoped.values["bungalow.unsent.c1"]).text).toBe("ordinary");
     } finally {
       (saveDraft as unknown as Mock).mockReset();
       (saveDraft as unknown as Mock).mockImplementation(async () => ({ draft: null, composer_prefs: null }));
@@ -571,7 +606,7 @@ describe("a draft kept while Project Mode is off", () => {
       unmount(component!);
       component = null;
       await until(() => scoped.values["bungalow.unsent.c1"] !== undefined, "the message kept");
-      expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toEqual({
+      expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toMatchObject({
         text: "saved already",
         files: ["decisions.md", "photo.jpg"],
       });
@@ -648,7 +683,7 @@ describe("a draft kept while Project Mode is off", () => {
       component = null;
       held.release();
       await until(() => scoped.values["bungalow.unsent.c1"] !== undefined, "the message kept");
-      expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toEqual({ text: "about this", files: ["decisions.md"] });
+      expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toMatchObject({ text: "about this", files: ["decisions.md"] });
     } finally {
       globalThis.confirm = realConfirm;
     }
@@ -679,7 +714,7 @@ describe("a draft kept while Project Mode is off", () => {
     component = null;
     held.release();
     await until(() => scoped.values["bungalow.unsent.c1"] !== undefined, "the message kept");
-    expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toEqual({ text: "buffered words", files: [] });
+    expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toMatchObject({ text: "buffered words", files: [] });
   });
 
   it("the next open names the files that didn't come back, once; the old plain form still restores", async () => {
@@ -1022,17 +1057,20 @@ describe("M8.1: the scroll model", () => {
   /* jsdom has no layout and no ResizeObserver: the observer is stubbed so a
    * test can fire "the column grew", and the scroller's geometry is faked. */
   const observers: Array<() => void> = [];
+  const observed: Element[] = [];
   const hadObserver = "ResizeObserver" in globalThis;
   const previousObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
   beforeEach(() => {
     observers.length = 0;
+    observed.length = 0;
     (globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
       private cb: () => void;
       constructor(cb: () => void) {
         this.cb = cb;
       }
-      observe() {
+      observe(target: Element) {
         observers.push(this.cb);
+        observed.push(target);
       }
       disconnect() {}
     };
@@ -1086,6 +1124,36 @@ describe("M8.1: the scroll model", () => {
     return { el, writes, geo, grow, scrollEvent };
   }
 
+  it("the nav is always shown; Jump to latest is greyed at the bottom and live once scrolled away", async () => {
+    const { el, geo, scrollEvent } = await scrollerWithGeometry();
+    const latest = () => document.querySelector<HTMLButtonElement>('.turn-nav [aria-label="Jump to latest"]');
+    expect(latest()?.getAttribute("aria-disabled")).toBe("true");
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true }));
+    geo.top = 0;
+    scrollEvent();
+    await until(() => latest()?.getAttribute("aria-disabled") === null, "Jump to latest enabled");
+    expect(
+      [...document.querySelectorAll<HTMLButtonElement>(".turn-nav .turn")].map((button) => [
+        button.getAttribute("aria-label"),
+        button.querySelector("svg")?.getAttribute("data-icon"),
+        button.textContent?.trim(),
+      ]),
+    ).toEqual([
+      ["Previous user message", "chevron-up", ""],
+      ["Next user message", "chevron-down", ""],
+      ["Jump to latest", "to-bottom", ""],
+    ]);
+  });
+
+  it("a banner arriving below the transcript shrinks the view and it stays at the bottom", async () => {
+    const { el, writes, geo, grow } = await scrollerWithGeometry();
+    expect(observed).toContain(el);
+    geo.client = 488;
+    grow();
+    expect(writes).toHaveBeenLastCalledWith(2000);
+    expect(geo.height - geo.top - geo.client).toBe(0);
+  });
+
   it("follows visible growth while pinned; a wheel up detaches BEFORE any scroll event; scrolling back re-attaches", async () => {
     const { el, writes, geo, grow, scrollEvent } = await scrollerWithGeometry();
     geo.height = 2100;
@@ -1137,6 +1205,59 @@ describe("M8.1: the scroll model", () => {
     expect(writes).toHaveBeenLastCalledWith(2500);
   });
 
+  it("a shrink's clamp the resize observer noted first never re-pins when its scroll event follows", async () => {
+    const { el, writes, geo, grow, scrollEvent } = await scrollerWithGeometry();
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true }));
+    geo.top -= 400;
+    scrollEvent();
+    /* The reply vanishes for a frame with the reader inside it: layout
+     * clamps scrollTop to the shorter page's end and the observer runs
+     * before the clamp's scroll event is dispatched. */
+    geo.height = 1200;
+    geo.top = geo.height - geo.client;
+    grow();
+    scrollEvent();
+    geo.height = 2400;
+    grow();
+    expect(writes).not.toHaveBeenCalled();
+    /* Positive control: a real move down into the band still re-pins. */
+    geo.top = geo.height - geo.client - 60;
+    scrollEvent();
+    geo.top = geo.height - geo.client - 10;
+    scrollEvent();
+    geo.height = 2500;
+    grow();
+    expect(writes).toHaveBeenLastCalledWith(2500);
+  });
+
+  it.each(["wheel", "touch"] as const)("a reader a clamp left at the bottom, detached, re-attaches with a downward %s", async (gesture) => {
+    {
+      const { el, writes, geo, grow, scrollEvent } = await scrollerWithGeometry();
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true }));
+      geo.top -= 10;
+      scrollEvent();
+      geo.height -= 80;
+      geo.top = geo.height - geo.client;
+      grow();
+      scrollEvent();
+      geo.height += 100;
+      grow();
+      expect(writes).not.toHaveBeenCalled();
+      geo.height -= 100;
+      grow();
+      if (gesture === "wheel") {
+        el.dispatchEvent(new WheelEvent("wheel", { deltaY: 10, bubbles: true }));
+      } else {
+        el.dispatchEvent(new TouchEvent("touchstart", { touches: [{ clientY: 300 } as Touch], bubbles: true }));
+        el.dispatchEvent(new TouchEvent("touchmove", { touches: [{ clientY: 290 } as Touch], bubbles: true }));
+        el.dispatchEvent(new TouchEvent("touchend", { touches: [], bubbles: true }));
+      }
+      geo.height += 100;
+      grow();
+      expect(writes).toHaveBeenLastCalledWith(geo.height);
+    }
+  });
+
   it("a viewport change's clamp (composer shrinking, keyboard closing) does not detach", async () => {
     const { writes, geo, grow, scrollEvent } = await scrollerWithGeometry();
     geo.height = 2100;
@@ -1165,6 +1286,256 @@ describe("M8.1: the scroll model", () => {
     geo.height = 2000;
     grow();
     expect(writes).toHaveBeenLastCalledWith(2000);
+  });
+});
+
+describe("M14: a message sent on a new day carries its separator before it lands", () => {
+  const separators = () => document.querySelectorAll(".day-sep").length;
+
+  async function sendOnNewDay(history: "none" | "earlier" | "today") {
+    const now = new Date().toISOString();
+    const at = history === "today" ? { created_at: now } : {};
+    const old =
+      history === "none"
+        ? []
+        : [message({ id: "h1", role: "user", content: "before", ...at }), message({ id: "h2", role: "assistant", content: "earlier", ...at })];
+    const held = gate();
+    state.details = [
+      detail({ messages: old, composer_prefs: { streaming: true } }),
+      detail({
+        messages: [
+          ...old,
+          message({ id: "m1", role: "user", content: "hi", created_at: now }),
+          message({ id: "m2", role: "assistant", content: ANSWER, created_at: now }),
+        ],
+      }),
+    ];
+    state.script = [{ type: "content", text: ANSWER }, held, doneEvent()];
+    mountView({ pendingSend: "hi" });
+    await until(() => document.querySelector(".live-turn") !== null, "the live turn");
+    await settle();
+    const whileSending = separators();
+    held.release();
+    await until(() => document.querySelector(".live-turn") === null, "the landing");
+    await settle();
+    return { whileSending, landed: separators() };
+  }
+
+  it.each([
+    ["an empty chat", "none", 1],
+    ["a chat whose last message is from an earlier day", "earlier", 2],
+    ["control — a chat already on today", "today", 1],
+  ] as const)("%s: the landing adds no separator", async (_, history, expected) => {
+    const { whileSending, landed } = await sendOnNewDay(history);
+    expect(landed).toBe(expected);
+    expect(whileSending).toBe(landed);
+  });
+});
+
+describe("M14: a reader scrolled up keeps their place when the reply lands", () => {
+  /* `layout`: the reply's text, which live block the reading line is on,
+   * and where each block sits in the content (live and stored differ). */
+  type Layout = { content: string; stored?: string; gap?: boolean; reading: (blocks: HTMLElement[]) => HTMLElement; y: (node: HTMLElement, live: boolean) => number };
+  async function landWithJump(jump: boolean, terminal: StreamEvent = doneEvent(), layout: Layout | null = null) {
+    const { afterReasoning, afterContent } = await mountFreshSend(true, terminal);
+    if (layout !== null) {
+      (state.script[3] as { text: string }).text = layout.content;
+      state.details[1] = answered({ content: layout.stored ?? layout.content });
+      if (terminal.type === "done") (terminal as { content: string }).content = layout.stored ?? layout.content;
+    }
+    afterReasoning.release();
+    await until(() => document.querySelector(".live-turn") !== null, "the live turn");
+    await settle();
+    const el = document.querySelector<HTMLElement>(".scroll")!;
+    const geo = { top: 0, height: 5000, client: 600 };
+    if (layout !== null) {
+      const BLOCKS = ".md p, .md pre";
+      await until(() => document.querySelector(".live-turn .md p, .live-turn .md pre") !== null, "the live blocks");
+      await settle();
+      const anchor = layout.reading([...document.querySelectorAll<HTMLElement>(".live-turn .md p, .live-turn .md pre")]);
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        const top = this.matches(BLOCKS) ? layout.y(this, this.closest(".live-turn") !== null) - geo.top : 0;
+        return { top, bottom: top + 25, left: 0, right: 400, width: 400, height: 25, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      });
+      vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
+        return [this.getBoundingClientRect()] as unknown as DOMRectList;
+      });
+      document.elementFromPoint = (_x: number, y: number) => (layout.gap && y < 60 ? el : anchor);
+    }
+    Object.defineProperty(el, "scrollTop", {
+      configurable: true,
+      get: () => geo.top,
+      set: (value: number) => {
+        geo.top = Math.max(0, Math.min(value, geo.height - geo.client));
+      },
+    });
+    Object.defineProperty(el, "scrollHeight", { configurable: true, get: () => geo.height });
+    Object.defineProperty(el, "clientHeight", { configurable: true, get: () => geo.client });
+    el.dispatchEvent(new Event("scroll"));
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true }));
+    geo.top = 3000;
+    el.dispatchEvent(new Event("scroll"));
+    /* What Android Chrome did: the moment the live turn leaves, the
+     * position lands at the bottom (a clamp, then scroll anchoring). */
+    const observer = new MutationObserver((records) => {
+      const left = records.some((r) => [...r.removedNodes].some((n) => n instanceof HTMLElement && n.classList.contains("live-turn")));
+      if (jump && left) geo.top = geo.height - geo.client;
+    });
+    observer.observe(el, { childList: true, subtree: true });
+    afterContent.release();
+    await until(() => document.querySelector(".live-turn") === null, "the landing");
+    await settle();
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+    await settle();
+    observer.disconnect();
+    const latest = document.querySelector('.turn-nav [aria-label="Jump to latest"]');
+    return { geo, nav: latest !== null && latest.getAttribute("aria-disabled") === null };
+  }
+
+  it("the browser's jump to the bottom at the swap is undone", async () => {
+    const { geo, nav } = await landWithJump(true);
+    expect(geo.top).toBe(3000);
+    expect(nav).toBe(true);
+  });
+
+  it("without a jump, nothing is written", async () => {
+    const { geo } = await landWithJump(false);
+    expect(geo.top).toBe(3000);
+  });
+
+  async function anchored(layout: Layout): Promise<number> {
+    try {
+      return (await landWithJump(true, doneEvent(), layout)).geo.top;
+    } finally {
+      delete (document as { elementFromPoint?: unknown }).elementFromPoint;
+      vi.restoreAllMocks();
+    }
+  }
+
+  const ordinal = (node: HTMLElement) => [...node.closest(".assistant-msg")!.querySelectorAll(".md p, .md pre")].indexOf(node);
+
+  it("the paragraph being read stays put when the stored turn lays out taller above it", async () => {
+    const top = await anchored({ content: ANSWER, reading: (blocks) => blocks[0]!, y: (_, live) => (live ? 3020 : 3140) });
+    expect(top).toBe(3120);
+  });
+
+  it("a reading line in the gap between blocks anchors on the next block down", async () => {
+    const top = await anchored({ content: ANSWER, gap: true, reading: (blocks) => blocks[0]!, y: (_, live) => (live ? 3070 : 3190) });
+    expect(top).toBe(3120);
+  });
+
+  it("a repeated line is matched by which copy it is, not by where it falls in the text", async () => {
+    /* The stored turn holds text the live one showed outside its markdown
+     * (as a step's reasoning would be), so character offsets disagree. */
+    const top = await anchored({
+      content: "same line\n\nsame line\n\nsame line",
+      stored: "a longer opening paragraph the live turn had elsewhere\n\nsame line\n\nsame line\n\nsame line",
+      reading: (blocks) => blocks[1]!,
+      y: (node, live) => {
+        const copy = [...node.closest(".assistant-msg")!.querySelectorAll(".md p")].filter((p) => p.textContent === "same line").indexOf(node);
+        return 3000 + copy * 100 + (live ? 20 : 260);
+      },
+    });
+    expect(top).toBe(3240);
+  });
+
+  it("a code block is matched (the stored one carries a copy button)", async () => {
+    const top = await anchored({
+      content: "intro\n\n```\nlet x = 1;\n```",
+      reading: (blocks) => blocks.find((b) => b.tagName === "PRE")!,
+      y: (node, live) => 3000 + ordinal(node) * 100 + (live ? 20 : 90),
+    });
+    expect(document.querySelector(".assistant-msg:not(.live-turn) pre .copy-code")).not.toBeNull();
+    expect(top).toBe(3070);
+  });
+
+  /* Plain text is one element: the place is the start of the line read,
+   * measured through a Range on the live text and again on the stored. */
+  async function landPlain(content: string, stored: string, reading: string): Promise<number> {
+    scoped.values["bungalow.plain.c1"] = "1";
+    const { afterReasoning, afterContent } = await mountFreshSend(true);
+    (state.script[3] as { text: string }).text = content;
+    state.details[1] = answered({ content: stored });
+    (state.script[5] as { content: string }).content = stored;
+    afterReasoning.release();
+    await until(() => document.querySelector(".live-turn .plain-view") !== null, "the live plain text");
+    await settle();
+    const el = document.querySelector<HTMLElement>(".scroll")!;
+    const live = document.querySelector<HTMLElement>(".live-turn .plain-view")!;
+    const geo = { top: 0, height: 5000, client: 600 };
+    const doc = document as unknown as { caretPositionFromPoint?: unknown };
+    const lineOf = (range: Range) => {
+      const text = range.startContainer.textContent ?? "";
+      return text.slice(0, range.startOffset).split("\n").length - 1;
+    };
+    const rangeRects = vi.fn(function (this: Range) {
+      const inLive = this.startContainer.parentElement?.closest(".live-turn") != null;
+      const top = 3000 + lineOf(this) * 20 + (inLive ? 20 : 140) - geo.top;
+      return [{ top, bottom: top + 20, left: 0, right: 400, width: 400, height: 20 }];
+    });
+    Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: rangeRects });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ top: 0, bottom: 25, left: 0, right: 400, width: 400, height: 25, x: 0, y: 0, toJSON: () => ({}) } as DOMRect);
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
+      return [this.getBoundingClientRect()] as unknown as DOMRectList;
+    });
+    document.elementFromPoint = () => live;
+    doc.caretPositionFromPoint = () => ({ offsetNode: live.firstChild!, offset: content.indexOf(reading) + 3 });
+    try {
+      Object.defineProperty(el, "scrollTop", {
+        configurable: true,
+        get: () => geo.top,
+        set: (value: number) => {
+          geo.top = Math.max(0, Math.min(value, geo.height - geo.client));
+        },
+      });
+      Object.defineProperty(el, "scrollHeight", { configurable: true, get: () => geo.height });
+      Object.defineProperty(el, "clientHeight", { configurable: true, get: () => geo.client });
+      el.dispatchEvent(new Event("scroll"));
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -10, bubbles: true }));
+      geo.top = 3000;
+      el.dispatchEvent(new Event("scroll"));
+      const observer = new MutationObserver((records) => {
+        const left = records.some((r) => [...r.removedNodes].some((n) => n instanceof HTMLElement && n.classList.contains("live-turn")));
+        if (left) geo.top = geo.height - geo.client;
+      });
+      observer.observe(el, { childList: true, subtree: true });
+      afterContent.release();
+      await until(() => document.querySelector(".live-turn") === null, "the landing");
+      await settle();
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+      await settle();
+      observer.disconnect();
+      expect(document.querySelector(".assistant-msg .plain-view")?.textContent).toBe(stored);
+      expect(rangeRects).toHaveBeenCalled();
+      return geo.top;
+    } finally {
+      delete (document as { elementFromPoint?: unknown }).elementFromPoint;
+      delete doc.caretPositionFromPoint;
+      delete (Range.prototype as { getClientRects?: unknown }).getClientRects;
+      vi.restoreAllMocks();
+    }
+  }
+
+  it("under Plain, the line being read stays put when the stored turn lays out taller above it", async () => {
+    const text = "first line\nsecond line\n\nthird paragraph";
+    /* The line lays out 120 px lower in the stored turn: the view follows it. */
+    expect(await landPlain(text, text, "second")).toBe(3120);
+  });
+
+  it("control: under Plain, stored text that starts differently keeps the old estimate", async () => {
+    expect(await landPlain("first line\nsecond line", "changed line\nsecond line", "second")).toBe(3000);
+  });
+
+  it("a rolled-back reply has no place to keep: the browser's position stands", async () => {
+    const { geo } = await landWithJump(true, {
+      type: "error",
+      error: "upstream_rejected",
+      status: 500,
+      code: null,
+      detail: "stop here",
+      draft: "hi",
+    } as StreamEvent);
+    expect(geo.top).toBe(geo.height - geo.client);
   });
 });
 
@@ -2691,7 +3062,9 @@ describe("system-prompt viewer", () => {
     mountView();
     await until(() => userBubbles().length === 1, "the message");
     expect(headerButton()).toBeNull();
-    expect(document.querySelector(".chat-head")).toBeNull();
+    expect([...document.querySelectorAll(".chat-head button")].map((node) => node.className.split(" ")[0])).toEqual([
+      "format-toggle",
+    ]);
     expect(viewer()).toBeNull();
   });
 });
@@ -2710,10 +3083,10 @@ describe("copy buttons", () => {
     ];
     mountView();
     await until(
-      () => document.querySelector('button[aria-label="Copy message"]') !== null,
+      () => document.querySelector('.assistant-msg button[aria-label="Copy message"]') !== null,
       "the copy button",
     );
-    return document.querySelector<HTMLButtonElement>('button[aria-label="Copy message"]')!;
+    return document.querySelector<HTMLButtonElement>('.assistant-msg button[aria-label="Copy message"]')!;
   }
 
   it("the whole-message button writes the RAW markdown and flips to Copied", async () => {
@@ -2721,8 +3094,8 @@ describe("copy buttons", () => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     const button = await mountAnswered();
     expect(button.textContent?.trim()).toBe("Copy");
-    /* Control: only the assistant message has one. */
-    expect(document.querySelectorAll('button[aria-label="Copy message"]')).toHaveLength(1);
+    /* One per message: the user's beside its bubble (M15), the reply's in it. */
+    expect(document.querySelectorAll('button[aria-label="Copy message"]')).toHaveLength(2);
     button.click();
     await until(() => button.textContent?.trim() === "Copied", "the Copied state");
     expect(writeText).toHaveBeenCalledTimes(1);
@@ -3146,6 +3519,23 @@ describe("availability banner and Retry", () => {
     expect(retryButton()).toBeNull();
   });
 
+  it("M16 endpoint_removed: says so, offers a new chat in its place, and HIDES Retry", async () => {
+    const onnavigate = vi.fn();
+    state.availabilityResults = [{ available: false, reason: "endpoint_removed" }];
+    state.details = [detail({ messages: [message({ id: "m1", role: "user", content: "hi" })] })];
+    mountView({ onnavigate });
+    await until(() => filePicker() !== null, "the composer");
+    await until(() => state.availabilityCalls === 1, "the open-time probe");
+    await settle();
+    expect(bannerText()).toBe("This model's endpoint was removed. Start a new chat");
+    expect(composerLocked()).toBe(true);
+    expect(retryButton()).toBeNull();
+    const link = banner()!.querySelector<HTMLAnchorElement>("a.new-chat-link")!;
+    expect(link.getAttribute("href")).toBe("/");
+    link.click();
+    expect(onnavigate).toHaveBeenCalledWith({ kind: "new" });
+  });
+
   it("control: a live answer shows no banner and leaves the composer open", async () => {
     await mountWith(LIVE);
     expect(banner()).toBeNull();
@@ -3329,7 +3719,7 @@ describe("context meter", () => {
     await mountDetail({ messages: answered().messages });
     expect(meter()).not.toBeNull();
     expect(meterNums()).toBe("12.4k / 127k tokens");
-    expect(meter()?.getAttribute("title")).toContain("12,000 tokens reported by the model");
+    expect(meter()?.getAttribute("title")).toContain("12,000 tokens based on the model's count");
     expect(meter()?.classList.contains("neutral")).toBe(true);
     /* The draft is charged at ceil(chars/4); the strip's rounding hides 11
      * tokens, the title names them. */
@@ -3443,7 +3833,7 @@ describe("context meter", () => {
     expect(item.disabled).toBe(true);
     expect(menuReason()).toBe(COMPACT_BLOCKED.tooShort);
     /* The menu also carries the exact figures for touch. */
-    expect(document.querySelector(".meter .detail")?.textContent).toContain("12,000 tokens reported by the model");
+    expect(document.querySelector(".meter .detail")?.textContent).toContain("12,000 tokens based on the model's count");
     /* Escape closes it. */
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await until(() => document.querySelector(".meter .item") === null, "the menu to close");
@@ -4477,4 +4867,481 @@ describe("a message back in the composer beside what was typed meanwhile", () =>
       }
     });
   }
+});
+
+describe("a dropped stream resumes where it was", () => {
+  const frame = (id: string, event: StreamEvent): StreamEvent => withFrameId(event, id);
+  const liveText = (): string | null => document.querySelector(".live-turn")?.textContent ?? null;
+
+  it("reattaches after the last frame applied, and the reply stays on screen while it reconnects", async () => {
+    const landed = detail({
+      messages: [
+        message({ id: "m1", role: "user", content: PROBE }),
+        message({ id: "a1", role: "assistant", content: "one two three" }),
+      ],
+    });
+    state.details = [midGenerationDetail(), landed];
+    const hold = gate();
+    const done: StreamEvent = { type: "done", content: "one two three", reasoning: null, finish_reason: "stop", prompt_tokens: null };
+    state.reattachScripts = [
+      [frame("g1:0", { type: "content", text: "one " }), frame("g1:1", { type: "content", text: "two " })],
+      [hold, frame("g1:2", { type: "content", text: "three" }), frame("g1:3", done)],
+    ];
+    /* From the first text shown until the landing refetch, the reply is never gone. */
+    let shown = false;
+    let blank = 0;
+    const watch = setInterval(() => {
+      if (state.getCalls >= 2) return;
+      if (liveText() === null) blank += shown ? 1 : 0;
+      else shown = true;
+    }, 2);
+    mountView();
+    await until(() => (liveText() ?? "").includes("one two"), "the first stream's text");
+    await until(() => state.reattachCalls === 2, "the reattach after the drop", 3000);
+    expect(liveText()).toContain("one two");
+    hold.release();
+    await until(() => document.querySelector(".live-turn") === null, "the landing");
+    clearInterval(watch);
+    expect(state.reattachAfters).toEqual([null, "g1:1"]);
+    expect(blank).toBe(0);
+    expect(document.body.textContent).toContain("one two three");
+  });
+
+  it("a finished reply whose refetch fails stays on screen and is fetched again", async () => {
+    const landed = detail({
+      messages: [
+        message({ id: "m1", role: "user", content: PROBE }),
+        message({ id: "a1", role: "assistant", content: "kept text" }),
+      ],
+    });
+    state.details = [midGenerationDetail(), landed];
+    const gone = { throw: new ApiError(404, { error: "not_generating" }) };
+    state.reattachScripts = [[frame("g1:0", { type: "content", text: "kept text" })], [gone], [gone]];
+    mountView();
+    await until(() => (liveText() ?? "").includes("kept text"), "the live text");
+    state.getFailures = 1;
+    await until(() => state.reattachCalls === 2 && state.getFailures === 0, "the failed refetch", 3000);
+    await settle();
+    expect(liveText()).toContain("kept text");
+    await until(() => state.reattachCalls === 3, "the next attempt", 4000);
+    await until(() => document.querySelector(".live-turn") === null, "the retried refetch landing", 3000);
+    expect(document.body.textContent).toContain("kept text");
+  });
+
+  it("a reattach that meets another generation rebuilds from that one's first frame, not on top", async () => {
+    state.details = [midGenerationDetail(), rolledBackDetail()];
+    const hold = gate();
+    state.reattachScripts = [
+      [frame("g1:0", { type: "content", text: "old reply " })],
+      [frame("g2:0", { type: "content", text: "new reply" }), hold, frame("g2:1", { type: "cancelled", draft: PROBE, steps: 0 })],
+    ];
+    mountView();
+    await until(
+      () => state.reattachCalls === 2 && (liveText() ?? "").includes("new reply"),
+      "the other generation's first frame",
+      3000,
+    );
+    expect(state.reattachAfters).toEqual([null, "g1:0"]);
+    expect(liveText()).not.toContain("old reply");
+    hold.release();
+  });
+});
+
+describe("M15: formatted text, and a plain view per chat", () => {
+  const USER = "Two **bold** words\nand <b>tags</b> as typed";
+  const REPLY = "A *reply* with `code`";
+
+  function formatted(): void {
+    state.details = [
+      detail({
+        messages: [
+          message({ id: "m1", role: "user", content: USER, turn_id: "m1" }),
+          message({ id: "m2", role: "assistant", content: REPLY, turn_id: "m1" }),
+        ],
+      }),
+    ];
+  }
+
+  function toggle(): HTMLButtonElement {
+    return document.querySelector<HTMLButtonElement>(".chat-head .format-toggle")!;
+  }
+
+  it("the user's text is formatted, its single newline kept and its tags shown as typed", async () => {
+    formatted();
+    mountView();
+    await until(() => document.querySelector(".user-md") !== null, "the formatted bubble");
+    const bubble = document.querySelector(".user-msg .user-md")!;
+    expect(bubble.querySelector("strong")?.textContent).toBe("bold");
+    expect(bubble.querySelector("br")).not.toBeNull();
+    expect(bubble.querySelector("b")).toBeNull();
+    expect(bubble.textContent).toContain("<b>tags</b>");
+    expect(document.querySelector(".user-msg .user-text")).toBeNull();
+  });
+
+  it("control: an automatic reply's starting row stays as stored", async () => {
+    state.details = [
+      detail({ messages: [message({ id: "m1", role: "user", content: "**auto**", origin: "auto", turn_id: "m1" })] }),
+    ];
+    mountView();
+    await until(() => document.querySelector(".user-msg.auto") !== null, "the automatic row");
+    expect(document.querySelector(".user-msg.auto .user-text")?.textContent).toBe("**auto**");
+    expect(document.querySelector(".user-msg.auto .user-md")).toBeNull();
+  });
+
+  it("an automatic turn still running shows its starting row as stored; an origin not known here is not formatted", async () => {
+    state.details = [
+      detail({
+        generating: true,
+        generating_since: "2026-08-29T00:00:00Z",
+        messages: [
+          message({ id: "m0", role: "user", content: "**future**", origin: "later" as Message["origin"], turn_id: "m0" }),
+          message({ id: "m0a", role: "assistant", content: "ok", turn_id: "m0" }),
+          message({ id: "m1", role: "user", content: "**auto**", origin: "auto", turn_id: "m1" }),
+        ],
+      }),
+    ];
+    state.script = [{ type: "content", text: "partial " }, gate()];
+    mountView();
+    await until(() => document.querySelector(".user-msg.auto") !== null, "the automatic row");
+    await until(() => document.querySelector(".live-turn") !== null, "the live turn");
+    expect(document.querySelector(".user-msg.auto .user-text")?.textContent).toBe("**auto**");
+    expect([...document.querySelectorAll(".user-md")]).toHaveLength(0);
+    expect(document.querySelector('[data-message-id="m0"] .user-text')?.textContent).toBe("**future**");
+  });
+
+  it("a chat stored as Plain is plain at its first paint", async () => {
+    scoped.values["bungalow.plain.c1"] = "1";
+    formatted();
+    let formattedSeen = false;
+    const watch = new MutationObserver(() => {
+      if (document.querySelector(".assistant-msg em, .user-md") !== null) formattedSeen = true;
+    });
+    watch.observe(document.body, { childList: true, subtree: true });
+    mountView();
+    await until(() => document.querySelector(".assistant-msg .plain-view") !== null, "the plain reply");
+    await settle();
+    watch.disconnect();
+    expect(formattedSeen).toBe(false);
+  });
+
+  it("Plain shows both roles exactly as stored, is remembered for this chat, and switching back forgets it", async () => {
+    formatted();
+    mountView();
+    await until(() => document.querySelector(".assistant-msg em") !== null, "the formatted reply");
+    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+    expect(toggle().textContent?.trim()).toBe("Show plain text");
+    toggle().click();
+    await until(() => document.querySelector(".plain-view") !== null, "the plain view");
+    expect(toggle().getAttribute("aria-pressed")).toBe("true");
+    expect(toggle().textContent?.trim()).toBe("Show formatted");
+    expect(document.querySelector(".user-msg .user-text")?.textContent).toBe(USER);
+    expect(document.querySelector(".assistant-msg .plain-view")?.textContent).toBe(REPLY);
+    expect(document.querySelector(".assistant-msg em, .assistant-msg code, .user-msg strong")).toBeNull();
+    await until(() => scoped.values["bungalow.plain.c1"] === "1", "the choice kept");
+
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+    formatted();
+    mountView();
+    await until(() => document.querySelector(".assistant-msg .plain-view") !== null, "plain after a remount");
+    toggle().click();
+    await until(() => document.querySelector(".assistant-msg em") !== null, "formatted again");
+    expect(scoped.values["bungalow.plain.c1"]).toBeUndefined();
+  });
+
+  it("control: another chat's choice does not reach this one", async () => {
+    scoped.values["bungalow.plain.c2"] = "1";
+    formatted();
+    mountView();
+    await until(() => document.querySelector(".assistant-msg em") !== null, "the formatted reply");
+    await settle();
+    expect(document.querySelector(".plain-view")).toBeNull();
+    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("a reply being written shows its text as it arrives under Plain", async () => {
+    scoped.values["bungalow.plain.c1"] = "1";
+    state.details = [detail({ composer_prefs: { streaming: true } }), answered({ streamed: true })];
+    const held = gate();
+    state.script = [{ type: "content", text: "Some **bold** text\n\nmore" }, held, doneEvent()];
+    mountView({ pendingSend: "go" });
+    await until(() => document.querySelector(".live-turn .plain-view") !== null, "the live plain text");
+    expect(document.querySelector(".live-turn .plain-view")?.textContent).toBe("Some **bold** text\n\nmore");
+    expect(document.querySelector(".live-turn strong")).toBeNull();
+    held.release();
+  });
+
+  const THOUGHT = "Weigh **both** sides\n\n- one";
+
+  function withReasoning(): void {
+    state.details = [
+      detail({
+        messages: [
+          message({ id: "m1", role: "user", content: "q", turn_id: "m1" }),
+          message({ id: "m2", role: "assistant", content: REPLY, reasoning: THOUGHT, turn_id: "m1" }),
+        ],
+      }),
+    ];
+  }
+
+  async function openStrip(): Promise<HTMLElement> {
+    await until(() => document.querySelector(".reasoning .head") !== null, "the reasoning strip");
+    document.querySelector<HTMLButtonElement>(".reasoning .head")!.click();
+    await until(() => document.querySelector(".reasoning .body") !== null, "the strip open");
+    return document.querySelector<HTMLElement>(".reasoning .body")!;
+  }
+
+  it("Plain shows the reasoning as written too, and switching back formats it again", async () => {
+    scoped.values["bungalow.plain.c1"] = "1";
+    withReasoning();
+    mountView();
+    const body = await openStrip();
+    expect(body.querySelector(".plain-view")?.textContent).toBe(THOUGHT);
+    expect(body.querySelector("strong, li")).toBeNull();
+    toggle().click();
+    await until(() => document.querySelector(".reasoning .body strong") !== null, "formatted reasoning");
+    expect(document.querySelector(".reasoning .body .plain-view")).toBeNull();
+    expect(document.querySelector(".reasoning .body li")?.textContent).toBe("one");
+  });
+
+  it("control: formatted, the reasoning is formatted", async () => {
+    withReasoning();
+    mountView();
+    const body = await openStrip();
+    expect(body.querySelector("strong")?.textContent).toBe("both");
+    expect(body.querySelector(".plain-view")).toBeNull();
+  });
+
+  it("reasoning arriving under Plain shows as written", async () => {
+    scoped.values["bungalow.plain.c1"] = "1";
+    state.details = [detail({ composer_prefs: { streaming: true } }), answered({ streamed: true })];
+    const held = gate();
+    state.script = [{ type: "reasoning", text: THOUGHT }, held, doneEvent()];
+    mountView({ pendingSend: "go" });
+    const body = await openStrip();
+    expect(body.closest(".live-turn")).not.toBeNull();
+    expect(body.querySelector(".plain-view")?.textContent).toBe(THOUGHT);
+    expect(body.querySelector("strong")).toBeNull();
+    held.release();
+  });
+});
+
+describe("M15: Copy on the user's messages", () => {
+  const ATT = { id: "att-1", kind: "text", filename: "note.txt", mime: "text/plain", size: 6, source_id: null, page: null };
+
+  it("beside a bubble with text, never inside it; none for an attachment-only message; the stored text copied", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    state.details = [
+      detail({
+        messages: [
+          message({ id: "m1", role: "user", content: "", attachments: [ATT] as Message["attachments"], turn_id: "m1" }),
+          message({ id: "m2", role: "assistant", content: "ok", turn_id: "m1" }),
+          message({ id: "m3", role: "user", content: "see @[#4 Critic] **now**", turn_id: "m3" }),
+          message({ id: "m4", role: "assistant", content: "ok", turn_id: "m3" }),
+        ],
+      }),
+    ];
+    mountView();
+    await until(() => document.querySelectorAll(".user-msg").length === 2, "both bubbles");
+    const bubbles = [...document.querySelectorAll<HTMLElement>(".user-msg")];
+    const copyAfter = (bubble: HTMLElement) =>
+      bubble.nextElementSibling?.classList.contains("user-tools") === true
+        ? bubble.nextElementSibling.querySelector<HTMLButtonElement>('button[aria-label="Copy message"]')
+        : null;
+    expect(copyAfter(bubbles[0])).toBeNull();
+    expect(document.querySelector('.user-msg button[aria-label="Copy message"]')).toBeNull();
+    const button = copyAfter(bubbles[1])!;
+    button.click();
+    await until(() => button.textContent?.trim() === "Copied", "Copied");
+    /* A Simple chat: the token is text, copied as typed. */
+    expect(writeText).toHaveBeenCalledWith("see @[#4 Critic] **now**");
+  });
+
+  it("the pending bubble has none", async () => {
+    state.details = [detail({ composer_prefs: { streaming: true } }), answered({ streamed: true })];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial" }, held, doneEvent()];
+    mountView({ pendingSend: "on its way" });
+    await until(() => document.querySelector(".live-turn") !== null, "the live turn");
+    expect(document.querySelector('.user-tools button[aria-label="Copy message"]')).toBeNull();
+    /* The stored row's height is reserved, unseen and out of reach. */
+    const reserve = document.querySelector(".user-msg + .user-tools.reserve");
+    expect(reserve?.getAttribute("aria-hidden")).toBe("true");
+    expect(reserve?.querySelector("button")?.getAttribute("tabindex")).toBe("-1");
+    held.release();
+  });
+});
+
+describe("a send whose answer never arrived", () => {
+  const lost = { throw: new TypeError("network error") };
+  const text = () => document.querySelector<HTMLTextAreaElement>("textarea")!.value;
+  const sendButton = () => document.querySelector<HTMLButtonElement>("button.send")!;
+  const stopButton = () => document.querySelector(".generating");
+  const saves = () => (saveDraft as unknown as Mock).mock.calls.map((call) => call[1]);
+
+  async function dropped(...later: ConversationDetail[]): Promise<void> {
+    state.details = [detail({}), ...later];
+    state.script = [lost];
+    state.reattach404After = 0;
+    mountView();
+    await until(() => document.querySelector("textarea") !== null, "the composer");
+    typeText("hi");
+    await until(() => !sendButton().disabled, "Send");
+    sendButton().click();
+    await until(() => state.sendStateCalls.length > 0, "the question");
+    expect(state.sendStateCalls[0]).toBe(state.sendCalls[0].opts.send_id);
+  }
+
+  it("landed: the exchange shows, nothing is called failed, and the composer is empty", async () => {
+    state.sendStates = ["landed"];
+    await dropped(answered());
+    await until(() => bodyText().includes(ANSWER), "the exchange");
+    await until(() => stopButton() === null, "the page to be free");
+    expect(bodyText()).not.toContain("Send failed");
+    expect(text()).toBe("");
+    expect(state.sendCalls).toHaveLength(1);
+  });
+
+  it("running: its reply is followed to the end", async () => {
+    state.sendStates = ["running"];
+    state.details = [detail({}), answered()];
+    state.script = [lost];
+    state.reattachScripts = [[{ type: "content", text: "partial " }, doneEvent()]];
+    mountView({ pendingSend: "hi" });
+    await until(() => bodyText().includes(ANSWER), "the reply");
+    expect(bodyText()).not.toContain("Send failed");
+    expect(text()).toBe("");
+  });
+
+  it("back: a failure, with the message in the composer once", async () => {
+    await dropped(detail({}));
+    await until(() => bodyText().includes("Send failed"), "the failure");
+    expect(text()).toBe("hi");
+  });
+
+  it("back, and in the server's draft already: still once", async () => {
+    await dropped(detail({ draft: "hi" }));
+    await until(() => bodyText().includes("Send failed"), "the failure");
+    expect(text()).toBe("hi");
+  });
+
+  it("no longer known: a message this page didn't hold decides, never the same words sent before", async () => {
+    state.sendStates = ["unknown"];
+    await dropped(answered());
+    await until(() => bodyText().includes(ANSWER), "the exchange");
+    expect(bodyText()).not.toContain("Send failed");
+    unmount(component!);
+    component = null;
+    state.getCalls = 0;
+    state.sendCalls = [];
+    state.sendStateCalls = [];
+    state.details = [answered()]; // "hi" was sent before: these are its rows
+    state.script = [lost];
+    mountView();
+    await until(() => bodyText().includes(ANSWER), "the chat");
+    typeText("hi");
+    await until(() => !sendButton().disabled, "Send");
+    sendButton().click();
+    await until(() => bodyText().includes("Send failed"), "the failure");
+    expect(text()).toBe("hi");
+  });
+
+  it("no connection: it says it is checking, asks again, and calls nothing failed meanwhile", async () => {
+    state.sendStates = [new TypeError("offline"), "landed"];
+    await dropped(answered());
+    await until(() => bodyText().includes("Checking whether your message was sent"), "the words");
+    expect(bodyText()).not.toContain("Send failed");
+    await until(() => bodyText().includes(ANSWER), "the exchange", 4000);
+    expect(state.sendStateCalls).toHaveLength(2);
+  });
+
+  it("a proxy's 504 says nothing of it; the app's own 502 does", async () => {
+    state.sendStates = ["landed"];
+    state.details = [detail({}), answered()];
+    state.script = [{ throw: new ApiError(504, "Gateway Time-out") }];
+    state.reattach404After = 0;
+    mountView({ pendingSend: "hi" });
+    await until(() => bodyText().includes(ANSWER), "the exchange");
+    expect(state.sendStateCalls).toHaveLength(1);
+    unmount(component!);
+    component = null;
+    state.getCalls = 0;
+    state.sendStateCalls = [];
+    state.details = [detail({})];
+    state.script = [{ throw: new ApiError(502, "x", { error: "upstream_error", status: 500, draft: "hi" }) }];
+    mountView({ pendingSend: "hi" });
+    await until(() => bodyText().includes("Send failed"), "the failure");
+    expect(state.sendStateCalls).toHaveLength(0);
+  });
+
+  it.each([
+    ["back", ["hi"]],
+    ["landed", []],
+  ] as const)("the page left before the answer: %s", async (answer, saved) => {
+    const held = gate();
+    state.sendStates = [answer];
+    state.details = [detail({}), detail({})];
+    state.script = [held, lost];
+    mountView({ pendingSend: "hi" });
+    await until(() => state.sendCalls.length === 1, "the send");
+    (saveDraft as unknown as Mock).mockClear();
+    unmount(component!);
+    component = null;
+    held.release();
+    await until(() => state.sendStateCalls.length === 1, "the question");
+    await settle();
+    expect(saves()).toEqual(saved);
+  });
+
+  it("signed out or locked meanwhile says nothing of the send: asked again", async () => {
+    state.sendStates = [new ApiError(401, "x"), "landed"];
+    await dropped(answered());
+    await until(() => bodyText().includes(ANSWER), "the exchange", 4000);
+    expect(bodyText()).not.toContain("Send failed");
+    expect(text()).toBe("");
+  });
+
+  it("opened while a send is on its way: its reply is followed, and its text leaves the composer", async () => {
+    state.details = [
+      detail({ draft: "hi", sending: true }),
+      detail({ draft: "hi", sending: true }),
+      midGenerationDetail(),
+      answered(),
+    ];
+    state.script = [{ type: "content", text: "partial " }, doneEvent()];
+    mountView();
+    await until(() => document.querySelector("textarea") !== null && text() === "hi", "the draft");
+    await until(() => bodyText().includes(ANSWER), "the reply", 5000);
+    await until(() => text() === "", "the composer to empty");
+  });
+
+  it("failed while the page was away, with text typed since: both are kept", async () => {
+    const held = gate();
+    state.details = [detail({}), detail({ draft: "hi" })];
+    state.script = [{ type: "content", text: "partial " }, held];
+    state.reattach404After = 0;
+    mountView({ pendingSend: "hi" });
+    await until(() => bodyText().includes("partial"), "the reply");
+    typeText("typed since");
+    held.release();
+    await until(() => stopButton() === null, "the end", 4000);
+    expect(text()).toBe("hi\ntyped since");
+  });
+
+  it("a stopped turn's uploads come back to a page that didn't send them", async () => {
+    const held = gate();
+    state.details = [midGenerationDetail(), rolledBackDetail()];
+    state.script = [
+      { type: "content", text: "partial " },
+      held,
+      { type: "cancelled", draft: "hi", attachments: [projectChip("notes.md", "a1")] },
+    ];
+    mountView();
+    await until(() => stopButton() !== null, "the reply");
+    held.release();
+    await until(() => stopButton() === null, "the stop");
+    await until(() => bodyText().includes("notes.md"), "its chip");
+  });
 });

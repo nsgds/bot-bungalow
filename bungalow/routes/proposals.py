@@ -31,7 +31,7 @@ import aiosqlite
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
-from bungalow import filestore, limits, mail, tools, turnrun
+from bungalow import blobcrypt, filestore, limits, mail, tools, turnrun
 from bungalow.db import DbConnection
 from bungalow.feed import feed
 from bungalow.identity import CurrentUser
@@ -256,9 +256,9 @@ async def _text(
     path = filestore.blob_path(ctx.data_dir, version["blob_id"])
     try:
         return await asyncio.to_thread(
-            filestore.read_text_preview, path, version["text_encoding"]
+            filestore.read_text_preview, path, version["text_encoding"], ctx.project_id
         )
-    except (OSError, UnicodeDecodeError, KeyError):
+    except (OSError, UnicodeDecodeError, KeyError, blobcrypt.DamagedFile):
         return "", False
 
 
@@ -406,6 +406,13 @@ async def _apply(
     confirm_changed: bool,
 ) -> turnrun.Applied:
     """Apply one proposal (module docstring); ``_Stop`` when it can't."""
+    async with db.execute(
+        "SELECT copied_from FROM messages WHERE id = ?", (proposal.id,)
+    ) as cursor:
+        row = await cursor.fetchone()
+    if row is not None and row["copied_from"] is not None:
+        # A fork's copy is history: it applies, at most once, in its source.
+        raise _Stop(409, "copied")
     if proposal.applied is not None:
         raise _Stop(409, "applied")
     if not await mail.landed(db, proposal.turn_id):

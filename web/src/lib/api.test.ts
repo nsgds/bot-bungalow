@@ -29,8 +29,11 @@ import {
   isContextOverflow,
   isImagesOverBudget,
   isMoveConflicts,
+  BACKGROUND,
   isProjectModeOff,
+  lockedProjectOf,
   noteProjectModeOff,
+  onProjectLocked,
   onProjectModeOff,
   proposalRefusalOf,
   reattachStream,
@@ -1613,5 +1616,43 @@ describe("the Project Mode refusal hook", () => {
     stopOther();
     await api.projects.list().catch(() => undefined);
     expect([fired, other]).toEqual([0, 1]);
+  });
+});
+
+describe("encrypted projects", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("a 423 project_locked names the project, told to the shell; other refusals are not", async () => {
+    const told = vi.fn();
+    const stop = onProjectLocked(told);
+    stubFetch(() => ({
+      ok: false,
+      status: 423,
+      json: () => Promise.resolve({ detail: "project_locked", project_id: "p9" }),
+    }));
+    const cause = await api.conversations.get("c1").catch((error: unknown) => error);
+    expect(lockedProjectOf(cause)).toBe("p9");
+    expect(told).toHaveBeenCalledWith("p9");
+    stubFetch(() => ({
+      ok: false,
+      status: 403,
+      json: () => Promise.resolve({ detail: "project_locked", project_id: "p9" }),
+    }));
+    const other = await api.conversations.get("c1").catch((error: unknown) => error);
+    expect(lockedProjectOf(other)).toBeNull();
+    expect(told).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("a background read carries the header; create sends the password only when given", async () => {
+    const calls = stubFetch(() => ({ ok: true, status: 200, json: () => Promise.resolve([]) }));
+    await api.projects.list(BACKGROUND);
+    await api.projects.list();
+    expect((calls[0].init.headers as Record<string, string>)["X-Bungalow-Background"]).toBe("1");
+    expect((calls[1].init.headers as Record<string, string>)["X-Bungalow-Background"]).toBeUndefined();
+    await api.projects.create("A");
+    await api.projects.create("B", "a long password");
+    expect(JSON.parse(String(calls[2].init.body))).toEqual({ name: "A" });
+    expect(JSON.parse(String(calls[3].init.body))).toEqual({ name: "B", encrypted: true, password: "a long password" });
   });
 });

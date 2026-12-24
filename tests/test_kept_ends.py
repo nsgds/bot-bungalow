@@ -175,7 +175,7 @@ async def test_startup_logs_every_arm_once(
     (line,) = [r.getMessage() for r in caplog.records if "measurement arms" in r.getMessage()]
     assert line == (
         "measurement arms: PROPOSAL_NAMES_FILE=0 RAW_ARGUMENTS=1 RAW_BUDGET=8000"
-        " KEPT_ENDS=1 REPEAT_END=3 MESSAGES_KEPT=1"
+        " KEPT_ENDS=1 REPEAT_END=3 MESSAGES_KEPT=1 WRITE_REPLAY_CAP=32000"
     )
 
 

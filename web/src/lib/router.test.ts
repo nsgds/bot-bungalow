@@ -20,6 +20,7 @@ const ROUTES: Array<[Route, string]> = [
   [{ kind: "new" }, "/"],
   [{ kind: "chat", id: "abc123" }, "/c/abc123"],
   [{ kind: "projects" }, "/p"],
+  [{ kind: "projects-new" }, "/p/new"],
   [{ kind: "project", id: "p1" }, "/p/p1"],
   [{ kind: "project", id: "p1", file: "f/1" }, "/p/p1/files/f%2F1"],
   [{ kind: "project-new", id: "p1" }, "/p/p1/new"],
@@ -66,6 +67,12 @@ describe("build/parse", () => {
     expect(parse("/?q")).toEqual({ kind: "new" });
   });
 
+  it("never reads /p/new as a project", () => {
+    expect(parse("/p/new")).toEqual({ kind: "projects-new" });
+    expect(parse("/p/new/")).toEqual({ kind: "projects-new" });
+    expect(parse("/p/0123456789abcdef0123456789abcdef")?.kind).toBe("project");
+  });
+
   it("returns null for paths that are not ours", () => {
     for (const path of [
       "/nope",
@@ -105,7 +112,9 @@ describe("build/parse", () => {
 describe("isAdminRoute / sameRoute", () => {
   it("flags exactly the three admin routes, the Disk page included", () => {
     const flags = ROUTES.map(([route]) => isAdminRoute(route));
-    expect(flags).toEqual([false, false, false, false, false, false, false, true, true, true, true, true]);
+    expect(flags).toEqual([
+      false, false, false, false, false, false, false, false, true, true, true, true, true,
+    ]);
     expect(isAdminRoute({ kind: "admin-disk" })).toBe(true);
     expect(sameRoute({ kind: "admin-disk" }, { kind: "admin" })).toBe(false);
   });

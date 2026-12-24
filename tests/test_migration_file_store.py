@@ -127,7 +127,7 @@ async def test_migration_016_keeps_every_attachment_and_its_links(tmp_path: Path
     db, before = await _migrated(tmp_path)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         cursor = await db.execute(f"SELECT {ATTACHMENT_COLUMNS} FROM attachments ORDER BY id")
         assert [tuple(row) for row in await cursor.fetchall()] == before
         cursor = await db.execute("SELECT COUNT(*) FROM attachments WHERE version_id IS NOT NULL")

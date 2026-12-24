@@ -29,6 +29,7 @@ const DEFINITIVE_REASONS: ReadonlySet<string> = new Set<AvailabilityReason>([
   "endpoint_unreachable",
   "model_not_listed",
   "model_disabled",
+  "endpoint_removed",
 ]);
 
 /* The notice for a model that was REACHED but did not answer in time — a 504
@@ -159,6 +160,7 @@ export interface TurnEnd {
   detail?: string;
   pictures_exhausted?: PicturesExhausted | boolean | null;
   pictures_viewed?: boolean | null;
+  only_wrote?: boolean | null;
   /* The loop guard's repeated call: a file call, a message or listing the chats. */
   repeated?: Repeated | null;
   /* Writes kept as proposals. */
@@ -207,6 +209,9 @@ export function turnEndParts(end: TurnEnd, compact = false): NoticePart[] {
         : joinNotice(what, "Nothing was kept — your message is back in the composer; try rephrasing.");
     }
     case "out_of_room": {
+      if (end.only_wrote === true) {
+        return tail(`Ran out of room${afterSteps(end.steps)}: what it wrote didn't fit in this chat.`, "Ask for less at once.");
+      }
       const read = end.pictures_viewed === true ? "what it read and the pictures it viewed" : "what it read";
       const ask = end.pictures_viewed === true ? "Ask about fewer pages, or a smaller part" : "Ask about a smaller part";
       return tail(
@@ -291,6 +296,7 @@ export interface TurnEndBody {
   relayed_refusals?: number;
   /* An out_of_room end after the reply's steps had shown pictures. */
   pictures_viewed?: true;
+  only_wrote?: true;
   /* What taking the reply back did to its files; absent when nothing. */
   files?: RevertReport;
   /* They couldn't be taken back: the reply stays, the message with it. */
@@ -323,6 +329,7 @@ export function turnEndOf(cause: unknown): TurnEndBody | null {
     dropped_attachments: droppedOf(cause),
     ...(pictures === null ? {} : { pictures_exhausted: pictures }),
     ...(pick("pictures_viewed") === true ? { pictures_viewed: true as const } : {}),
+    ...(pick("only_wrote") === true ? { only_wrote: true as const } : {}),
     ...(typeof pick("repeated") === "string" ? { repeated: pick("repeated") as Repeated } : {}),
     ...(relayed > 0 ? { relayed_refusals: relayed } : {}),
     ...(filesOf(cause) === null ? {} : { files: filesOf(cause) as RevertReport }),
@@ -426,6 +433,7 @@ export function describeStreamError(
   if (event.error === "mail_unavailable") return MAIL_UNAVAILABLE_NOTICE;
   if (event.error === "request_unavailable") return REQUEST_UNAVAILABLE_NOTICE;
   if (event.error === "upstream_failed") return upstreamFailed(event.files_pending === true);
+  if (event.error === "disk_full") return DISK_FULL;
   const failed = `Send failed${afterSteps(event.steps)}`;
   if (reachedButSlow(event)) return `${failed} — ${REACHED_BUT_SLOW}.`;
   /* M8.10: the budget shrank under a queued send — the route's refusal as
@@ -486,6 +494,9 @@ export function isReasoningLevelRejection(cause: unknown): boolean {
   );
 }
 
+const DISK_FULL =
+  "Send failed: the server's disk is full, so nothing was saved. Your message is back in the composer. Tell the admin.";
+
 export function describeSendError(cause: unknown): string {
   if (cause instanceof ApiError) {
     const end = turnEndOf(cause);
@@ -500,6 +511,7 @@ export function describeSendError(cause: unknown): string {
     if (picker(cause)("error") === "upstream_failed") return upstreamFailed(filesPendingOf(cause));
     if (isContextOverflow(cause)) return describeContextOverflow(cause.detail);
     if (isImagesOverBudget(cause)) return describeImagesOverBudget(cause.detail);
+    if (cause.status === 507 && picker(cause)("error") === "disk_full") return DISK_FULL;
     const detail = cause.detail as
       | { error?: string; reason?: AvailabilityReason }
       | string
@@ -508,6 +520,8 @@ export function describeSendError(cause: unknown): string {
       switch (detail.reason) {
         case "model_disabled":
           return "Send failed — this model was disabled by an admin.";
+        case "endpoint_removed":
+          return "Send failed — this model's endpoint was removed.";
         case "model_not_listed":
           return "Send failed — the model is no longer listed on its endpoint.";
         default:

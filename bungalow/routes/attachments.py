@@ -12,19 +12,37 @@ model, not a chat, and never notices the switch.
 """
 
 import asyncio
+import contextlib
 import functools
+import os
+import shutil
+import urllib.parse
+from collections.abc import AsyncIterator
 from pathlib import PurePosixPath
 from typing import Any
 from uuid import uuid4
 
 import aiosqlite
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
-from bungalow import attachments, copies, filestore, limits, modes, pdf, upstream
+from bungalow import (
+    attachments,
+    codec,
+    copies,
+    filestore,
+    gates,
+    keyring,
+    limits,
+    modes,
+    pdf,
+    projects,
+    serving,
+    upstream,
+)
 from bungalow.db import DbConnection
 from bungalow.gates import (
     TRANSCODE_POOL,
@@ -58,12 +76,38 @@ UPLOAD_CONCURRENCY = limits.UPLOAD_CONCURRENCY
 
 
 def _upload_gate(request: Request) -> asyncio.Semaphore:
-    """``UPLOAD_CONCURRENCY`` bodies being read at once, lazily created under
-    the running loop like the other gates."""
+    """``UPLOAD_CONCURRENCY`` bodies in memory at once, from their first byte
+    until they are stored, lazily created under the running loop like the
+    other gates."""
     gate = getattr(request.app.state, "upload_gate", None)
     if gate is None:
         gate = request.app.state.upload_gate = asyncio.Semaphore(UPLOAD_CONCURRENCY)
     return gate
+
+
+# Others' uploads may each be a PDF being rendered: a wait is normal, an open
+# one is not.
+UPLOAD_WAIT_S = 120.0
+
+
+@contextlib.asynccontextmanager
+async def _upload_place(request: Request, uid: str) -> AsyncIterator[None]:
+    """The person's own turn, then one of the app's places; 503
+    ``uploads_busy`` when none frees up."""
+    async with _upload_slot(request, uid):
+        gate = _upload_gate(request)
+        try:
+            await asyncio.wait_for(gate.acquire(), UPLOAD_WAIT_S)
+        except TimeoutError:
+            raise HTTPException(
+                status_code=503,
+                detail="The server is busy with other uploads — try again in a moment",
+                headers={"Retry-After": "30"},
+            ) from None
+        try:
+            yield
+        finally:
+            gate.release()
 
 
 def _require_disk(request: Request, min_free_mb: int, size: int) -> None:
@@ -80,7 +124,7 @@ def _require_disk(request: Request, min_free_mb: int, size: int) -> None:
 
 
 def _upload_slot(request: Request, uid: str) -> asyncio.Semaphore:
-    """M8.11: one upload body being read per user at a time, so one user
+    """M8.11: one upload per user at a time, read to stored, so one user
     can hold at most one of the ``UPLOAD_CONCURRENCY`` app-wide slots.
     Same registry pattern as the decode gate."""
     slots: dict[str, asyncio.Semaphore] = request.app.state.upload_slots
@@ -99,7 +143,7 @@ async def _parse_form(request: Request, cap: int, cap_mb: int) -> Any:
         raise HTTPException(status_code=413, detail=f"file exceeds the {cap_mb} MB upload limit")
     parser = MultiPartParser(
         request.headers,
-        bounded_stream(request, limit, UPLOAD_IDLE_TIMEOUT_S),
+        bounded_stream(request, limit, UPLOAD_IDLE_TIMEOUT_S, floor_bps=filestore.UPLOAD_FLOOR_BPS),
         max_files=1,
         max_fields=4,
     )
@@ -110,10 +154,10 @@ async def _parse_form(request: Request, cap: int, cap_mb: int) -> Any:
             status_code=413, detail=f"file exceeds the {cap_mb} MB upload limit"
         ) from None
     except BodyStalled:
-        logger.info("upload dropped: no data for %.0f s", UPLOAD_IDLE_TIMEOUT_S)
+        logger.info("upload dropped: stalled")
         raise HTTPException(
             status_code=408,
-            detail=f"upload stalled: no data arrived for {UPLOAD_IDLE_TIMEOUT_S:.0f} seconds",
+            detail="upload stalled: the connection is too slow or was lost",
         ) from None
     except (MultiPartException, ValueError):
         # ValueError: python-multipart's own parse errors (a raw CR/LF inside
@@ -188,7 +232,7 @@ async def upload_attachment(
     caps = await limits.in_force(db, settings)
     cap_mb: int = caps["max_upload_mb"]
     cap = cap_mb * 1024 * 1024
-    async with _upload_slot(request, identity.uid), _upload_gate(request):
+    async with _upload_place(request, identity.uid):
         form = await _parse_form(request, cap, cap_mb)
         upload = form.get("file")
         endpoint_id = form.get("endpoint_id")
@@ -204,6 +248,97 @@ async def upload_attachment(
                 status_code=422, detail="fields file, endpoint_id and model are required"
             )
         data = await _read_upload(upload, cap, cap_mb)
+        # Inside the gate: a body waiting for its decode is held in memory,
+        # and only this many may be.
+        return await _store_upload(
+            request, db, identity.uid, data, upload.filename, endpoint_id, model, caps, None
+        )
+
+
+async def _read_raw(request: Request, cap: int, cap_mb: int) -> bytes:
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > cap:
+        raise HTTPException(status_code=413, detail=f"file exceeds the {cap_mb} MB upload limit")
+    chunks: list[bytes] = []
+    try:
+        async for chunk in bounded_stream(
+            request, cap, UPLOAD_IDLE_TIMEOUT_S, floor_bps=filestore.UPLOAD_FLOOR_BPS
+        ):
+            chunks.append(chunk)
+    except BodyOverLimit:
+        raise HTTPException(
+            status_code=413, detail=f"file exceeds the {cap_mb} MB upload limit"
+        ) from None
+    except BodyStalled:
+        raise HTTPException(
+            status_code=408,
+            detail="upload stalled: the connection is too slow or was lost",
+        ) from None
+    except ClientDisconnect:
+        raise HTTPException(status_code=400, detail="upload aborted") from None
+    return b"".join(chunks)
+
+
+def _header(request: Request, name: str) -> str:
+    try:
+        return urllib.parse.unquote(request.headers.get(name, ""), errors="strict")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=422, detail=f"{name} is not valid") from None
+
+
+@router.post(
+    "/projects/{project_id}/attachments",
+    status_code=201,
+    dependencies=[Depends(modes.require_project_mode)],
+)
+async def upload_project_attachment(
+    project_id: str,
+    request: Request,
+    identity: CurrentUser,
+    db: DbConnection,
+) -> dict[str, Any]:
+    """An attachment for a chat of an encrypted project: a raw
+    ``application/octet-stream`` body (``X-Bungalow-Upload: 1``) with the
+    name, endpoint and model URI-encoded in ``X-Bungalow-Filename``,
+    ``X-Bungalow-Endpoint`` and ``X-Bungalow-Model``. Raw, so the plaintext
+    is never spooled to a temporary file; the same checks and answer as
+    ``POST /api/attachments``, every file sealed and the row's ``filename``
+    sealed, ``sealed_for`` the project (only its chats can claim it). 404
+    for a project not the person's, 409 ``use_plain_upload`` for a plain
+    one, 423 while locked."""
+    await projects.owned_project(project_id, identity, db)
+    if not codec.is_encrypted(project_id):
+        raise HTTPException(status_code=409, detail={"error": "use_plain_upload"})
+    keyring.key_for(project_id)
+    endpoint_id = _header(request, "x-bungalow-endpoint")
+    model = _header(request, "x-bungalow-model")
+    filename = _header(request, "x-bungalow-filename")
+    if not endpoint_id or not model:
+        raise HTTPException(status_code=422, detail="endpoint and model are required")
+    settings = request.app.state.settings
+    caps = await limits.in_force(db, settings)
+    cap_mb: int = caps["max_upload_mb"]
+    cap = cap_mb * 1024 * 1024
+    async with _upload_place(request, identity.uid):
+        data = await _read_raw(request, cap, cap_mb)
+        return await _store_upload(
+            request, db, identity.uid, data, filename, endpoint_id, model, caps, project_id
+        )
+
+
+async def _store_upload(
+    request: Request,
+    db: aiosqlite.Connection,
+    uid: str,
+    data: bytes,
+    raw_filename: str | None,
+    endpoint_id: str,
+    model: str,
+    caps: dict[str, int],
+    sealed_for: str | None,
+) -> dict[str, Any]:
+    """The upload's checks and storage, whichever way its body came."""
+    settings = request.app.state.settings
     if not data:
         raise HTTPException(status_code=422, detail="file is empty")
 
@@ -224,7 +359,7 @@ async def upload_attachment(
         raise HTTPException(status_code=415, detail=str(exc)) from None
     if isinstance(sniffed, attachments.PendingPdf):
         return await _store_pdf(
-            request, db, identity.uid, upload, sniffed.data, model_row, caps
+            request, db, uid, raw_filename, sniffed.data, model_row, caps, sealed_for
         )
     if isinstance(sniffed, attachments.Processed):
         processed = sniffed
@@ -232,14 +367,16 @@ async def upload_attachment(
         if not model_row["vision"]:
             sniffed.close()
             raise HTTPException(status_code=422, detail="This model can't see images")
-        async with decode_gate(request.app, identity.uid):
+        async with decode_gate(request.app, uid):
             try:
-                processed = await asyncio.get_running_loop().run_in_executor(
+                processed = await gates.in_pool(
                     TRANSCODE_POOL,
                     functools.partial(
                         attachments.decode_image, sniffed, max_dim=settings.max_image_dim
                     ),
                 )
+            except attachments.ImageTooLarge as exc:
+                raise HTTPException(status_code=413, detail=str(exc)) from None
             except attachments.UnsupportedType as exc:
                 raise HTTPException(status_code=415, detail=str(exc)) from None
 
@@ -264,24 +401,27 @@ async def upload_attachment(
 
     _require_disk(request, caps["min_free_disk_mb"], len(processed.data))
     attachment_id = uuid4().hex
-    stored_path = attachments.new_stored_path(identity.uid, attachment_id, processed.extension)
-    filename = attachments.sanitize_filename(upload.filename)
-    await asyncio.to_thread(attachments.write_file, settings.data_dir, stored_path, processed.data)
+    stored_path = attachments.new_stored_path(uid, attachment_id, processed.extension)
+    filename = attachments.sanitize_filename(raw_filename)
+    await asyncio.to_thread(
+        attachments.write_file, settings.data_dir, stored_path, processed.data, sealed_for
+    )
     try:
         await db.execute(
             "INSERT INTO attachments (id, message_id, user_uid, kind, filename, mime, size,"
-            " stored_path, token_estimate, created_at)"
-            " VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " stored_path, token_estimate, created_at, sealed_for)"
+            " VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 attachment_id,
-                identity.uid,
+                uid,
                 processed.kind,
-                filename,
+                codec.seal(sealed_for, filename),
                 processed.mime,
                 len(processed.data),
                 stored_path,
                 token_estimate,
                 attachments.now_iso(),
+                sealed_for,
             ),
         )
         await db.commit()
@@ -292,7 +432,7 @@ async def upload_attachment(
     logger.info(
         "attachment stored id=%s uid=%s kind=%s size=%d",
         attachment_id,
-        identity.uid,
+        uid,
         processed.kind,
         len(processed.data),
     )
@@ -328,10 +468,11 @@ async def _store_pdf(
     request: Request,
     db: aiosqlite.Connection,
     uid: str,
-    upload: UploadFile,
+    raw_filename: str | None,
     data: bytes,
     model_row: aiosqlite.Row,
     caps: dict[str, int],
+    sealed_for: str | None = None,
 ) -> dict[str, Any]:
     """M8.6: a PDF for a vision model. Rendered by ``pdf.render_pages`` (a
     limited child process, under the per-user decode gate AND an app-wide
@@ -352,6 +493,10 @@ async def _store_pdf(
     if not model_row["vision"]:
         raise HTTPException(
             status_code=422, detail="This model can't see images, so it can't read PDF pages"
+        )
+    if sealed_for is not None:
+        return await _store_sealed_pdf(
+            request, db, uid, raw_filename, data, model_row, caps, sealed_for
         )
     async with decode_gate(request.app, uid), render_gate(request.app):
         try:
@@ -376,7 +521,7 @@ async def _store_pdf(
     _require_disk(
         request, caps["min_free_disk_mb"], len(data) + sum(len(page.data) for page in pages)
     )
-    filename = attachments.sanitize_filename(upload.filename)
+    filename = attachments.sanitize_filename(raw_filename)
     stem = filename[:-4] if filename.lower().endswith(".pdf") else filename
     document_id = uuid4().hex
     document_path = attachments.new_stored_path(uid, document_id, "pdf")
@@ -445,6 +590,141 @@ async def _store_pdf(
     }
 
 
+def _token_gate(model_row: aiosqlite.Row, pages: int, per_page: int) -> int:
+    token_estimate = pages * per_page
+    reserved = model_row["max_output_tokens"] + upstream.CLAMP_MARGIN_TOKENS
+    budget = model_row["context_length"] - reserved
+    if token_estimate > budget:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This PDF's {pages} pages are about {token_estimate} tokens, but this"
+                f" model has room for {budget}: its {model_row['context_length']}-token"
+                f" context minus the {reserved} tokens reserved for the reply."
+            ),
+        )
+    return token_estimate
+
+
+async def _store_sealed_pdf(
+    request: Request,
+    db: aiosqlite.Connection,
+    uid: str,
+    raw_filename: str | None,
+    data: bytes,
+    model_row: aiosqlite.Row,
+    caps: dict[str, int],
+    project_id: str,
+) -> dict[str, Any]:
+    """``_store_pdf`` for an encrypted project: the document is written
+    sealed first and is the render's source; the worker seals each page in
+    a scratch folder beside it, and the pages are renamed into place. No
+    plaintext reaches a temporary file."""
+    settings = request.app.state.settings
+    data_dir = settings.data_dir
+    max_pages = caps["pdf_max_pages"]
+    _require_disk(request, caps["min_free_disk_mb"], len(data))
+    filename = attachments.sanitize_filename(raw_filename)
+    stem = filename[:-4] if filename.lower().endswith(".pdf") else filename
+    document_id = uuid4().hex
+    document_path = attachments.new_stored_path(uid, document_id, "pdf")
+    written: list[str] = []
+    try:
+        source = await asyncio.to_thread(
+            attachments.write_file, data_dir, document_path, data, project_id
+        )
+        written.append(document_path)
+        scratch = source.parent / f".tmp-{uuid4().hex}"
+        await asyncio.to_thread(scratch.mkdir)
+        try:
+            async with decode_gate(request.app, uid), render_gate(request.app):
+                try:
+                    rendered = await pdf.render_sealed(
+                        source,
+                        scratch,
+                        max_dim=settings.max_image_dim,
+                        max_pages=max_pages,
+                        project_id=project_id,
+                    )
+                except pdf.PdfRefused as exc:
+                    raise _pdf_refusal(exc, max_pages) from None
+            per_page = attachments.picture_cost(model_row)
+            token_estimate = _token_gate(model_row, len(rendered), per_page)
+            sizes = [size for _, size in rendered]
+            _require_disk(request, caps["min_free_disk_mb"], sum(sizes))
+            page_rows: list[tuple[str, str, str, int, int]] = []
+            for index, (path, size) in enumerate(rendered, start=1):
+                page_id = uuid4().hex
+                extension = path.suffix.lstrip(".")
+                stored = attachments.new_stored_path(uid, page_id, extension)
+                target = attachments.stored_file(data_dir, stored)
+                await asyncio.to_thread(target.parent.mkdir, parents=True, exist_ok=True)
+                await asyncio.to_thread(os.replace, path, target)
+                written.append(stored)
+                page_rows.append((page_id, stored, extension, size, index))
+        finally:
+            await asyncio.to_thread(shutil.rmtree, scratch, True)
+        now = attachments.now_iso()
+        await db.execute(
+            "INSERT INTO attachments (id, message_id, user_uid, kind, filename, mime, size,"
+            " stored_path, token_estimate, created_at, sealed_for)"
+            " VALUES (?, NULL, ?, 'document', ?, 'application/pdf', ?, ?, ?, ?, ?)",
+            (
+                document_id,
+                uid,
+                codec.seal(project_id, filename),
+                len(data),
+                document_path,
+                token_estimate,
+                now,
+                project_id,
+            ),
+        )
+        for page_id, stored_path, extension, size, index in page_rows:
+            await db.execute(
+                "INSERT INTO attachments (id, message_id, user_uid, kind, filename, mime, size,"
+                " stored_path, token_estimate, created_at, source_id, page, sealed_for)"
+                " VALUES (?, NULL, ?, 'image', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    page_id,
+                    uid,
+                    codec.seal(project_id, f"{stem} p{index}.{extension}"),
+                    "image/jpeg" if extension == "jpg" else "image/png",
+                    size,
+                    stored_path,
+                    per_page,
+                    now,
+                    document_id,
+                    index,
+                    project_id,
+                ),
+            )
+        await db.commit()
+    except BaseException:
+        await asyncio.to_thread(attachments.delete_files, data_dir, written)
+        raise
+    logger.info(
+        "attachment stored id=%s uid=%s kind=document pages=%d size=%d sealed",
+        document_id,
+        uid,
+        len(page_rows),
+        len(data),
+    )
+    return {
+        "id": document_id,
+        "kind": "document",
+        "filename": filename,
+        "mime": "application/pdf",
+        "size": len(data),
+        "source_id": None,
+        "page": None,
+        "project": None,
+        "token_estimate": token_estimate,
+        "context_length": model_row["context_length"],
+        "pages": [{"id": row[0], "page": row[4]} for row in page_rows],
+    }
+
+
 COPY_LOW_DISK_MESSAGE = (
     "The server is low on disk space, so this picture can't be made again. Tell the admin."
 )
@@ -477,7 +757,8 @@ async def _version_response(
             if row["source_id"] is not None:
                 cursor = await db.execute(
                     "SELECT a.id, a.kind, a.source_id, a.page, a.copy_dim, a.size,"
-                    f" v.blob_id AS v_blob FROM attachments a{attachments.VERSION_JOIN}"
+                    " v.blob_id AS v_blob, v.project_id AS v_project"
+                    f" FROM attachments a{attachments.VERSION_JOIN}"
                     " WHERE a.source_id = ? AND a.user_uid = ?",
                     (row["source_id"], uid),
                 )
@@ -498,7 +779,9 @@ async def _version_response(
             if path is None:
                 raise _not_found()
         headers["Content-Disposition"] = attachments.content_disposition("inline", name)
-        return FileResponse(path, media_type=copies.mime_of(path), headers=headers)
+        return serving.file_response(
+            request, path, row["v_project"], media_type=copies.mime_of(path), headers=headers
+        )
     try:
         blob = filestore.blob_path(data_dir, row["v_blob"])
     except ValueError:
@@ -506,16 +789,23 @@ async def _version_response(
     if not blob.is_file():
         raise _not_found()
     headers["Content-Disposition"] = attachments.content_disposition("attachment", name)
+    project_id = row["v_project"]
     if row["kind"] == "document":
-        return FileResponse(blob, media_type="application/octet-stream", headers=headers)
+        return serving.file_response(
+            request, blob, project_id, media_type="application/octet-stream", headers=headers
+        )
     encoding = row["v_encoding"]
     if encoding == "utf-8":
-        return FileResponse(blob, media_type="text/plain; charset=utf-8", headers=headers)
+        return serving.file_response(
+            request, blob, project_id, media_type="text/plain; charset=utf-8", headers=headers
+        )
     try:
-        chunks = filestore.iter_utf8(blob, encoding)
+        chunks = filestore.iter_utf8(blob, encoding, project_id)
     except KeyError:
         raise _not_found() from None
-    return StreamingResponse(chunks, media_type="text/plain; charset=utf-8", headers=headers)
+    return StreamingResponse(
+        serving.in_threads(chunks), media_type="text/plain; charset=utf-8", headers=headers
+    )
 
 
 @router.get("/attachments/{attachment_id}")
@@ -539,7 +829,7 @@ async def get_attachment(
     model saw, a PDF only as ``application/octet-stream``."""
     cursor = await db.execute(
         "SELECT a.*, c.project_id AS chat_project_id, v.blob_id AS v_blob,"
-        " v.text_encoding AS v_encoding FROM attachments a"
+        " v.project_id AS v_project, v.text_encoding AS v_encoding FROM attachments a"
         " LEFT JOIN messages m ON m.id = a.message_id"
         " LEFT JOIN conversations c ON c.id = m.conversation_id"
         f"{attachments.VERSION_JOIN}"
@@ -566,4 +856,6 @@ async def get_attachment(
         **NO_STORE_HEADERS,
         "Content-Disposition": attachments.content_disposition(disposition, row["filename"]),
     }
-    return FileResponse(path, media_type=row["mime"], headers=headers)
+    return serving.file_response(
+        request, path, row["sealed_for"], media_type=row["mime"], headers=headers
+    )

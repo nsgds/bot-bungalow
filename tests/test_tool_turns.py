@@ -398,7 +398,7 @@ async def test_a_stop_drops_it_too_and_the_cancelled_event_names_it(
     events = [
         json.loads(line[6:]) for line in (await task).text.splitlines() if line.startswith("data: ")
     ]
-    assert events[-1] == {
+    assert events[-1] == {  # and no ``attachments``: its file is gone
         "type": "cancelled",
         "draft": "read",
         "steps": 0,

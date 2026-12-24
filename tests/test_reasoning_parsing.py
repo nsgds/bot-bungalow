@@ -32,34 +32,6 @@ from bungalow.upstream import (
 )
 
 
-def message_transport(message: dict[str, Any], finish_reason: str = "stop") -> httpx.MockTransport:
-    """A /v1/chat/completions responder with arbitrary message fields —
-    FakeOpenAI.script() only speaks content."""
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-fake",
-                "object": "chat.completion",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", **message},
-                        "finish_reason": finish_reason,
-                    }
-                ],
-            },
-        )
-
-    return httpx.MockTransport(handle)
-
-
-async def complete_with(message: dict[str, Any]) -> dict[str, Any]:
-    async with client_for(message_transport(message)) as client:
-        return await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
-
-
 async def collect_stream(
     fake: FakeOpenAI,
     *,
@@ -122,53 +94,10 @@ def test_split_empty_block_yields_none() -> None:
     assert split_reasoning("<think>  ") == ("", None)
 
 
-# --- reasoning matrix: non-streaming ---
+# --- read whole (``chat_completion``: the stream below, collected) ---
 
 
-async def test_nonstream_reasoning_content_field() -> None:
-    result = await complete_with({"content": "answer", "reasoning_content": "thought"})
-    # message_transport carries no usage: prompt_tokens degrades to None.
-    assert result == {
-        "content": "answer",
-        "reasoning": "thought",
-        "finish_reason": "stop",
-        "prompt_tokens": None,
-    }
-
-
-async def test_nonstream_reasoning_field() -> None:
-    result = await complete_with({"content": "answer", "reasoning": "thought"})
-    assert result == {
-        "content": "answer",
-        "reasoning": "thought",
-        "finish_reason": "stop",
-        "prompt_tokens": None,
-    }
-
-
-async def test_nonstream_reasoning_content_wins_over_reasoning() -> None:
-    result = await complete_with({"content": "a", "reasoning_content": "rc", "reasoning": "r"})
-    assert result["reasoning"] == "rc"
-
-
-async def test_nonstream_empty_reasoning_content_falls_to_reasoning() -> None:
-    result = await complete_with({"content": "a", "reasoning_content": "", "reasoning": "r"})
-    assert result["reasoning"] == "r"
-
-
-async def test_nonstream_field_wins_think_stays_in_content() -> None:
-    # Inline <think> is a FALLBACK: when a field carried reasoning, content
-    # is left untouched.
-    result = await complete_with({"content": "<think>x</think>a", "reasoning_content": "rc"})
-    assert result == {
-        "content": "<think>x</think>a",
-        "reasoning": "rc",
-        "finish_reason": "stop",
-        "prompt_tokens": None,
-    }
-
-
-async def test_nonstream_inline_think(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
+async def test_whole_inline_think(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
     fake.script("<think>thought</think>answer")
     result = await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
     # The fake reports usage: MESSAGES is one 5-char turn -> prompt_tokens 1.
@@ -180,7 +109,7 @@ async def test_nonstream_inline_think(fake: FakeOpenAI, client: httpx.AsyncClien
     }
 
 
-async def test_nonstream_unclosed_think(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
+async def test_whole_unclosed_think(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
     fake.script("<think>partial thought")
     result = await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
     assert result == {
@@ -191,7 +120,7 @@ async def test_nonstream_unclosed_think(fake: FakeOpenAI, client: httpx.AsyncCli
     }
 
 
-async def test_nonstream_no_reasoning(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
+async def test_whole_no_reasoning(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
     fake.script("plain answer")
     result = await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
     assert result == {
@@ -350,7 +279,7 @@ def struct_row(preset_id: str, **overrides: Any) -> dict[str, Any]:
     return model_row(**validate_struct(preset_values(preset_id)).columns(), **overrides)
 
 
-async def test_switch_on_fragment_merged_into_nonstream_body(
+async def test_switch_on_fragment_merged_into_the_body(
     fake: FakeOpenAI, client: httpx.AsyncClient
 ) -> None:
     row = struct_row("switch_enable_thinking")
@@ -358,8 +287,7 @@ async def test_switch_on_fragment_merged_into_nonstream_body(
     body = fake.last_body()
     assert body["chat_template_kwargs"] == {"enable_thinking": True}
     assert body["max_tokens"] == 4096
-    assert body["stream"] is False
-    assert "stream_options" not in body
+    assert body["stream"] is True
 
 
 async def test_switch_off_fragment_merged_too(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:
@@ -387,7 +315,7 @@ async def test_none_rows_send_plain_requests(fake: FakeOpenAI, client: httpx.Asy
         )
         body = fake.last_body()
         assert "reasoning_effort" not in body and "chat_template_kwargs" not in body
-        assert set(body) == {"model", "messages", "stream", "max_tokens"}
+        assert set(body) == {"model", "messages", "stream", "stream_options", "max_tokens"}
 
 
 async def test_level_none_is_a_plain_request(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:

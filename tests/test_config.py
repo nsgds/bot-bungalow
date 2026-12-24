@@ -4,11 +4,11 @@ string whenever the host variable is set but empty, and ``NAME=`` in an env
 file does the same; before M5.1 the numeric four crash-looped the container
 at app creation and an empty separator 500'd every authenticated request.
 
-Three variables are NOT in the table: an empty ``BUNGALOW_ADMIN_GROUP``
+Two variables are NOT in the table: an empty ``BUNGALOW_ADMIN_GROUP``
 means "no group grants admin" and an empty ``BUNGALOW_ADMIN_USERS`` means no
-fallback admins — test_auth pins both — and ``BUNGALOW_DATA_DIR`` is read
-literally, so an empty value names the current directory (an explicit path
-never falls back)."""
+fallback admins — test_auth pins both. ``BUNGALOW_DATA_DIR`` is a path, so it
+has its own test: empty reads as unset, and an explicit path never falls
+back."""
 
 import re
 from pathlib import Path
@@ -40,7 +40,7 @@ EMPTY_MEANS_DEFAULT: list[tuple[str, str, object, str, object]] = [
     ("BUNGALOW_MAX_BODY_KB", "max_body_kb", 256, "64", 64),
     ("BUNGALOW_PROJECT_FILE_MAX_MB", "project_file_max_mb", 1024, "10", 10),
     ("BUNGALOW_PROJECT_QUOTA_MB", "project_quota_mb", 10240, "100", 100),
-    ("BUNGALOW_MIN_FREE_DISK_MB", "min_free_disk_mb", 20480, "8192", 8192),
+    ("BUNGALOW_MIN_FREE_DISK_MB", "min_free_disk_mb", None, "8192", 8192),
     # The header NAME defaults; the secret itself is off when empty
     # (test_auth pins that beside the other meaningful empties).
     (
@@ -74,6 +74,15 @@ def test_every_variable_empty_at_once_builds_settings() -> None:
     assert settings.proxy_secret is None
     assert settings.admin_users == ()
     assert settings.max_body_kb == 256
+
+
+def test_an_empty_data_dir_reads_as_unset_and_an_explicit_one_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert load_settings(env={"BUNGALOW_DATA_DIR": ""}).data_dir == load_settings(env={}).data_dir
+    assert load_settings(env={"BUNGALOW_DATA_DIR": ""}).data_dir != Path("")
+    assert load_settings(env={"BUNGALOW_DATA_DIR": "/nowhere/x"}).data_dir == Path("/nowhere/x")
 
 
 def test_the_meaningful_empties_are_preserved() -> None:
@@ -128,6 +137,7 @@ async def test_identity_resolves_under_each_empty_header_setting(tmp_path: Path,
         "username": "u-alice",
         "is_admin": False,
         "may_create_projects": True,
+        "may_encrypt": False,
         "modes": {"project": False},
     }
     # With a groups header naming the admin group: the control that the
@@ -145,8 +155,9 @@ async def test_headerless_stays_401_with_defaults_restored(tmp_path: Path) -> No
     assert (await _me(settings, {UID_HEADER: ""})).status_code == 401
 
 
-# Read by config.py but deliberately not passed through by compose.yml.
-NOT_IN_COMPOSE: frozenset[str] = frozenset()
+# Read by config.py but deliberately not passed through by compose.yml: in the
+# container the data is always /data, and any other path is off the volume.
+NOT_IN_COMPOSE: frozenset[str] = frozenset({"BUNGALOW_DATA_DIR"})
 
 
 def test_compose_passes_every_variable_config_reads() -> None:

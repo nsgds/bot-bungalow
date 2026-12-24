@@ -145,7 +145,7 @@ export function meterTitle(figures: MeterFigures): string {
     const listed = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
     const estimated = parts.length > 0 ? `, plus an estimated ${listed}` : "";
     return (
-      `${figures.measured.toLocaleString()} tokens reported by the model at its last response` +
+      `${figures.measured.toLocaleString()} tokens based on the model's count at its last response` +
       `${estimated}. Roughly ${used} of ${room}.`
     );
   }

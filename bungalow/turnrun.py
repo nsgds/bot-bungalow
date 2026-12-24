@@ -50,9 +50,14 @@ from fastapi import FastAPI
 
 from bungalow import (
     attachments,
+    blobcrypt,
+    codec,
     compaction,
     copies,
+    diskfull,
     filestore,
+    fork,
+    keyring,
     limits,
     mail,
     modes,
@@ -82,6 +87,8 @@ DONE_KEYS = ("type", "content", "reasoning", "finish_reason", "prompt_tokens")
 # image part inside its turn's text.
 IMAGE_OMITTED_NOTE = "[image omitted: this model can't see images]"
 PDF_OMITTED_NOTE = "[PDF omitted: this model can't see images, and a PDF is sent as page images]"
+# Quarters of a finished reply's raw-write excess the meter takes off.
+WRITE_EXCESS_SHARE = 3
 
 
 class AttachmentUnavailable(Exception):
@@ -298,14 +305,20 @@ async def _history_message(
             if att["kind"] == "image" and estimate_only:
                 image_urls.append("")
             elif att["kind"] == "image":
-                image_urls.append(await attachments.read_data_url(path, att["mime"]))
+                image_urls.append(
+                    await attachments.read_data_url(
+                        path, att["mime"], _row_field(att, "sealed_for")
+                    )
+                )
             elif estimate_only:
                 text += _estimate_filler(att)
             else:
                 text += attachments.inline_text_block(
-                    att["filename"], await attachments.read_text(path), preceding=text
+                    att["filename"],
+                    await attachments.read_text(path, _row_field(att, "sealed_for")),
+                    preceding=text,
                 )
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, blobcrypt.DamagedFile):
             logger.warning("attachment %s unreadable while building history", att["id"])
             text += f"\n\n[Attached file: {att['filename']} — no longer available]"
     if not image_urls:
@@ -348,12 +361,15 @@ async def _version_part(
         copy = copies.row_copy(data_dir, att)
         if copy is None:
             raise ValueError("no copy")
-        image_urls.append(await attachments.read_data_url(copy, copies.mime_of(copy)))
+        sealed = filestore.sealing(_row_field(att, "v_project"))
+        image_urls.append(await attachments.read_data_url(copy, copies.mime_of(copy), sealed))
         return ""
     if estimate_only:
         return _estimate_filler(att)
     blob = filestore.blob_path(data_dir, _row_field(att, "v_blob"))
-    body = await asyncio.to_thread(filestore.read_text, blob, _row_field(att, "v_encoding"))
+    body = await asyncio.to_thread(
+        filestore.read_text, blob, _row_field(att, "v_encoding"), _row_field(att, "v_project")
+    )
     return attachments.inline_text_block(att["filename"], body, preceding=preceding)
 
 
@@ -403,6 +419,10 @@ class Layout:
     flat_turns: set[Any] = field(default_factory=set)
     # The running reply's refused writes it replayed as sent (``_raw_calls``).
     raw: set[Any] = field(default_factory=set)
+    # Whether it replayed one of the running reply's ok writes as sent, and
+    # what those took beyond their stand-ins (``est_prompt_tokens``' chars/4).
+    raw_writes: bool = False
+    raw_write_excess: int = 0
 
 
 def _is_step(row: Mapping[str, Any]) -> bool:
@@ -437,6 +457,7 @@ async def _assemble_history(
     pictures: bool = False,
     writes: bool = False,
     raw_arguments: bool = True,
+    raw_writes: bool = True,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """The upstream ``messages`` for a send — a leading ``system`` message
     when ``system_prompt`` is not None (M3: the conversation's snapshot, so
@@ -495,9 +516,13 @@ async def _assemble_history(
     wasn't declared.
 
     Writes: a replayed ``write_file`` content or ``append_file`` text whose
-    result was ``ok`` is its stand-in (``toolloop.replayed_call``: the size,
-    and the version it saved), in every request that replays it — the meter
-    and the gate count what is sent; a write kept as a proposal is always
+    result was ``ok`` replays as sent within the running turn, up to
+    ``toolloop.WRITE_REPLAY_CAP`` characters (``toolloop.replays_raw``; never
+    in a turn in ``_relayed_turns``, and not with ``raw_writes`` False, for a
+    request the raw replay would put over the room; ``layout.raw_writes``
+    reports whether any went raw), and otherwise is its stand-in
+    (``toolloop.replayed_call``: the size, and the version it saved) — the
+    meter and the gate count what is sent; a write kept as a proposal is always
     its own stand-in saying so, and once applied its result adds the
     version it made (``toolloop.applied_line``); any other write that
     failed or didn't run replays as stored — but in a turn that carried
@@ -517,7 +542,7 @@ async def _assemble_history(
     so a summary request carries them too."""
     cursor = await conn.execute(
         "SELECT id, role, content, reasoning, turn_id, tool_calls, tool_call_id, tool_name,"
-        " tool_status, tool_summary, origin FROM messages WHERE conversation_id = ?"
+        " tool_status, tool_summary, origin, copied_from FROM messages WHERE conversation_id = ?"
         " ORDER BY created_at, rowid",
         (conversation_id,),
     )
@@ -577,11 +602,11 @@ async def _assemble_history(
     saved = await _saved_versions(
         conn,
         conversation_id,
-        [
-            row["id"]
+        {
+            row["id"]: _row_field(row, "copied_from")
             for row, _ in turns
             if row["role"] == "tool" and row["tool_name"] in (tools.WRITE_FILE, tools.APPEND_FILE)
-        ],
+        },
     )
     applied = await _applied_lines(
         conn,
@@ -675,7 +700,20 @@ async def _assemble_history(
             for call in _stored_calls(row["tool_calls"]) or []:
                 result = results.get((turn_id, call.get("id")))
                 if result is not None and _row_field(result, "tool_status") == "ok":
-                    call = toolloop.replayed_call(call, number=saved.get(result["id"]))
+                    if (
+                        raw_writes
+                        and turn_id not in relayed_turns
+                        and toolloop.replays_raw(call, running=running)
+                    ):
+                        if layout is not None:
+                            layout.raw_writes = True
+                            standing = toolloop.replayed_call(call, number=saved.get(result["id"]))
+                            extra = len(call.get("arguments") or "") - len(
+                                standing.get("arguments") or ""
+                            )
+                            layout.raw_write_excess += max(extra, 0) // 4
+                    else:
+                        call = toolloop.replayed_call(call, number=saved.get(result["id"]))
                 elif result is not None and _no_room_write(result):
                     call = toolloop.replayed_call(call, saved=False)
                 elif (row_id, call.get("id")) in raw:
@@ -865,19 +903,36 @@ async def _applied_lines(
 
 
 async def _saved_versions(
-    conn: aiosqlite.Connection, conversation_id: str, message_ids: Sequence[str]
+    conn: aiosqlite.Connection, conversation_id: str, rows: Mapping[str, str | None]
 ) -> dict[str, int]:
     """The version number each of these write tool rows saved, while that
-    version exists."""
+    version exists. ``rows`` maps each row's id to the row it was copied
+    from (a fork's: the original row, through any chain of forks), else
+    None: a copy reads that row's version, wherever its chat is now, among
+    this chat's owner's versions — for the number in its replay only."""
     saved: dict[str, int] = {}
-    for start in range(0, len(message_ids), 500):
-        chunk = message_ids[start : start + 500]
+    own = [row_id for row_id, source in rows.items() if source is None]
+    for start in range(0, len(own), 500):
+        chunk = own[start : start + 500]
         cursor = await conn.execute(
             "SELECT message_id, number FROM project_file_versions WHERE conversation_id = ?"
             f" AND message_id IN ({','.join('?' * len(chunk))})",
             (conversation_id, *chunk),
         )
         saved.update({row["message_id"]: int(row["number"]) for row in await cursor.fetchall()})
+    copies = {source: row_id for row_id, source in rows.items() if source is not None}
+    sources = list(copies)
+    for start in range(0, len(sources), 500):
+        chunk = sources[start : start + 500]
+        cursor = await conn.execute(
+            "SELECT message_id, number FROM project_file_versions WHERE owner_uid ="
+            " (SELECT user_uid FROM conversations WHERE id = ?)"
+            f" AND message_id IN ({','.join('?' * len(chunk))})",
+            (conversation_id, *chunk),
+        )
+        saved.update(
+            {copies[row["message_id"]]: int(row["number"]) for row in await cursor.fetchall()}
+        )
     return saved
 
 
@@ -949,7 +1004,7 @@ async def _tool_message(
             continue
         try:
             await _version_part(att, data_dir, "", urls, estimate_only=estimate_only)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, blobcrypt.DamagedFile):
             logger.warning("tool picture %s unreadable while building history", att["id"])
             text += "\n\n" + _missing_picture_note(att, shown)
     if not urls:
@@ -962,25 +1017,30 @@ async def _tool_message(
 
 # The ``finish_reason`` values stored on an answer row; ``stop`` and
 # ``tool_calls`` (and anything else) store NULL.
-STORED_FINISH_REASONS = frozenset({"length", "content_filter"})
+STORED_FINISH_REASONS = frozenset({"length", "content_filter", upstream.CUT})
 
 
 async def _insert_message(
     conn: aiosqlite.Connection, conversation_id: str, message: dict[str, Any]
 ) -> None:
     calls = message.get("tool_calls")
+    project_id = await codec.project_of(conn, conversation_id)
+
+    def sealed(value: Any) -> Any:
+        return codec.seal(project_id, value)
+
     await conn.execute(
         "INSERT INTO messages (id, conversation_id, role, content, reasoning,"
         " reasoning_enabled, reasoning_level, streamed, prompt_tokens, created_at,"
         " turn_id, tool_calls, tool_call_id, tool_name, tool_status, tool_summary,"
-        " tools_hash, tools_est, origin, chain_id, finish_reason)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " tools_hash, tools_est, origin, chain_id, finish_reason, raw_write_excess)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             message["id"],
             conversation_id,
             message["role"],
-            message["content"],
-            message["reasoning"],
+            sealed(message["content"]),
+            sealed(message["reasoning"]),
             int(message["reasoning_enabled"]),
             message["reasoning_level"],
             int(message["streamed"]),
@@ -988,11 +1048,11 @@ async def _insert_message(
             message["created_at"],
             message.get("turn_id"),
             # ASCII-escaped: a lone surrogate from an engine can't reach the bind.
-            json.dumps(calls) if calls is not None else None,
+            sealed(json.dumps(calls)) if calls is not None else None,
             message.get("tool_call_id"),
             message.get("tool_name"),
             message.get("tool_status"),
-            message.get("tool_summary"),
+            sealed(message.get("tool_summary")),
             message.get("tools_hash"),
             message.get("tools_est"),
             # Stored on an automatic turn's start row only; NULL is the user's.
@@ -1002,8 +1062,17 @@ async def _insert_message(
             message.get("finish_reason")
             if message.get("finish_reason") in STORED_FINISH_REASONS
             else None,
+            message.get("raw_write_excess") or None,
         ),
     )
+
+
+def _smaller_shape(shape: int, laid: Layout) -> int:
+    """The next smaller of a reply's replay shapes that would change what the
+    request laid out in ``laid`` holds; 0 when none does."""
+    if shape == 0 and laid.raw_writes:
+        return 1
+    return 2 if shape < 2 and laid.raw else 0
 
 
 def _pending_noter(generation: Generation, step: int = 1) -> asyncio.Task[None]:
@@ -1071,6 +1140,7 @@ async def _run_step(
     calls: Sequence[upstream.StepCall],
     *,
     size: int,
+    raw_excess: int = 0,
     room: int,
     limit: int,
     message: Any,
@@ -1194,10 +1264,13 @@ async def _run_step(
     # Never below the request's own reckoning: the next request's check
     # counts every picture at ``per_picture``, whatever the engine counted.
     # The step as the next request replays it: a write's content as its
-    # stand-in, the whole call charged again only if the write fails.
+    # stand-in, the whole call charged again only if the write fails. The
+    # reply's ok writes replayed as sent (``raw_excess``) are reckoned as
+    # their stand-ins too: what the next request falls back to if they don't
+    # fit, so a write is never refused room its stand-in would have.
     left = toolloop.room_left(
         room,
-        max(done.get("prompt_tokens") or 0, size),
+        max(done.get("prompt_tokens") or 0, size) - raw_excess,
         toolloop.step_message(content, trace, toolloop.replayed_step(stored)),
     )
     marks = [
@@ -1388,6 +1461,7 @@ async def _run_step(
         step_row["created_at"] = turn.stamp()
         step_row["tool_calls"] = stored
         step_row["tools_hash"], step_row["tools_est"] = stamp
+        step_row["raw_write_excess"] = raw_excess
         tool_rows = []
         for index, (call, result) in enumerate(zip(calls, results, strict=True)):
             row = message("tool", result.content)
@@ -1412,11 +1486,19 @@ async def _run_step(
             await conn.execute(
                 "INSERT INTO file_proposals (message_id, owner_uid, path, reason, file_id)"
                 " VALUES (?, ?, ?, ?, ?)",
-                (row_ids[index], context.uid, target["path"], target["reason"], target["file_id"]),
+                (
+                    row_ids[index],
+                    context.uid,
+                    codec.seal(context.project_id, target["path"]),
+                    target["reason"],
+                    target["file_id"],
+                ),
             )
         for row, result in zip(tool_rows, results, strict=True):
             if result.shown is not None:
-                await _insert_pictures(conn, context.uid, row["id"], result.shown, per_picture)
+                await _insert_pictures(
+                    conn, context.uid, row["id"], result.shown, per_picture, context.project_id
+                )
         if ends_kept:
             # With the rows: no sweep ever finds the kept turn unmarked. The
             # commit is its persistence barrier: a Stop after it is refused,
@@ -1447,6 +1529,10 @@ async def _run_step(
     turn.steps = number
     turn.last_row = tool_rows[-1]["id"]
     turn.used_ids.update(call.id for call in calls)
+    turn.read = turn.read or any(
+        call.name not in tools.WRITE_TOOL_NAMES and call.name != tools.SEND_MESSAGE
+        for call in calls
+    )
     turn.measured = done.get("prompt_tokens")
     # The guard's corrections, by the results as stored (the belt's included).
     turn.settle(runnable, [result.outcome for result in results], held)
@@ -1858,7 +1944,7 @@ async def _store_write(
                 kind = tools.reader_kind(parent["reader"])
                 raise _Refused(tools.commit_refusal("changed", written, kind=kind))
             if written.tool != tools.WRITE_FILE or not await _same_layout(
-                context.data_dir, parent, written
+                context.data_dir, parent, written, project_id
             ):
                 raise _Refused(tools.commit_refusal("changed", written, number=parent["number"]))
     else:
@@ -1896,6 +1982,7 @@ async def _store_write(
             size=written.size,
             quota=context.quota,
             now=now,
+            project_id=project_id,
         )
         if entry_id in bases:
             base = bases[entry_id]
@@ -2016,7 +2103,9 @@ def _store_refusal(refused: filestore.StoreRefused, written: tools.Written) -> t
     return tools.commit_refusal("folder_gone", written)
 
 
-async def _same_layout(data_dir: Path, latest: Mapping[str, Any], written: tools.Written) -> bool:
+async def _same_layout(
+    data_dir: Path, latest: Mapping[str, Any], written: tools.Written, project_id: str
+) -> bool:
     """Whether a latest that moved under a ``write_file`` is stored as the
     write was encoded: the same encoding and — read from its first bytes, for
     UTF-16 and UTF-32 — the same BOM byte order."""
@@ -2027,8 +2116,8 @@ async def _same_layout(data_dir: Path, latest: Mapping[str, Any], written: tools
         return True
 
     def head() -> bytes:
-        with filestore.blob_path(data_dir, latest["blob_id"]).open("rb") as handle:
-            return handle.read(4)
+        with filestore.open_blob(filestore.blob_path(data_dir, latest["blob_id"]), project_id) as f:
+            return f.read(4)
 
     try:
         return filestore.byte_order(await asyncio.to_thread(head), encoding) == written.order
@@ -2062,7 +2151,12 @@ async def _version_live(conn: aiosqlite.Connection, uid: str, version_id: str) -
 
 
 async def _insert_pictures(
-    conn: aiosqlite.Connection, uid: str, message_id: str, shown: tools.Shown, per_picture: int
+    conn: aiosqlite.Connection,
+    uid: str,
+    message_id: str,
+    shown: tools.Shown,
+    per_picture: int,
+    project_id: str,
 ) -> None:
     """A view_file call's pictures as attachment rows on its tool row, in
     the attach route's shapes: an image row for an image; for a PDF, a
@@ -2074,16 +2168,22 @@ async def _insert_pictures(
     insert = (
         "INSERT INTO attachments (id, message_id, user_uid, kind, filename, mime, size,"
         " stored_path, token_estimate, created_at, source_id, page, version_id, copy_dim,"
-        " origin) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)"
+        " origin, sealed_for) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     origin = attachments.TOOL_ORIGIN
+    sealed_for = filestore.sealing(project_id)
+
+    def seal(name: str) -> str:
+        return codec.seal(project_id, name)
+
     if shown.reader == "image":
         page = shown.pages[0]
         await conn.execute(
             insert,
             (
-                filestore.new_id(), message_id, uid, "image", shown.label, page.mime, page.size,
-                per_picture, now, None, None, shown.version_id, shown.dim, origin,
+                filestore.new_id(), message_id, uid, "image", seal(shown.label), page.mime,
+                page.size, per_picture, now, None, None, shown.version_id, shown.dim, origin,
+                sealed_for,
             ),
         )
         return
@@ -2093,18 +2193,18 @@ async def _insert_pictures(
     await conn.execute(
         insert,
         (
-            document, message_id, uid, "document", shown.label, "application/pdf",
+            document, message_id, uid, "document", seal(shown.label), "application/pdf",
             shown.file_size, len(shown.pages) * per_picture, now, None, None,
-            shown.version_id, shown.dim, origin,
+            shown.version_id, shown.dim, origin, sealed_for,
         ),
     )
     await conn.executemany(
         insert,
         [
             (
-                filestore.new_id(), message_id, uid, "image", f"{stem} p{page.number}{page.suffix}",
-                page.mime, page.size, per_picture, now, document, page.number,
-                shown.version_id, shown.dim, origin,
+                filestore.new_id(), message_id, uid, "image",
+                seal(f"{stem} p{page.number}{page.suffix}"), page.mime, page.size, per_picture,
+                now, document, page.number, shown.version_id, shown.dim, origin, sealed_for,
             )
             for page in shown.pages
         ],
@@ -2141,7 +2241,7 @@ def _wire_row(message: Mapping[str, Any]) -> dict[str, Any]:
     out = {
         key: value
         for key, value in message.items()
-        if key not in ("tools_hash", "tools_est")
+        if key not in ("tools_hash", "tools_est", "raw_write_excess")
     }
     if out["role"] == "tool":
         text = str(out["content"])
@@ -2242,7 +2342,7 @@ async def _context_out(
         conversation["id"],
         data_dir,
         vision=bool(settings_row["vision"]),
-        system_prompt=conversation["system_prompt"],
+        system_prompt=fork.system_prompt(conversation),
         resend_reasoning=config.resend_reasoning,
         summary=summary,
         estimate_only=True,
@@ -2373,8 +2473,11 @@ async def _mail_fit(
 # stamps, the turn and the step traces' length, the compaction cutoff how a
 # turn ended — never the text.
 _METER_COLUMNS = (
-    "id, role, prompt_tokens, created_at, turn_id, tools_hash, tools_est, tool_name, turn_end,"
-    " length(reasoning) AS reasoning_chars, tool_calls IS NOT NULL AS has_calls"
+    "id, role, prompt_tokens, raw_write_excess, created_at, turn_id, tools_hash, tools_est,"
+    " tool_name, turn_end,"
+    " CASE WHEN typeof(reasoning) = 'text' THEN length(reasoning) END AS reasoning_chars,"
+    " CASE WHEN typeof(reasoning) = 'blob' THEN reasoning END AS reasoning_sealed,"
+    " tool_calls IS NOT NULL AS has_calls"
 )
 
 
@@ -2382,7 +2485,7 @@ def _trace_chars(row: Mapping[str, Any]) -> int:
     chars = _row_field(row, "reasoning_chars")
     if chars is not None:
         return int(chars)
-    return len(_row_field(row, "reasoning") or "")
+    return len(_row_field(row, "reasoning_sealed") or _row_field(row, "reasoning") or "")
 
 
 def _has_calls(row: Mapping[str, Any]) -> bool:
@@ -2421,7 +2524,13 @@ def _measured_prompt_tokens(
     flattened payload, or that turn among ``flat_turns`` —
     ``Layout.flat_turns``), less those traces — the ones before it: a turn
     the change limit ended has a step row as its latest reply, and a
-    reply's own trace is not in its count. Floored at 0."""
+    reply's own trace is not in its count; and once that reply has ended,
+    less ``WRITE_EXCESS_SHARE`` quarters of what its request carried of the
+    reply's ok writes as sent beyond their stand-ins (``raw_write_excess``,
+    stamped only when that request did carry them: the next request
+    replays them as stand-ins). That one is an estimate taken off a
+    measurement, and characters/4 overstates prose's tokens, so only a
+    share comes off: the meter errs high. Floored at 0."""
     latest = next((row for row in reversed(message_rows) if row["role"] == "assistant"), None)
     if latest is None or latest["prompt_tokens"] is None:
         return None
@@ -2439,6 +2548,8 @@ def _measured_prompt_tokens(
         if stamp is None:
             measured += tools.TOOLS_TEMPLATE_ALLOWANCE_TOKENS
     turn_id = _row_field(latest, "turn_id")
+    if turn_id is None or turn_id != running_turn_id:
+        measured -= int(_row_field(latest, "raw_write_excess") or 0) * WRITE_EXCESS_SHARE // 4
     flat = flatten or turn_id in flat_turns
     if turn_id is not None and turn_id != running_turn_id and (flat or not resend_reasoning):
         measured -= sum(
@@ -2451,9 +2562,11 @@ def _measured_prompt_tokens(
 
 async def _usage_on(db: aiosqlite.Connection, endpoint_id: str) -> bool:
     """The endpoint's ``send_include_usage``: whether its chats may be
-    offered the write tools (``tools.writes_offered``)."""
+    offered the write tools (``tools.writes_offered``). A removed endpoint
+    offers none (its turn is being stopped)."""
     cursor = await db.execute(
-        "SELECT send_include_usage FROM endpoints WHERE id = ?", (endpoint_id,)
+        "SELECT send_include_usage FROM endpoints WHERE id = ? AND removed_at IS NULL",
+        (endpoint_id,),
     )
     row = await cursor.fetchone()
     return row is not None and bool(row["send_include_usage"])
@@ -2583,10 +2696,12 @@ class Refusal(Exception):
 # project (a Simple chat, NULL, matches none, as the version's project_id is
 # never NULL), and only while its version is visible and its file live — no
 # path leaves an unsent row on any other version; this is the belt. A tool's
-# picture is never the person's to send, whatever state it is found in.
+# picture is never the person's to send, whatever state it is found in. A
+# row sealed for an encrypted project goes only to a chat of it, and such a
+# chat takes only rows sealed for it (the claim trigger holds the same).
 _SAME_PROJECT = (
     " AND a.origin IS NULL AND (a.version_id IS NULL OR (v.project_id IS ?"
-    " AND v.hidden_at IS NULL AND v.entry_id IS NOT NULL))"
+    " AND v.hidden_at IS NULL AND v.entry_id IS NOT NULL)) AND a.sealed_for IS ?"
 )
 _CLAIM_SELECT = (
     f"SELECT {attachments.ATTACHMENT_ROW}{attachments.LATEST_COLS} FROM attachments a"
@@ -2610,11 +2725,12 @@ async def _claimable_attachments(
     ``Refusal`` (its route's 404, or 422 ``page_without_document``)."""
     if not attachment_ids:
         return []
+    sealed_for = filestore.sealing(project_id)
     placeholders = ",".join("?" * len(attachment_ids))
     cursor = await db.execute(
         f"{_CLAIM_SELECT} AND a.id IN ({placeholders}){_SAME_PROJECT}"
         " ORDER BY a.created_at, a.rowid",
-        (uid, *attachment_ids, project_id),
+        (uid, *attachment_ids, project_id, sealed_for),
     )
     rows = list(await cursor.fetchall())
     if len(rows) != len(attachment_ids):
@@ -2639,7 +2755,7 @@ async def _claimable_attachments(
         cursor = await db.execute(
             f"{_CLAIM_SELECT} AND a.source_id IN ({placeholders}){_SAME_PROJECT}"
             " ORDER BY a.source_id, a.page",
-            (uid, *documents, project_id),
+            (uid, *documents, project_id, sealed_for),
         )
         seen = {row["id"] for row in rows}
         rows.extend(row for row in await cursor.fetchall() if row["id"] not in seen)
@@ -2842,6 +2958,12 @@ class TurnPlan:
     # is this send's own autosave (``turns.unclaimed_draft``).
     draft_seen: str | None = None
     swept_text: str | None = None
+    # A Regenerate's re-send, or an Answer: the stored draft is never this
+    # send's own.
+    keep_draft: bool = False
+    # A Regenerate's message, which its take-back put on top of the draft:
+    # the insert takes it off again.
+    taken_text: str | None = None
 
     @property
     def automatic(self) -> bool:
@@ -2918,7 +3040,7 @@ def auto_kept_notice(limit: int, *, proposed: bool = False) -> dict[str, str]:
 # ``gave_up`` — the user's Stop (of the chat, or of the whole project): the
 # question is held for a hand answer and its asker told at once; ``failed``
 # the same with the failure's code; ``paused`` — put back to wait, its
-# chain paused (a restart, Project Mode off); ``requeued`` — put back to
+# chain paused (a restart, Project Mode off, its key gone); ``requeued`` — put back to
 # wait as it was (a person's send pre-empting it, a delete, a withdrawn
 # request).
 _CANCEL_ENDS: dict[str, tuple[str, str | None]] = {
@@ -2927,10 +3049,32 @@ _CANCEL_ENDS: dict[str, tuple[str, str | None]] = {
     "drain": ("paused", "restart"),
     "mode_off": ("paused", "mode_off"),
     toolloop.PROJECT_MODE_OFF: ("paused", "mode_off"),
+    "key": ("paused", "key"),
     "preempted": ("requeued", None),
     "delete": ("requeued", None),
     "request_withdrawn": ("requeued", None),
 }
+
+
+async def arm_chain(db: aiosqlite.Connection, chain_id: str, project_id: str | None) -> bool:
+    """A chain an encrypted project's user turn started keeps K for its
+    automatic replies; when the unlock behind the turn has ended since (a
+    Lock during it), the chain starts paused ``key`` instead. True when it
+    armed a chain that held no key before (the caller's to drop should its
+    commit fail)."""
+    if not codec.is_encrypted(project_id) or project_id is None:
+        return False
+    fresh = keyring.chain_key(chain_id) is None
+    armed = keyring.arm_chain(chain_id, project_id)
+    if not armed:
+        await db.execute(
+            "UPDATE mail_chains SET paused = 'key' WHERE id = ? AND paused IS NULL", (chain_id,)
+        )
+    async with db.execute("SELECT owner_uid FROM projects WHERE id = ?", (project_id,)) as cur:
+        owner = await cur.fetchone()
+    if owner is not None:
+        feed.refresh_project(owner[0], project_id)
+    return armed and fresh
 
 
 def _auto_end(end: str, *, relayed: bool = False) -> tuple[str, str | None]:
@@ -3061,6 +3205,9 @@ async def plan_turn(
     streamed: bool = False,
     dispatch: Dispatch | None = None,
     draft_seen: str | None = None,
+    keep_draft: bool = False,
+    taken_text: str | None = None,
+    taken_back: dict[str, Any] | None = None,
 ) -> TurnPlan:
     """A turn's pre-flight, for a person's send and an automatic turn alike,
     with its pre-flight (``stop``) registered by the caller: the sweep of
@@ -3077,8 +3224,12 @@ async def plan_turn(
     file changes are what one reply may make or what its chain has left,
     whichever is less (a chain with none left refuses, never starts one
     with 0), and what its target needs must fit whole — never left out.
-    ``draft_seen`` is the client's last-saved draft (``TurnPlan``)."""
+    ``draft_seen`` is the client's last-saved draft (``TurnPlan``);
+    ``keep_draft`` a Regenerate's (the stored draft is never claimed), whose
+    ``taken_back`` notice rides as the sweep's would (``earlier``)."""
     earlier, swept_text = await sweep_back(app, db, conversation["id"])
+    if earlier is None:
+        earlier = taken_back
     try:
         planned = await _plan(
             app,
@@ -3099,7 +3250,13 @@ async def plan_turn(
         raise
     if dispatch is not None:
         return planned
-    return dataclasses.replace(planned, draft_seen=draft_seen, swept_text=swept_text)
+    return dataclasses.replace(
+        planned,
+        draft_seen=draft_seen,
+        swept_text=swept_text,
+        keep_draft=keep_draft,
+        taken_text=taken_text,
+    )
 
 
 async def _plan(
@@ -3234,7 +3391,7 @@ async def _plan(
             **({"origin": AUTO} if auto is not None else {}),
         },
         "new_attachment_rows": attachment_rows,
-        "system_prompt": conversation["system_prompt"],
+        "system_prompt": fork.system_prompt(conversation),
         "resend_reasoning": config.resend_reasoning,
         "summary": summary,
         "flatten_tools": flatten,
@@ -3478,6 +3635,8 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
     conn: aiosqlite.Connection | None = None
     held = 0
     pending: asyncio.Task[None] | None = None
+    # Chains this turn's landing armed whose commit has not happened yet.
+    uncommitted_arms: list[str] = []
     # The pictures the history carries, which each step's pictures add to.
     turn = toolloop.TurnState(image_bytes=plan.image_bytes)
     # Whether the stream has carried the sweep's notice: a terminal before
@@ -3498,6 +3657,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
     # The draft as the rollback stored it, merged with what it held (another
     # device's text); the sent text until a rollback has written one.
     rolled: dict[str, str] = {}
+    unsaved = False  # a rollback failed: no draft holds the text
 
     def kept_draft() -> str:
         return rolled.get("draft", plan.content)
@@ -3510,7 +3670,21 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
             if generation.cancelled:
                 out["reason"] = generation.cancel_reason
             return out
-        return {"draft": kept_draft()}
+        return {"draft": kept_draft(), **({"draft_unsaved": True} if unsaved else {})}
+
+    def uploads_back(returned: turns.Returned) -> dict[str, Any]:
+        """The turn's uploads in full, for a page that didn't send them (it
+        was reloaded, or is another device's), less those whose file went."""
+        gone = {item["id"] for item in returned}
+        kept = [
+            row
+            for row in plan.attachment_rows
+            if row["id"] not in gone and row["source_id"] not in gone
+        ]
+        if not kept:
+            return {}
+        out = attachments.returned_out(kept, int(plan.model_settings["context_length"]))
+        return {"attachments": out["attachments"]}
 
     try:
         user_message = plan.message("user", plan.content)
@@ -3613,11 +3787,12 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                             plan.content,
                             seen=plan.draft_seen,
                             swept=plan.swept_text,
+                            claim=not plan.keep_draft,
                         )
                     finally:
                         await brief.close()
                     rolled["draft"] = returned.draft or ""
-                    return {}
+                    return uploads_back(returned)
                 for attempt in range(2):
                     await conn.rollback()
                     try:
@@ -3630,6 +3805,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                             reason=turn.end or "stopped",
                             seen=plan.draft_seen,
                             swept=plan.swept_text,
+                            claim=not plan.keep_draft,
                         )
                         break
                     except aiosqlite.OperationalError:
@@ -3637,7 +3813,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                         if attempt:
                             raise
                 rolled["draft"] = returned.draft or ""
-                out: dict[str, Any] = {}
+                out: dict[str, Any] = uploads_back(returned)
                 if returned:
                     out["dropped_attachments"] = list(returned)
                 if returned.files:
@@ -3649,6 +3825,8 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                     plan.conversation_id,
                     type(cleanup_err).__name__,
                 )
+                nonlocal unsaved
+                unsaved = "draft" not in rolled
                 return {"files_pending": True} if await left_writes() else {}
 
         async def left_writes() -> bool:
@@ -3679,6 +3857,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
             # from the mailbox instead.
             plan.holder["exception"] = exc
             turn.end = "internal"
+            full = diskfull.disk_full(exc, plan.data_dir)
             logger.error(
                 "generation for conversation %s failed: %s",
                 plan.conversation_id,
@@ -3688,9 +3867,9 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
             await generation.append(
                 {
                     "type": "error",
-                    "error": "internal",
+                    "error": "disk_full" if full else "internal",
                     "status": None,
-                    "detail": "generation failed",
+                    "detail": diskfull.MESSAGE if full else "generation failed",
                     **returned_fields(),
                     "steps": turn.steps,
                     **dropped,
@@ -3713,14 +3892,21 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                 # An Undo landed between this send's check and here: the
                 # history above was assembled against turns that are gone,
                 # and the commit below would wipe the draft Undo returned.
-                # Nothing persisted; the message goes back to the composer.
+                # Nothing persisted; the message goes back to the composer —
+                # stored too for a Regenerate, whose text no client holds.
+                draft = plan.content
+                if plan.keep_draft:
+                    back = await _return_to_draft(
+                        conn, plan.conversation_id, None, plan.content, claim=False
+                    )
+                    draft = back.draft or ""
                 await generation.append(
                     {
                         "type": "error",
                         "error": "conversation_changed",
                         "status": None,
                         "detail": "the conversation changed while sending",
-                        "draft": plan.content,
+                        "draft": draft,
                         "steps": 0,
                         **unsaid(),
                     }
@@ -3790,16 +3976,24 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                 )
                 drafted = await cursor.fetchone()
                 if drafted is not None and drafted["draft"] is not None:
+                    stored = drafted["draft"]
+                    if plan.taken_text:
+                        stored = turns.without_text(stored, plan.taken_text)
                     left = turns.unclaimed_draft(
-                        drafted["draft"],
+                        stored,
                         plan.content,
                         seen=plan.draft_seen,
                         swept=plan.swept_text,
+                        claim=not plan.keep_draft,
                     )
                     if left != drafted["draft"]:
                         await conn.execute(
                             "UPDATE conversations SET draft = ? WHERE id = ? AND draft = ?",
-                            (left, plan.conversation_id, drafted["draft"]),
+                            (
+                                codec.seal(plan.project_id, left),
+                                plan.conversation_id,
+                                codec.raw(drafted, "draft"),
+                            ),
                         )
             await conn.commit()
             inserted = True
@@ -3874,7 +4068,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                 # The mail the turn sent goes, what it carried is read, the
                 # requests it targets are answered with its text once nothing
                 # holds them; an automatic turn is its chain's, and charges it.
-                await mail.land_turn(
+                landed = await mail.land_turn(
                     db,
                     plan.conversation_id,
                     turn_id,
@@ -3883,6 +4077,13 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                     budget=plan.hop_budget,
                     changes_allowed=plan.chain_changes,
                 )
+                # Only the person's turn arms: an automatic hop never moves the deadline.
+                if (
+                    landed.chain is not None
+                    and not automatic
+                    and await arm_chain(db, landed.chain, plan.project_id)
+                ):
+                    uncommitted_arms.append(landed.chain)
                 if automatic:
                     await mail.charge(db, plan.conversation_id, turn_id, owner_uid=plan.uid)
 
@@ -3892,9 +4093,19 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
             kept_end = toolloop.CHANGES_LIMIT
             # A kept end the belt took before a step was stored: marked below.
             unmarked = False
+            # How this reply's writes replay: as sent until a request with
+            # them doesn't fit, then as stand-ins to its end (``shapes``).
+            # The measured prefix counts only in the shape it was sent in.
+            shapes: list[dict[str, bool]] = [
+                {},
+                {"raw_writes": False},
+                {"raw_writes": False, "raw_arguments": False},
+            ]
+            shape = measured_in = 0
+            again = False  # the same step's request, once more in a smaller shape
             while True:
                 size = plan.estimate
-                if turn.steps:
+                if turn.steps and not again:
                     # Every later request: Project Mode first (off ends
                     # the turn like a Stop), then the gate and the fit —
                     # the real payload reckoned as it goes out.
@@ -3930,31 +4141,43 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                 }
                 laid = Layout()
                 history, _, _ = await _assemble_history(
-                    conn, plan.conversation_id, plan.data_dir, **running, layout=laid
+                    conn,
+                    plan.conversation_id,
+                    plan.data_dir,
+                    **running,
+                    **shapes[shape],
+                    layout=laid,
                 )
                 if turn.steps:
                     size = upstream.prompt_size(
-                        history, turn.measured, plan.reckoned, picture_tokens=plan.picture_tokens
+                        history,
+                        turn.measured if shape == measured_in else None,
+                        plan.reckoned,
+                        picture_tokens=plan.picture_tokens,
                     )
-                    if size > plan.room and laid.raw:
-                        # Over the room with its proposals replayed as sent:
-                        # this request replays them as stand-ins instead,
-                        # reckoned whole (the measured prefix held them raw).
-                        # A proposing reply is never removed for room the
-                        # raw replay alone took.
+                    # Over the room: the ok writes as stand-ins, then the
+                    # proposals too, reckoned whole. No reply is removed for
+                    # room the raw replay alone took.
+                    while size > plan.room and (smaller := _smaller_shape(shape, laid)):
+                        shape = smaller
                         del history
+                        laid = Layout()
                         history, _, _ = await _assemble_history(
                             conn,
                             plan.conversation_id,
                             plan.data_dir,
                             **running,
-                            raw_arguments=False,
+                            **shapes[shape],
+                            layout=laid,
                         )
                         size = upstream.prompt_size(
                             history, None, plan.reckoned, picture_tokens=plan.picture_tokens
                         )
                     if size > plan.room:
                         raise toolloop.TurnEnded(toolloop.OUT_OF_ROOM)
+                excess = laid.raw_write_excess
+                again = False
+                measured_in = shape
                 events = upstream.chat_completion_stream(
                     plan.endpoint_row,
                     plan.model_settings,
@@ -4003,9 +4226,17 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                             await coalescer.flush()
                             await generation.append(event)
                 except upstream.UpstreamRejected as err:
-                    # A later request refused as over the window: what the
-                    # steps read did not fit after all.
-                    if turn.steps and upstream.context_refusal(err):
+                    # A later request refused with the raw replay in it: once
+                    # more without. Not every engine names a request over its
+                    # window (vLLM: a bare 400), so any 400 counts. Refused
+                    # as over the window without it, what the steps read did
+                    # not fit after all.
+                    over = upstream.context_refusal(err)
+                    if turn.steps and (over or err.status == 400) and _smaller_shape(shape, laid):
+                        pending.cancel()
+                        shape, again = len(shapes) - 1, True
+                        continue
+                    if turn.steps and over:
                         raise toolloop.TurnEnded(toolloop.OUT_OF_ROOM) from err
                     raise
                 await coalescer.flush()
@@ -4018,6 +4249,13 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                     if plan.offered
                     else upstream.StepCalls("final", ())
                 )
+                if done_event["finish_reason"] == upstream.CUT:
+                    # The stream just ended. What was written stays, marked;
+                    # a call it was in the middle of never runs. Nothing to
+                    # keep, or an answer no person is there to judge: failed.
+                    if automatic or not (done_event.get("content") or turn.steps):
+                        raise upstream.UpstreamStreamFailed(200, "the model's reply ended early")
+                    break
                 if step.final:
                     break
                 if step.cut:
@@ -4086,6 +4324,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                         done_event,
                         step.calls,
                         size=size,
+                        raw_excess=excess,
                         room=plan.room,
                         limit=plan.step_limit,
                         message=lambda role, text, trace=None, tokens=None: plan.message(
@@ -4098,6 +4337,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                         land=landing,
                         kept_end=kept_end,
                     )
+                    uncommitted_arms.clear()
                 except toolloop.TurnEnded as ended:
                     if belt and ended.changes:
                         kept_end = toolloop.CHANGES_LIMIT
@@ -4141,6 +4381,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                 )
                 assistant_message["created_at"] = turn.stamp()
                 assistant_message["tools_hash"], assistant_message["tools_est"] = plan.tools_stamp
+                assistant_message["raw_write_excess"] = excess
                 assistant_message["finish_reason"] = done_event.get("finish_reason")
                 await _insert_message(conn, plan.conversation_id, assistant_message)
             if not kept or unmarked:
@@ -4155,7 +4396,10 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                 # mid-generation — wins over the automatic one.
                 await conn.execute(
                     "UPDATE conversations SET title = ? WHERE id = ? AND title_origin = 'auto'",
-                    (plan.title_source[:TITLE_MAX_CHARS], plan.conversation_id),
+                    (
+                        codec.seal(plan.project_id, plan.title_source[:TITLE_MAX_CHARS]),
+                        plan.conversation_id,
+                    ),
                 )
             # Title-free bump: the task must never write back the title it
             # saw at send time — a mid-flight rename would be reverted.
@@ -4164,6 +4408,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                 (_now(), plan.conversation_id),
             )
             await conn.commit()
+            uncommitted_arms.clear()
             plan.holder["auto_outcome"] = "landed"
             _wake(plan)
             if assistant_message is None:
@@ -4193,6 +4438,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                 )
             else:
                 del assistant_message["tools_hash"], assistant_message["tools_est"]
+                del assistant_message["raw_write_excess"]
                 assistant_message["finish_reason"] = done_event.get("finish_reason") or "stop"
                 plan.holder["assistant_message"] = assistant_message
                 turn.end = "done"
@@ -4234,6 +4480,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
             dropped = await rollback_to_draft(relayed=ended.relayed > 0)
             off = ended.reason == toolloop.PROJECT_MODE_OFF
             viewed = ended.reason == toolloop.OUT_OF_ROOM and turn.pictures > 0
+            unread = ended.reason == toolloop.OUT_OF_ROOM and not turn.read
             await generation.append(
                 {
                     "type": "error",
@@ -4250,6 +4497,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                         pending=bool(dropped.get("files_pending")),
                         repeated=ended.repeated,
                         relayed=ended.relayed,
+                        unread=unread,
                     ),
                     "steps": turn.steps,
                     **(
@@ -4261,6 +4509,7 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
                     **({"limit": plan.step_limit} if ended.reason == toolloop.STEP_LIMIT else {}),
                     **({"pictures_exhausted": ended.pictures} if ended.pictures else {}),
                     **({"pictures_viewed": True} if viewed else {}),
+                    **({"only_wrote": True} if unread else {}),
                     **returned_fields(),
                     **dropped,
                 }
@@ -4430,6 +4679,10 @@ async def run_turn(plan: TurnPlan, generation: Generation) -> None:
             generation.settle()  # same cancel window as the upstream handler
             await internal_failure(exc)
     finally:
+        for chain_id in uncommitted_arms:
+            keyring.drop_chain(chain_id)
+        if uncommitted_arms and plan.project_id is not None:
+            feed.refresh_project(plan.uid, plan.project_id)
         if pending is not None:
             pending.cancel()
         if held:

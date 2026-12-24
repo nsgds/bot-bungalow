@@ -45,6 +45,8 @@ export const FILES_PENDING =
 
 export const EARLIER_REPLY_UNDONE = "Your earlier reply was taken back first.";
 export const EARLIER_TEXT_BACK = "Your earlier unfinished message was put back in the composer.";
+export const REGENERATED_FILES = "The earlier reply's file changes were taken back first.";
+export const REGENERATED = "reply_regenerated";
 
 type Outcome = FileChangeOutcome["outcome"];
 
@@ -304,13 +306,21 @@ export function earlierTextOnly(report: RevertReport | null | undefined | []): b
   return Array.isArray(report) || !hasFileReport(report);
 }
 
-/* The `earlier_reply_undone` notice among an answer's `notices`, or null. */
+/* What a Regenerate's take-back did to the files, said only when it did
+ * something to one (the reply leaving is what was asked for). */
+export function regeneratedNotice(report: RevertReport | null | undefined | []): NoticePart[] | null {
+  if (report === null || report === undefined || Array.isArray(report) || !hasFileReport(report)) return null;
+  return joinNotice(REGENERATED_FILES, fileNotice(report));
+}
+
+/* The `earlier_reply_undone` notice among an answer's `notices` (or a
+ * Regenerate's `reply_regenerated`), or null. */
 export function earlierIn(notices: unknown): Notice | null {
   if (!Array.isArray(notices)) return null;
-  const found: unknown = notices.find(
-    (notice: unknown) =>
-      typeof notice === "object" && notice !== null && (notice as { code?: unknown }).code === "earlier_reply_undone",
-  );
+  const found: unknown = notices.find((notice: unknown) => {
+    const code = typeof notice === "object" && notice !== null ? (notice as { code?: unknown }).code : null;
+    return code === "earlier_reply_undone" || code === REGENERATED;
+  });
   return found === undefined ? null : (found as Notice);
 }
 

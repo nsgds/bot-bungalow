@@ -17,6 +17,7 @@ import { flushSync, mount, unmount } from "svelte";
 import type { FileEntry, FileVersion } from "./api";
 import FileViewer from "./FileViewer.svelte";
 import FileViewerHost, { bump } from "./FileViewerHost.test.svelte";
+import { leaveGuarded, mayLeave } from "./leaveGuard";
 import { relativeTime } from "./time";
 
 interface Call {
@@ -1261,5 +1262,284 @@ describe("FileViewer: a chat's writing, the preview, Changes and a newer version
     button("Restore version 1").click();
     await vi.waitFor(() => expect(text(".facts")).toContain("v3,"));
     expect($(".banner.newer")).toBeNull();
+  });
+});
+
+describe("FileViewer: hand edit", () => {
+  const editor = () => $<HTMLTextAreaElement>("textarea.edit-text");
+
+  function type(value: string): void {
+    const area = editor()!;
+    area.value = value;
+    area.dispatchEvent(new Event("input"));
+    flushSync();
+  }
+
+  async function editing(textBody = "one\ntwo\n", latest = version(3)): Promise<void> {
+    serve(entryOf("notes.txt", latest));
+    serveText(latest.id, textBody);
+    await open();
+    await vi.waitFor(() => expect($("pre.text")).not.toBeNull());
+    button("Edit").click();
+    await vi.waitFor(() => expect(editor()).not.toBeNull());
+  }
+
+  it("is offered only on the current, whole text without old Mac breaks", async () => {
+    serve(entryOf("notes.txt", version(3)));
+    serveText("v3", "plain\n");
+    await open();
+    await vi.waitFor(() => expect($("pre.text")).not.toBeNull());
+    expect(labels($(".actions")!)).toContain("Edit");
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+
+    for (const [latest, body, extra] of [
+      [version(2, { size: 2 * 1024 ** 2 }), "cut", { truncated: true }],
+      [version(2), "old\rmac\r", {}],
+    ] as const) {
+      serve(entryOf("notes.txt", latest));
+      serveText("v2", body, extra);
+      await open();
+      await vi.waitFor(() => expect($("pre.text")).not.toBeNull());
+      expect(labels($(".actions")!)).not.toContain("Edit");
+      unmount(component!);
+      component = null;
+      document.body.innerHTML = "";
+    }
+
+    serve(entryOf("photo.png", version(1, { reader: "image", format: "PNG" })));
+    await open();
+    expect(labels($(".actions")!)).not.toContain("Edit");
+  });
+
+  it("is not offered on an older version being viewed", async () => {
+    const V3 = version(3, { same_as_current: true });
+    const V2 = version(2);
+    serve(entryOf("notes.txt", V3));
+    serveText("v3", "three");
+    serveText("v2", "two");
+    on("GET", `${BASE}/versions`, () => ({ body: { versions: [V3, V2], more: false } }));
+    await open();
+    await vi.waitFor(() => expect(labels($(".actions")!)).toContain("Edit"));
+    button("History").click();
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-version]")).toHaveLength(2));
+    button("View", row("v2")).click();
+    await vi.waitFor(() => expect($("pre.text")?.textContent).toBe("two"));
+    expect(labels($(".actions")!)).not.toContain("Edit");
+  });
+
+  it("a CRLF text opened and left at once is not dirty and asks nothing", async () => {
+    await editing("one\r\ntwo\r\n");
+    expect(editor()!.value).toBe("one\ntwo\n");
+    expect(button("Save").disabled).toBe(true);
+    button("Cancel").click();
+    flushSync();
+    expect(questions).toEqual([]);
+    expect(editor()).toBeNull();
+    expect(leaveGuarded()).toBe(false);
+  });
+
+  it("autocorrection is off and lines don't wrap", async () => {
+    await editing();
+    const area = editor()!;
+    expect(
+      ["spellcheck", "autocomplete", "autocapitalize", "autocorrect", "wrap"].map((name) => area.getAttribute(name)),
+    ).toEqual(["false", "off", "off", "off", "off"]);
+  });
+
+  it("Save sends the text on the version edited and shows the new one", async () => {
+    await editing();
+    type("one\nTWO\n");
+    const saved = entryOf("notes.txt", version(4, { action: "hand_edited" }));
+    on("PUT", `${BASE}/text`, () => ({ status: 201, body: { outcome: "edited", entry: saved } }));
+    serveText("v4", "one\nTWO\n");
+    button("Save").click();
+    await vi.waitFor(() => expect(editor()).toBeNull());
+    expect(calls.find((call) => call.method === "PUT")?.body).toEqual({
+      text: "one\nTWO\n",
+      base_version_id: "v3",
+    });
+    expect(text(".sr-only")).toBe("Saved as version 4.");
+    expect(onchanged).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect($("pre.text")?.textContent).toBe("one\nTWO\n"));
+    expect(text(".facts")).toContain("v4,");
+    expect(leaveGuarded()).toBe(false);
+  });
+
+  it("an unchanged answer says so and changes nothing", async () => {
+    await editing();
+    type("one\ntwo\n ");
+    on("PUT", `${BASE}/text`, () => ({ status: 200, body: { outcome: "unchanged", entry: entryOf("notes.txt", version(3)) } }));
+    button("Save").click();
+    await vi.waitFor(() => expect(editor()).toBeNull());
+    expect(text(".sr-only")).toBe("No changes to save.");
+    expect(onchanged).not.toHaveBeenCalled();
+  });
+
+  it("changed since: the text stays, Show changes compares, Overwrite saves on the latest after asking", async () => {
+    await editing();
+    type("mine\n");
+    const theirs = version(4);
+    on("PUT", `${BASE}/text`, () => ({
+      status: 409,
+      body: { detail: { error: "changed_since", message: "x", entry: entryOf("notes.txt", theirs) } },
+    }));
+    button("Save").click();
+    await vi.waitFor(() => expect($(".banner.conflict")).not.toBeNull());
+    expect(text(".banner.conflict p")).toBe(
+      "This file changed since you started editing (version 4, uploaded with Replace).",
+    );
+    expect(editor()!.value).toBe("mine\n");
+    serveText("v4", "theirs\n");
+    button("Show changes").click();
+    await vi.waitFor(() => expect($("dialog.changes")).not.toBeNull());
+    expect($<HTMLElement>("dialog.changes .changes-body")!.dataset).toMatchObject({ from: "v3", to: "v4" });
+    $<HTMLButtonElement>("dialog.changes button.close")!.click();
+    flushSync();
+
+    answer = false;
+    const asked = questions.length;
+    button("Overwrite").click();
+    expect(questions.slice(asked)).toEqual([
+      "Save your text as the newest version, over version 4? Version 4 stays in History.",
+    ]);
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+    answer = true;
+    const saved = entryOf("notes.txt", version(5, { action: "hand_edited" }));
+    on("PUT", `${BASE}/text`, () => ({ status: 201, body: { outcome: "edited", entry: saved } }));
+    serveText("v5", "mine\n");
+    button("Overwrite").click();
+    await vi.waitFor(() => expect(editor()).toBeNull());
+    expect(questions).toHaveLength(asked + 2);
+    expect(calls.filter((call) => call.method === "PUT").at(-1)?.body).toEqual({
+      text: "mine\n",
+      base_version_id: "v4",
+    });
+  });
+
+  it("Overwrite refused for old Mac breaks, gone, or moved again keeps the text", async () => {
+    await editing();
+    type("mine\n");
+    const conflict = (n: number) => ({
+      status: 409,
+      body: { detail: { error: "changed_since", message: "x", entry: entryOf("notes.txt", version(n)) } },
+    });
+    on("PUT", `${BASE}/text`, () => conflict(4));
+    button("Save").click();
+    await vi.waitFor(() => expect($(".banner.conflict")).not.toBeNull());
+    answer = true;
+
+    const refusals = [
+      { status: 422, body: { detail: { error: "bare_cr", message: "This file uses old Mac line breaks." } } },
+      { status: 404, body: { detail: "file not found" } },
+    ];
+    const puts = () => calls.filter((call) => call.method === "PUT").length;
+    async function overwriteOnce(): Promise<void> {
+      const before = puts();
+      button("Overwrite").click();
+      await vi.waitFor(() => expect(puts()).toBe(before + 1));
+      await vi.waitFor(() => expect(button("Overwrite").disabled).toBe(false));
+    }
+    for (const refusal of refusals) {
+      on("PUT", `${BASE}/text`, () => refusal);
+      await overwriteOnce();
+      expect(text(".body .error")).not.toBe("");
+      expect(editor()!.value).toBe("mine\n");
+      expect(leaveGuarded()).toBe(true);
+    }
+
+    on("PUT", `${BASE}/text`, () => conflict(5));
+    await overwriteOnce();
+    expect(text(".banner.conflict p")).toContain("version 5");
+    expect(editor()!.value).toBe("mine\n");
+    expect(calls.filter((call) => call.method === "PUT").map((call) => call.body)).toEqual([
+      { text: "mine\n", base_version_id: "v3" },
+      { text: "mine\n", base_version_id: "v4" },
+      { text: "mine\n", base_version_id: "v4" },
+      { text: "mine\n", base_version_id: "v4" },
+    ]);
+  });
+
+  it("any other refusal keeps the text and says why", async () => {
+    await editing();
+    type("mine\n");
+    on("PUT", `${BASE}/text`, () => ({
+      status: 507,
+      body: { detail: { error: "quota_exceeded", message: "Only 1 KB of your 1 MB is left." } },
+    }));
+    button("Save").click();
+    await vi.waitFor(() => expect(text(".body .error")).toBe("Only 1 KB of your 1 MB is left."));
+    expect(editor()!.value).toBe("mine\n");
+    expect(leaveGuarded()).toBe(true);
+  });
+
+  it("Cancel with changes asks once; declining keeps them", async () => {
+    await editing();
+    type("mine\n");
+    answer = false;
+    button("Cancel").click();
+    flushSync();
+    expect(questions).toEqual(["Discard your changes to notes.txt?"]);
+    expect(editor()!.value).toBe("mine\n");
+    answer = true;
+    button("Cancel").click();
+    flushSync();
+    expect(editor()).toBeNull();
+    expect(questions).toHaveLength(2);
+  });
+
+  it("the leave guard asks only while dirty, and goes with the editor", async () => {
+    await editing();
+    expect(leaveGuarded()).toBe(true);
+    expect(mayLeave()).toBe(true);
+    type("mine\n");
+    answer = false;
+    expect(mayLeave()).toBe(false);
+    expect(questions).toEqual(["Discard your changes to notes.txt?"]);
+    const unload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unload);
+    expect(unload.defaultPrevented).toBe(true);
+    unmount(component!);
+    component = null;
+    expect(leaveGuarded()).toBe(false);
+    const after = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(after);
+    expect(after.defaultPrevented).toBe(false);
+  });
+
+  it("a leave accepted while the viewer stays asks again once more is typed", async () => {
+    await editing();
+    type("mine\n");
+    answer = true;
+    expect(mayLeave()).toBe(true);
+    expect(mayLeave()).toBe(true);
+    expect(questions).toEqual(["Discard your changes to notes.txt?"]);
+    expect(leaveGuarded()).toBe(true);
+    type("mine, more\n");
+    answer = false;
+    expect(mayLeave()).toBe(false);
+    expect(questions).toHaveLength(2);
+    expect(editor()!.value).toBe("mine, more\n");
+  });
+
+  it("a refresh while editing never re-seeds the text; a file gone elsewhere keeps it", async () => {
+    serve(entryOf("notes.txt", version(3)));
+    serveText("v3", "one\n");
+    component = mount(FileViewerHost, { target: document.body });
+    await vi.waitFor(() => expect($("pre.text")).not.toBeNull());
+    button("Edit").click();
+    await vi.waitFor(() => expect(editor()).not.toBeNull());
+    type("mine\n");
+    serve(entryOf("notes.txt", version(4)));
+    serveText("v4", "theirs\n");
+    bump();
+    await vi.waitFor(() => expect($(".banner.newer")).not.toBeNull());
+    expect(editor()!.value).toBe("mine\n");
+    on("GET", BASE, () => ({ status: 404, body: { detail: "file not found" } }));
+    bump();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(editor()!.value).toBe("mine\n");
+    expect(document.body.textContent).not.toContain("This file doesn't exist");
   });
 });

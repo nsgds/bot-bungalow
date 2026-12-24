@@ -5,7 +5,7 @@ switch, and small real image builders."""
 import contextlib
 import io
 import shutil
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -17,7 +17,7 @@ from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 from PIL import Image
 
-from bungalow import reasoning
+from bungalow import availability, keyring, reasoning
 from bungalow.config import Settings
 from bungalow.db import connect, db_path
 from bungalow.main import create_app
@@ -236,6 +236,22 @@ def ample_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shutil, "disk_usage", lambda path: usage)
 
 
+@pytest.fixture(autouse=True)
+def fresh_endpoint_activity() -> None:
+    """Every test starts with no endpoint tails: tests share endpoint ids, and
+    a generation ending in one must not make another's empty listing read as
+    inconclusive."""
+    availability.activity.reset()
+
+
+@pytest.fixture(autouse=True)
+def no_armed_chains() -> Iterator[None]:
+    """Chain keys are process-wide: none outlives the test that armed it."""
+    yield
+    for found in keyring.armed():
+        keyring.drop_chain(found.chain_id)
+
+
 @pytest.fixture
 def fake_openai() -> FakeOpenAI:
     return FakeOpenAI(models=["test-model"])
@@ -311,3 +327,9 @@ async def app_with(
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
             yield application, c
+
+
+def down_script(path: Path) -> str:
+    """A down script's SQL, without the lines meant for the sqlite3 shell."""
+    lines = path.read_text().splitlines()
+    return "\n".join(line for line in lines if not line.startswith("."))

@@ -488,7 +488,7 @@ export function modelFormFrom(settings: ModelSettings | null): ModelForm {
     tools: settings.tools ?? false,
     tool_pictures: settings.tool_pictures ?? false,
     picture_tokens: settings.picture_tokens ?? null,
-    max_output_tokens: String(settings.max_output_tokens),
+    max_output_tokens: settings.max_output_is_default ? "" : String(settings.max_output_tokens),
     display_name: settings.display_name ?? "",
     ...formFieldsOf(settings),
   };
@@ -673,6 +673,29 @@ export function validateReasoning(form: ModelForm): FieldErrors<ModelForm> {
 }
 
 /* Digits only, > 0, within the safe range; null otherwise. */
+/* The endpoint delete's confirm: in use, it says what is erased for good. */
+export function endpointDeleteText(name: string, chats: number): string {
+  if (chats === 0) return `Delete the endpoint "${name}" and its model settings?`;
+  const used = chats === 1 ? "1 chat uses" : `${chats.toLocaleString("en-US")} chats use`;
+  return (
+    `${used} the endpoint "${name}". Removing it erases its address, key, and every model's ` +
+    "settings and measurements. There is no undo. The chats stay readable and can continue on another model."
+  );
+}
+
+/* The server's default_output_cap: a quarter of the window, 1,024–16,384,
+ * then bounded to half the window. */
+export function defaultOutputCap(context: number): number {
+  const quarter = Math.max(1024, Math.min(16384, Math.floor(context / 4)));
+  return Math.max(1, Math.min(Math.floor(context / 2), quarter));
+}
+
+export function outputCapHint(contextText: string): string {
+  const context = parsePositiveInt(contextText);
+  const figure = context === null ? "" : ` ${defaultOutputCap(context).toLocaleString("en-US")}`;
+  return `Default:${figure} — a quarter of the window, 1,024–16,384; follows the context length.`;
+}
+
 export function parsePositiveInt(text: string): number | null {
   const trimmed = text.trim();
   if (!/^\d+$/.test(trimmed)) return null;

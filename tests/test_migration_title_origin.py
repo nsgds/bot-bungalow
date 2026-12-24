@@ -85,7 +85,7 @@ async def test_migration_013_backfills_title_origin(tmp_path: Path) -> None:
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert int((await cursor.fetchone())[0]) == 25
+        assert int((await cursor.fetchone())[0]) == 33
         cursor = await db.execute("SELECT id, title, title_origin FROM conversations")
         got = {row["id"]: (row["title"], row["title_origin"]) for row in await cursor.fetchall()}
         cursor = await db.execute("PRAGMA integrity_check")

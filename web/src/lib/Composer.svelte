@@ -8,6 +8,7 @@
     describeUploadError,
     droppedItems,
     filesFrom,
+    pastesAsText,
     formatSize,
     formatTokens,
     pageCount,
@@ -91,6 +92,8 @@
      * per-message cap, so picks beyond it are refused at pick, not at send. */
     reservedSlots = 0,
     disabled = false,
+    /* Written in, not sent: the model isn't chosen yet. */
+    waiting = false,
     /* While generating the textarea and toggles wait it out, but the send
      * button morphs into Stop (when oncancel is provided). */
     busy = false,
@@ -123,6 +126,7 @@
     pictureTokens?: number;
     reservedSlots?: number;
     disabled?: boolean;
+    waiting?: boolean;
     busy?: boolean;
     cancelling?: boolean;
     placeholder?: string;
@@ -697,7 +701,7 @@
   });
 
   const sendable = $derived(
-    !locked && !holding && (value.trim() !== "" || attachments.length > 0 || carrying) && !inFlight,
+    !locked && !waiting && !holding && (value.trim() !== "" || attachments.length > 0 || carrying) && !inFlight,
   );
 
   /* ---- @-mentions: the message box and a lazy listbox ----------------------- */
@@ -980,7 +984,7 @@
 
   function onpaste(event: ClipboardEvent) {
     const files = filesFrom(event.clipboardData);
-    if (files.length === 0 || !canAttach) return;
+    if (files.length === 0 || !canAttach || pastesAsText(event.clipboardData, files)) return;
     event.preventDefault();
     if (project !== null) addProjectFiles(files, [], true);
     else addFiles(files);

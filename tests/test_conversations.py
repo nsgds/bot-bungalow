@@ -165,7 +165,8 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "mail_waits",
     } <= tables
     assert not {"project_instructions", "system_prefixes"} & tables  # dropped by 015
-    # A fresh DB lands at the newest migration (025: how a reply's answer
+    # A fresh DB lands at the newest migration (029: encrypted projects; 026: removed endpoints and
+    # the default output cap; 025: how a reply's answer
     # ended; 024: when the Files tab was
     # seen; 023: seen chats, automatic turns, budgets and pauses; 022:
     # chains and what a request waits on; 021: mail between chats; 020:
@@ -174,7 +175,7 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
     # 014: projects; 013: title_origin; 012: app_settings; 011: PDF pages;
     # 010: the text settings; 009: the context_probes table); 006, 008 and
     # 015 drop columns.
-    assert version == 25
+    assert version == 33
     # 005 drops the M2 partial index the janitor's query never used; the
     # message_id index it does use stays.
     assert "idx_attachments_message" in attachment_indexes
@@ -202,6 +203,12 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "created_at",
         "updated_at",
         "seen_at",
+        "forked_from",  # 027
+        "forked_from_number",
+        "forked_from_title",
+        "forked_at",
+        "fork_note_sent",
+        "fork_note_received",
     } == conv_cols
     assert await _columns(db_file, "prompts") == {
         "id",
@@ -233,6 +240,7 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "streamed",
         "long_response",
         "prompt_tokens",
+        "raw_write_excess",
         "created_at",
         "turn_id",
         "tool_calls",
@@ -246,6 +254,8 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "chain_id",
         "origin",
         "finish_reason",
+        "copied_from",  # 027
+        "copied_model",  # 028
     }
     # The M1 fragment pair is gone from both tables (per-model struct instead).
     endpoint_cols = await _columns(db_file, "endpoints")
@@ -257,6 +267,7 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "output_cap_param",
         "send_include_usage",
         "created_at",
+        "removed_at",  # 026
     }
     settings_cols = await _columns(db_file, "model_settings")
     assert settings_cols == {
@@ -267,6 +278,7 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "context_length",
         "vision",
         "max_output_tokens",
+        "max_output_is_default",  # 026
         "display_name",
         "reasoning_shape",
         "reasoning_levels",

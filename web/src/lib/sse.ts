@@ -5,8 +5,9 @@
  * set it is handed (the activity feed's FEED_EVENT_TYPES). Contract:
  *
  * - Standard SSE framing: events separated by a blank line; each `data:` line's
- *   payload is JSON.parse'd into one StreamEvent. Non-`data:` fields (`event:`,
- *   `id:`, `retry:`, `:` comments) are ignored; CRLF and LF both accepted.
+ *   payload is JSON.parse'd into one StreamEvent. A frame's `id:` is kept on
+ *   the event (frameId) for reattaching with `?after=`; `event:`, `retry:` and
+ *   `:` comments are ignored; CRLF and LF both accepted.
  * - Decode with a streaming TextDecoder: chunk boundaries can split UTF-8
  *   sequences and SSE lines alike — buffer across reads, never assume a chunk
  *   ends on a line break.
@@ -60,6 +61,7 @@ export const FEED_EVENT_TYPES: ReadonlySet<string> = new Set([
   "queue",
   "project",
   "files",
+  "locked",
   "resync",
 ]);
 
@@ -84,24 +86,47 @@ function parseFrame<T>(dataLines: string[], types: ReadonlySet<string>): T | nul
   return parsed as T;
 }
 
+/* The SSE id of the frame an event came in (`<generation>:<index>` on a
+ * conversation stream), kept off the event's own fields; null when the frame
+ * had none. A reattach names the last one applied to resume after it. */
+const FRAME_ID = Symbol("frameId");
+
+export function frameId(event: object): string | null {
+  return (event as { [FRAME_ID]?: string })[FRAME_ID] ?? null;
+}
+
+export function withFrameId<T>(event: T, id: string | null): T {
+  if (id !== null) Object.defineProperty(event, FRAME_ID, { value: id, enumerable: false });
+  return event;
+}
+
+/* Told of anything that arrives, and whether it was a ping (a `:` comment,
+ * which a quiet stream sends every 20 s): how a page tells a quiet stream
+ * from a dead one. */
+export type Heard = (ping: boolean) => void;
+
 export function parseSSE(stream: ReadableStream<Uint8Array>): AsyncGenerator<StreamEvent, void, void>;
 export function parseSSE<T>(
   stream: ReadableStream<Uint8Array>,
   types: ReadonlySet<string>,
+  onheard?: Heard,
 ): AsyncGenerator<T, void, void>;
 export async function* parseSSE<T>(
   stream: ReadableStream<Uint8Array>,
   types: ReadonlySet<string> = EVENT_TYPES,
+  onheard: Heard = () => {},
 ): AsyncGenerator<T, void, void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let dataLines: string[] = [];
+  let id: string | null = null;
   try {
     let closed = false;
     while (!closed) {
       const { done, value } = await reader.read();
       closed = done;
+      if (!done) onheard(false);
       buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
       let newline: number;
       while ((newline = buffer.indexOf("\n")) !== -1) {
@@ -111,12 +136,17 @@ export async function* parseSSE<T>(
         if (line === "") {
           const event = parseFrame<T>(dataLines, types);
           dataLines = [];
-          if (event !== null) yield event;
+          if (event !== null) yield withFrameId(event, id);
+          id = null;
         } else if (line.startsWith("data:")) {
           // Exactly one leading space after the colon is framing, not payload.
           dataLines.push(line.slice(line.startsWith("data: ") ? 6 : 5));
+        } else if (line.startsWith(":")) {
+          onheard(true);
+        } else if (line.startsWith("id:")) {
+          id = line.slice(line.startsWith("id: ") ? 4 : 3);
         }
-        // event:/id:/retry:/comment lines carry nothing for our vocabulary.
+        // event:/retry: lines carry nothing for our vocabulary.
       }
     }
     /* Lenient close: a final frame the server didn't terminate with a blank
@@ -128,7 +158,7 @@ export async function* parseSSE<T>(
       }
     }
     const event = parseFrame<T>(dataLines, types);
-    if (event !== null) yield event;
+    if (event !== null) yield withFrameId(event, id);
   } finally {
     try {
       await reader.cancel();

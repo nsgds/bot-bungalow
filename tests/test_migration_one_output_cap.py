@@ -81,7 +81,7 @@ async def test_migration_008_collapses_clamps_and_keeps_history(tmp_path: Path) 
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert int((await cursor.fetchone())[0]) == 25
+        assert int((await cursor.fetchone())[0]) == 33
         assert "extended_max_output_tokens" not in await _columns(db, "model_settings")
         assert "default_long_response" not in await _columns(db, "user_settings")
         assert "long_response" in await _columns(db, "messages")

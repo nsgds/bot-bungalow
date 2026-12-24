@@ -199,6 +199,37 @@ export function filesFrom(
   return out;
 }
 
+/* Whether a clipboard that holds files too is pasted as its text: a copy
+ * from a word processor or a spreadsheet brings a picture of the same words.
+ * Not when the text only names the files (copied in a file manager) or a
+ * picture's address (copied from a web page). */
+export function pastesAsText(data: DataTransfer | null | undefined, files: readonly File[]): boolean {
+  const text = data?.getData("text/plain").trim() ?? "";
+  if (text === "") return false;
+  if (/^https?:\/\/\S+$/i.test(text)) return false;
+  const names = new Set(files.map((file) => file.name));
+  /* A list of addresses may hold comments (`#`); so may anyone's notes, which
+   * then name no file. */
+  const lines = text.split("\n").map((line) => line.trim());
+  const paths = lines.filter((line) => line !== "" && !line.startsWith("#"));
+  const named = paths.length > 0 && paths.every((line) => {
+    let path = line;
+    if (/^file:\/\//i.test(path)) {
+      try {
+        path = decodeURIComponent(path);
+      } catch {
+        /* as it is */
+      }
+    }
+    return names.has(path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1));
+  });
+  if (named) return false;
+  const html = data?.getData("text/html") ?? "";
+  if (html === "") return true;
+  const body = new DOMParser().parseFromString(html, "text/html").body;
+  return !(body.textContent?.trim() === "" && body.querySelectorAll("img").length === 1);
+}
+
 /* A drop split into its files and the names of any folders in it
  * (entries the browser marks as directories). Synchronous: a drop's items
  * are gone once its handler returns. Without items, every file counts. */

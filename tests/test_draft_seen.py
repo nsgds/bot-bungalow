@@ -182,3 +182,43 @@ def test_draft_seen_is_bounded_like_a_draft() -> None:
         MessageSend(content="x", draft_seen="d" * (DRAFT_MAX_CHARS + 1))
     with pytest.raises(ValidationError):
         MessageSend(content="x", draft_seen=5)  # type: ignore[arg-type]
+
+
+async def test_a_send_that_takes_nothing_from_the_composer_keeps_the_draft(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: GatedFake
+) -> None:
+    """Answer and Send now (``keep_draft``): the text typed stays, there and
+    in the stored draft, whatever ``draft_seen`` or the content would claim."""
+    await seed_model(app)
+    cid = await start_conversation(client)
+    await autosave(client, cid, "kept words")
+    fake_openai.script_stream(["ok"])
+    response = await send(
+        client, cid, "kept words and more", draft_seen="kept words", keep_draft=True
+    )
+    assert response.status_code == 201
+    assert (await get_detail(client, cid))["draft"] == "kept words"
+    fake_openai.script_stream(["ok"])
+    response = await send(client, cid, "kept words and more", draft_seen="kept words")
+    assert response.status_code == 201
+    assert (await get_detail(client, cid))["draft"] is None  # control
+
+
+@pytest.mark.parametrize(
+    ("stored", "left"),
+    [
+        (None, None),
+        ("go", None),
+        ("go\nmine", "mine"),
+        ("back\ngo", "back"),
+        ("back\ngo\nmine", "back\nmine"),
+        ("going\nmine", "going\nmine"),
+        ("let's go", "let's go"),
+        ("go\nx\ngo", "x\ngo"),
+    ],
+)
+def test_a_message_is_taken_out_of_the_draft_as_whole_lines(
+    stored: str | None, left: str | None
+) -> None:
+    assert turns.without_text(stored, "go") == left
+    assert turns.holds_text(stored, "go") is (stored != left)

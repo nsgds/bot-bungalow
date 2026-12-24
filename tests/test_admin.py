@@ -69,7 +69,7 @@ async def test_endpoint_crud(client: httpx.AsyncClient) -> None:
 
     resp = await client.get("/api/admin/endpoints", headers=as_admin())
     assert resp.status_code == 200
-    assert [row["id"] for row in resp.json()] == [created["id"]]
+    assert [(row["id"], row["chats"]) for row in resp.json()] == [(created["id"], 0)]
 
     resp = await client.put(
         f"/api/admin/endpoints/{created['id']}",
@@ -107,11 +107,12 @@ async def test_unparseable_base_url_rejected_at_write(client: httpx.AsyncClient)
     assert resp.status_code == 422
 
 
-async def test_delete_endpoint_with_conversations_is_409(
+async def test_delete_endpoint_with_conversations_removes_it(
     client: httpx.AsyncClient, fake_openai: FakeOpenAI
 ) -> None:
-    """A conversation's pinned endpoint must keep resolving: deletion is
-    refused (409) while conversations reference it, and nothing is lost."""
+    """M16: an endpoint conversations use is removed, not refused: 204, gone
+    for the admin, and the conversation still opens (the rest of the
+    contract: test_endpoint_removal.py)."""
     endpoint = await create_endpoint(client)
     resp = await put_model(client, endpoint["id"], "test-model", context_length=8192, enabled=True)
     assert resp.status_code == 200
@@ -124,12 +125,12 @@ async def test_delete_endpoint_with_conversations_is_409(
     conversation_id = resp.json()["id"]
 
     resp = await client.delete(f"/api/admin/endpoints/{endpoint['id']}", headers=as_admin() | JSON)
-    assert resp.status_code == 409
+    assert resp.status_code == 204
 
     resp = await client.get(f"/api/admin/endpoints/{endpoint['id']}", headers=as_admin())
-    assert resp.status_code == 200  # the endpoint row survived
+    assert resp.status_code == 404
     resp = await client.get(f"/api/conversations/{conversation_id}", headers=as_user("alice"))
-    assert resp.status_code == 200  # and the conversation still opens
+    assert resp.status_code == 200
 
 
 async def test_update_unknown_endpoint_404(client: httpx.AsyncClient) -> None:

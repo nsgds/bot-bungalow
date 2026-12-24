@@ -45,6 +45,8 @@ def configure_logging(level: int | str = logging.INFO) -> None:
         level=level,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # aiosqlite logs SQL parameters at DEBUG: never, whatever the root level.
+    logging.getLogger("aiosqlite").setLevel(max(logging.INFO, logging.getLogger().level))
     httpx_logger = logging.getLogger("httpx")
     if not any(isinstance(f, UserinfoFilter) for f in httpx_logger.filters):
         httpx_logger.addFilter(UserinfoFilter())

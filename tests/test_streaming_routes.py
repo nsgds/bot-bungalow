@@ -94,6 +94,8 @@ def sse_events(body: str) -> list[dict[str, Any]]:
     name matches its JSON payload's ``type``."""
     events: list[dict[str, Any]] = []
     for frame in body.strip().split("\n\n"):
+        if frame.startswith(":"):
+            continue  # a ping
         name: str | None = None
         data_lines: list[str] = []
         for line in frame.split("\n"):
@@ -327,6 +329,67 @@ async def test_reattach_replays_full_stream(
     assert sse_events(reattach_response.text) == first_events
     assert [e["type"] for e in first_events] == ["content", "content", "content", "done"]
     assert first_events[-1]["content"] == "OneTwoThree"
+
+
+def sse_ids(body: str) -> list[str]:
+    return [
+        line[len("id: ") :]
+        for frame in body.strip().split("\n\n")
+        for line in frame.split("\n")
+        if line.startswith("id: ")
+    ]
+
+
+async def test_reattach_after_an_applied_frame_resumes_after_it(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: GatedFake
+) -> None:
+    """Every frame carries ``<generation>:<index>``. A reattach naming the
+    last frame it applied gets only what follows, so a dropped connection's
+    view goes on instead of being rebuilt; one naming another generation, an
+    index the generation never buffered, or nothing parseable starts over,
+    and its first frame (index 0) says so."""
+    await seed_model(app)
+    conversation_id = await start_conversation(client)
+    fake_openai.gate_after = 3
+    fake_openai.script_stream(["One", "Two", "Three"])
+    path = f"/api/conversations/{conversation_id}/stream"
+
+    first = asyncio.create_task(send(client, conversation_id, "q", stream=True))
+    try:
+
+        async def two_deltas_buffered() -> bool:
+            generation = hub.get(conversation_id)
+            return generation is not None and len(generation.events) >= 2
+
+        await wait_for(two_deltas_buffered)
+        generation = hub.get(conversation_id)
+        assert generation is not None
+        gid = generation.id
+        attaches = {
+            after: asyncio.create_task(
+                client.get(path, params={"after": after}, headers=as_user("alice"))
+            )
+            for after in (
+                f"{gid}:0", f"{gid}:1", "other:0", f"{gid}:99", f"{gid}:x", f"{gid}:²", "junk"
+            )
+        }
+        await wait_subscribers(conversation_id, 1 + len(attaches))
+    finally:
+        fake_openai.gate.set()
+
+    first_text = (await first).text
+    assert sse_ids(first_text) == [f"{gid}:{i}" for i in range(4)]
+    replies = {after: (await task).text for after, task in attaches.items()}
+    resumed = sse_events(replies[f"{gid}:0"])
+    assert [e.get("text", e.get("content")) for e in resumed] == ["Two", "Three", "OneTwoThree"]
+    # The send stream and a reattach number the same event alike: an event the
+    # send stream relays outside the hub's list would shift every later index.
+    assert resumed == sse_events(first_text)[1:]
+    assert sse_ids(replies[f"{gid}:0"]) == [f"{gid}:1", f"{gid}:2", f"{gid}:3"]
+    assert sse_ids(replies[f"{gid}:1"]) == [f"{gid}:2", f"{gid}:3"]
+    for after in ("other:0", f"{gid}:99", f"{gid}:x", f"{gid}:²", "junk"):
+        assert sse_events(replies[after]) == sse_events(first_text), after
+        assert sse_ids(replies[after])[0] == f"{gid}:0", after
 
 
 async def test_reattach_idle_and_foreign_are_404(

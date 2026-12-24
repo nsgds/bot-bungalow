@@ -56,6 +56,7 @@ vi.mock("./PromptEditor.svelte", async () => {
 
 import Admin from "./Admin.svelte";
 import AdminEndpoint from "./AdminEndpoint.svelte";
+import AdminEndpointHost from "./AdminEndpointHost.test.svelte";
 
 /* ---- scripted fetch --------------------------------------------------------- */
 
@@ -226,8 +227,10 @@ function modelRow(model: string): HTMLTableRowElement {
   return tr;
 }
 
+/* M16: the status chip shows only when the row is not "ok". */
 function badgeOf(model: string): string {
-  return modelRow(model).querySelector(".badge")?.textContent?.trim() ?? "";
+  const chip = modelRow(model).querySelector(".chips .badge.new, .chips .badge.not_listed");
+  return chip?.textContent?.trim() ?? "ok";
 }
 
 function mountAdmin(me: Me = admin, onmodes?: (modes: Modes) => void): void {
@@ -1066,7 +1069,7 @@ describe("Admin", () => {
 
   describe("Modes", () => {
     const CONFIRM =
-      "Turn Project Mode off? Nobody will be able to open their projects until it's back on. Nothing is deleted. A reply that is reading project files is stopped and its message returned to the chat.";
+      "Turn Project Mode off? Nobody will be able to open their projects until it's back on. Nothing is deleted. A reply that is reading project files is stopped and its message returned to the chat. Automatic replies stop, and wait for Resume when it's back on.";
 
     function projectSwitch(): HTMLInputElement {
       const input = document.querySelector<HTMLInputElement>('section.modes input[role="switch"]');
@@ -1107,6 +1110,36 @@ describe("Admin", () => {
       );
       expect(outcomeLine()).toBeNull();
       expect(callsTo("GET", "/api/admin/modes")).toHaveLength(1);
+    });
+
+    it("M16: while it is off, the project limit forms are replaced by one line; storage and the Disk link stay", async () => {
+      serve(false);
+      on("GET", /^\/api\/admin\/settings$/, () => ({
+        body: {
+          limits: {
+            max_upload_mb: { value: 20, saved: null, default: 20, floor: 1, ceiling: 128, source: "env", clamped: false },
+            pdf_max_pages: { value: 20, saved: null, default: 20, floor: 4, ceiling: 32, source: "env", clamped: false },
+            ...FILE_LIMITS,
+          },
+          memory: { limit_bytes: 4 * 1024 ** 3, source: "cgroup", send_budget_bytes: 828 * 1024 ** 2, max_image_bytes: 111 * 1024 ** 2 },
+          storage: STORAGE,
+        },
+      }));
+      on("PUT", /^\/api\/admin\/modes$/, (call) => ({ body: call.body }));
+      mountAdmin();
+      await until(() => document.querySelector("section.project-files .mode-off") !== null, "the off line");
+      for (const name of ["project-files", "project-chats"]) {
+        expect(document.querySelector(`section.${name} .mode-off`)?.textContent).toBe(
+          "Project Mode is off; these limits apply when it is on.",
+        );
+      }
+      expect(document.querySelector("form.limits.files")).toBeNull();
+      expect(document.querySelector("form.limits.uploads")).not.toBeNull();
+      expect(document.querySelector("section.project-files .storage")).not.toBeNull();
+      expect(document.querySelector("section.project-files .section-head a")).not.toBeNull();
+      projectSwitch().click();
+      await until(() => document.querySelector("form.limits.files") !== null, "the forms back once it is on");
+      expect(document.querySelector(".mode-off")).toBeNull();
     });
 
     it("turning it on saves at once, without asking: the PUT, the outcome line, onmodes", async () => {
@@ -1301,7 +1334,7 @@ describe("AdminEndpoint", () => {
       display_name: "Alpha",
       ...ALWAYS_ON,
     });
-    expect(modelRow("alpha").textContent).toContain("yes");
+    expect(modelRow("alpha").querySelector(".badge.off")).toBeNull();
     expect(modelRow("alpha").textContent).toContain("Alpha");
     expect(modelRow("alpha").textContent).toContain("always on");
     expect(document.querySelector("form.model-form")).toBeNull();
@@ -1362,13 +1395,17 @@ describe("AdminEndpoint", () => {
       ["Configure", "Run wizard"],
     );
 
-    buttonByText("Delete row", modelRow("beta")).click();
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    buttonByText("Delete row", document.querySelector("form.model-form")!).click();
     await until(() => badgeOf("beta") === "new", "beta's badge to fall back to new");
     const [del] = callsTo("DELETE", "/api/admin/endpoints/e1/models/beta");
     expect(del.headers["Content-Type"]).toBe("application/json");
     expect(modelRow("beta").textContent).not.toContain("Beta");
 
-    buttonByText("Delete row", modelRow("gamma")).click();
+    buttonByText("Edit", modelRow("gamma")).click();
+    flushSync();
+    buttonByText("Delete row", document.querySelector("form.model-form")!).click();
     await until(() => document.querySelectorAll("tr.model").length === 2, "gamma's row to vanish");
     expect(() => modelRow("gamma")).toThrow();
     expect(callsTo("GET", "/api/admin/endpoints/e1")).toHaveLength(1);
@@ -1444,23 +1481,97 @@ describe("AdminEndpoint", () => {
     expect(document.querySelector('[name="clear_api_key"]')).toBeNull();
   });
 
-  it("delete endpoint: a 409 explains the pinned conversations; a 204 navigates back", async () => {
-    on("GET", /^\/api\/admin\/endpoints\/e1$/, () => ({ body: detailA() }));
-    let conflict = true;
-    on("DELETE", /^\/api\/admin\/endpoints\/e1$/, () =>
-      conflict
-        ? { status: 409, body: { detail: "conversations still reference this endpoint" } }
-        : { status: 204 },
-    );
+  it("the key field's Show toggle reveals only what is typed, and is hidden again after a save and on another endpoint", async () => {
+    on("GET", /^\/api\/admin\/endpoints\/e[12]$/, () => ({ body: detailA() }));
+    on("PUT", /^\/api\/admin\/endpoints\/e1$/, (call) => ({
+      body: { ...endpointA, ...(call.body as object), api_key: "****wxyz" },
+    }));
+    mountEndpoint();
+    await until(() => document.querySelector('input[name="name"]') !== null, "the endpoint form");
+    const toggle = () => document.querySelector<HTMLButtonElement>('button[aria-label="Show api key"], button[aria-label="Hide api key"]')!;
+    expect(field<HTMLInputElement>("api_key").value).toBe("");
+    expect(field<HTMLInputElement>("api_key").type).toBe("password");
+    expect(field<HTMLInputElement>("api_key").getAttribute("spellcheck")).toBe("false");
+    setValue("api_key", "sk-new-wxyz");
+    toggle().click();
+    flushSync();
+    expect(field<HTMLInputElement>("api_key").type).toBe("text");
+    buttonByText("Save endpoint").click();
+    await until(() => field<HTMLInputElement>("api_key").value === "", "the key field to clear");
+    expect(field<HTMLInputElement>("api_key").type).toBe("password");
+    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+    field<HTMLInputElement>("clear_api_key").click();
+    flushSync();
+    expect(toggle().disabled).toBe(true);
+  });
+
+  it("the key field starts hidden on another endpoint, even shown empty before", async () => {
+    on("GET", /^\/api\/admin\/endpoints\/e[12]$/, () => ({ body: detailA() }));
+    component = mount(AdminEndpointHost, { target: document.body, props: { me: admin, navigate } });
+    await until(() => document.querySelector('input[name="api_key"]') !== null, "the endpoint form");
+    document.querySelector<HTMLButtonElement>('button[aria-label="Show api key"]')!.click();
+    flushSync();
+    expect(field<HTMLInputElement>("api_key").type).toBe("text");
+    (component as { go: (id: string) => void }).go("e2");
+    await until(() => callsTo("GET", "/api/admin/endpoints/e2").length === 1, "the other endpoint");
+    await until(() => document.querySelector('input[name="api_key"]') !== null, "its form");
+    expect(field<HTMLInputElement>("api_key").type).toBe("password");
+  });
+
+  it("M16 delete endpoint: the confirm says what is erased when chats use it; declined sends nothing; a 204 navigates back", async () => {
+    on("GET", /^\/api\/admin\/endpoints\/e1$/, () => ({ body: { ...detailA(), chats: 3 } }));
+    on("DELETE", /^\/api\/admin\/endpoints\/e1$/, () => ({ status: 204 }));
+    const ask = vi.fn(() => false);
+    vi.stubGlobal("confirm", ask);
     mountEndpoint();
     await until(() => document.querySelector('input[name="name"]') !== null, "the endpoint form");
     buttonByText("Delete endpoint").click();
-    await until(() => text().includes("Conversations still pin"), "the 409 wording");
-    expect(navigate).not.toHaveBeenCalled();
-    conflict = false;
+    await until(() => ask.mock.calls.length === 1, "the confirm");
+    expect(ask).toHaveBeenCalledWith(
+      '3 chats use the endpoint "Local vLLM". Removing it erases its address, key, and every model\'s settings and measurements. There is no undo. The chats stay readable and can continue on another model.',
+    );
+    expect(callsTo("DELETE", "/api/admin/endpoints/e1")).toHaveLength(0);
+    ask.mockReturnValue(true);
     buttonByText("Delete endpoint").click();
     await until(() => navigate.mock.calls.length === 1, "navigation back");
     expect(navigate).toHaveBeenCalledWith("/admin");
+  });
+
+  it("M16 delete endpoint: unused, the confirm is the plain one", async () => {
+    on("GET", /^\/api\/admin\/endpoints\/e1$/, () => ({ body: { ...detailA(), chats: 0 } }));
+    const ask = vi.fn(() => false);
+    vi.stubGlobal("confirm", ask);
+    mountEndpoint();
+    await until(() => document.querySelector('input[name="name"]') !== null, "the endpoint form");
+    buttonByText("Delete endpoint").click();
+    await until(() => ask.mock.calls.length === 1, "the confirm");
+    expect(ask).toHaveBeenCalledWith('Delete the endpoint "Local vLLM" and its model settings?');
+  });
+
+  it("M16 delete endpoint: the confirm counts chats made after the page loaded", async () => {
+    on("GET", /^\/api\/admin\/endpoints\/e1$/, () => ({ body: { ...detailA(), chats: 0 } }));
+    on("GET", /^\/api\/admin\/endpoints$/, () => ({
+      body: [{ ...detailA(), id: "e2", chats: 9 }, { ...detailA(), chats: 2 }],
+    }));
+    const ask = vi.fn((_message?: string) => false);
+    vi.stubGlobal("confirm", ask);
+    mountEndpoint();
+    await until(() => document.querySelector('input[name="name"]') !== null, "the endpoint form");
+    buttonByText("Delete endpoint").click();
+    await until(() => ask.mock.calls.length === 1, "the confirm");
+    expect(String(ask.mock.calls[0][0])).toMatch(/^2 chats use the endpoint "Local vLLM"/);
+  });
+
+  it("M16 delete endpoint: a failed recount falls back to the loaded count", async () => {
+    on("GET", /^\/api\/admin\/endpoints\/e1$/, () => ({ body: { ...detailA(), chats: 4 } }));
+    on("GET", /^\/api\/admin\/endpoints$/, () => ({ status: 500, body: { detail: "boom" } }));
+    const ask = vi.fn((_message?: string) => false);
+    vi.stubGlobal("confirm", ask);
+    mountEndpoint();
+    await until(() => document.querySelector('input[name="name"]') !== null, "the endpoint form");
+    buttonByText("Delete endpoint").click();
+    await until(() => ask.mock.calls.length === 1, "the confirm");
+    expect(String(ask.mock.calls[0][0])).toMatch(/^4 chats use/);
   });
 
   it("an unknown id shows the not-found state; a non-admin fetches nothing", async () => {

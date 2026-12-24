@@ -128,14 +128,16 @@ export async function readScopedItem(base: string): Promise<string | null> {
 }
 
 /* value === null removes the key. */
-export async function writeScopedItem(base: string, value: string | null): Promise<void> {
+/* False when the browser didn't take it (storage full or switched off). */
+export async function writeScopedItem(base: string, value: string | null): Promise<boolean> {
   const uid = await storageUid();
-  if (uid === null) return;
+  if (uid === null) return false;
   try {
     if (value === null) localStorage.removeItem(`${base}.${uid}`);
     else localStorage.setItem(`${base}.${uid}`, value);
+    return true;
   } catch {
-    /* storage unavailable */
+    return false;
   }
 }
 

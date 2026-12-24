@@ -3,15 +3,19 @@
    * title or the pencil → an input; Enter and blur save, Escape cancels, an
    * empty or unchanged title cancels. The save itself (PUT + list update)
    * is the parent's `onsave`; a rejection shows a short error here. */
-  import { tick } from "svelte";
+  import { onDestroy, tick } from "svelte";
 
   let {
+    id,
     title,
     onsave,
     kind = "conversation",
   }: {
+    /* What the title is of: an edit is saved to what it was started on,
+     * whatever the header shows by then. */
+    id: string;
     title: string;
-    onsave: (title: string) => Promise<void>;
+    onsave: (id: string, title: string) => Promise<void>;
     /* What is being renamed, for the controls' names. */
     kind?: "conversation" | "project";
   } = $props();
@@ -22,7 +26,10 @@
   let titleButton = $state<HTMLButtonElement | null>(null);
   let error = $state<string | null>(null);
 
+  let target = { id: "", title: "" };
+
   async function start() {
+    target = { id, title };
     draft = title;
     error = null;
     editing = true;
@@ -52,13 +59,16 @@
     editing = false;
     if (fromKeyboard) void refocus();
     const next = draft.trim();
-    if (next === "" || next === title) return;
+    if (next === "" || next === target.title) return;
     try {
-      await onsave(next);
+      await onsave(target.id, next);
     } catch {
       error = "Rename failed";
     }
   }
+
+  /* Left with the edit open (Back): saved, as by clicking away. */
+  onDestroy(() => void commit(false));
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Enter") {

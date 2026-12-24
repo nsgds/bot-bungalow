@@ -21,10 +21,12 @@ checked right after identity (``modes.require_project_mode``).
 import asyncio
 import contextlib
 import functools
+import hashlib
 import math
 import re
 import shutil
 import sqlite3
+import threading
 import urllib.parse
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -34,22 +36,25 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import aiosqlite
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AfterValidator, BaseModel, Field
 from starlette.datastructures import State
 from starlette.requests import ClientDisconnect
 
 from bungalow import (
     attachments,
+    blobcrypt,
+    codec,
     copies,
     filestore,
     gates,
+    keyring,
     limits,
     modes,
     pdf,
     projects,
     sendgate,
+    serving,
     upstream,
 )
 from bungalow.db import DbConnection, connect, db_path
@@ -57,7 +62,10 @@ from bungalow.filestore import MIB, InvalidName, Reader, StreamSink, UploadSlot
 from bungalow.identity import CurrentUser
 from bungalow.log import logger
 
-router = APIRouter(prefix="/api", dependencies=[Depends(modes.require_project_mode)])
+router = APIRouter(
+    prefix="/api",
+    dependencies=[Depends(modes.require_project_mode)],
+)
 
 # The upload's name, as encodeURIComponent(name): never in the URL, because
 # the access log records path and query.
@@ -171,7 +179,7 @@ async def _entry_by_key(
     async with db.execute(
         "SELECT * FROM project_entries"
         " WHERE project_id = ? AND COALESCE(parent_id, '') = ? AND name_key = ?",
-        (project_id, folder_id or "", key),
+        (project_id, folder_id or "", filestore.stored_key(project_id, key)),
     ) as cursor:
         return await cursor.fetchone()
 
@@ -311,7 +319,7 @@ async def upload_file(
         min_free = caps["min_free_disk_mb"] * MIB
         if not filestore.disk_ok(settings.data_dir, uploads, min_free):
             raise _low_disk()
-        sink = await asyncio.to_thread(StreamSink, part)
+        sink = await asyncio.to_thread(StreamSink, part, project_id)
         await _stream(request, sink, slot, uploads, min_free)
         await asyncio.to_thread(sink.close)
         reader = await filestore.classify(part, sink, name, app=request.app, uid=uid)
@@ -324,7 +332,7 @@ async def upload_file(
             raise
         # From here the finalize owns the slot, the live ids and the cleanup.
         handed_over = True
-        task = asyncio.ensure_future(
+        task = keyring.spawn(
             _finalize(
                 state,
                 slot,
@@ -339,7 +347,8 @@ async def upload_file(
                 size=sink.size,
                 reader=reader,
                 quota=quota,
-            )
+            ),
+            [project_id],
         )
         state.finalizers.add(task)
         task.add_done_callback(functools.partial(_settled, state.finalizers))
@@ -401,7 +410,12 @@ async def _stream(
             if not filestore.disk_ok(data_dir, uploads, min_free):
                 raise _low_disk()
 
-    body = gates.bounded_stream(request, slot.declared, filestore.UPLOAD_IDLE_TIMEOUT_S)
+    body = gates.bounded_stream(
+        request,
+        slot.declared,
+        filestore.UPLOAD_IDLE_TIMEOUT_S,
+        floor_bps=filestore.UPLOAD_FLOOR_BPS,
+    )
     try:
         async with contextlib.aclosing(body) as chunks:
             async for chunk in chunks:
@@ -416,12 +430,11 @@ async def _stream(
     except gates.BodyOverLimit:
         raise _length_mismatch() from None
     except gates.BodyStalled:
-        logger.info("project upload dropped: no data for %.0f s", filestore.UPLOAD_IDLE_TIMEOUT_S)
+        logger.info("project upload dropped: stalled")
         raise _error(
             408,
             "upload_stalled",
-            f"No data arrived for {filestore.UPLOAD_IDLE_TIMEOUT_S:.0f} seconds,"
-            " so the upload was stopped.",
+            "The upload was stopped: the connection is too slow or was lost.",
         ) from None
     except ClientDisconnect:
         logger.info("project upload aborted by the client")
@@ -542,6 +555,7 @@ async def _finalize_rows(
                 size=size,
                 quota=quota,
                 now=now,
+                project_id=project_id,
             )
         except filestore.StoreRefused as refused:
             raise _refused(refused) from None
@@ -663,10 +677,11 @@ async def _folder_keys(
     db: aiosqlite.Connection, project_id: str, folder_id: str | None
 ) -> set[str]:
     async with db.execute(
-        "SELECT name_key FROM project_entries WHERE project_id = ? AND COALESCE(parent_id, '') = ?",
+        "SELECT name, name_key FROM project_entries"
+        " WHERE project_id = ? AND COALESCE(parent_id, '') = ?",
         (project_id, folder_id or ""),
     ) as cursor:
-        return {row[0] for row in await cursor.fetchall()}
+        return {filestore.row_key(project_id, row) for row in await cursor.fetchall()}
 
 
 class FolderIn(BaseModel):
@@ -729,8 +744,8 @@ async def create_folder(
                 project_id,
                 uid,
                 body.parent_id,
-                name,
-                key,
+                codec.seal(project_id, name),
+                filestore.stored_key(project_id, key),
                 now,
                 now,
                 project_id,
@@ -761,11 +776,10 @@ async def list_folders(
     tree from ``parent_id``. At most the project's entry cap of rows."""
     await projects.owned_project(project_id, identity, db)
     async with db.execute(
-        "SELECT id, name, parent_id FROM project_entries WHERE project_id = ? AND kind = 'folder'"
-        " ORDER BY name_key, id",
+        "SELECT id, name, parent_id FROM project_entries WHERE project_id = ? AND kind = 'folder'",
         (project_id,),
     ) as cursor:
-        rows = await cursor.fetchall()
+        rows = sorted(await cursor.fetchall(), key=lambda r: (filestore.name_key(r[1]), r[0]))
     marked = await filestore.changed_unseen(db, project_id, identity.uid, since) if rows else set()
     return {
         "folders": [
@@ -795,11 +809,13 @@ async def list_folder(
         folder_id, name = row["id"], row["name"]
         path = (await filestore.folder_path(db, project_id, folder_id))[:-1]
     async with db.execute(
-        "SELECT * FROM project_entries WHERE project_id = ? AND COALESCE(parent_id, '') = ?"
-        " ORDER BY kind = 'file', name_key, id",
+        "SELECT * FROM project_entries WHERE project_id = ? AND COALESCE(parent_id, '') = ?",
         (project_id, folder_id or ""),
     ) as cursor:
-        rows = await cursor.fetchall()
+        rows = sorted(
+            await cursor.fetchall(),
+            key=lambda r: (r["kind"] == "file", filestore.name_key(r["name"]), r["id"]),
+        )
     total = await _count(
         db, "SELECT COUNT(*) FROM project_entries WHERE project_id = ?", project_id
     )
@@ -931,7 +947,7 @@ async def check_names(
     async with db.execute(
         "SELECT * FROM project_entries WHERE project_id = ?", (project_id,)
     ) as cursor:
-        rows = await cursor.fetchall()
+        rows = filestore.plain_rows(project_id, await cursor.fetchall())
     plan = _TreePlan(body.folder_id, depth, rows)
     dirs = [plan.dir(path) for path in body.dirs]
     files = [plan.file(item.dir, item.name) for item in body.files]
@@ -1203,7 +1219,7 @@ async def _move_once(
         async with db.execute(
             "SELECT * FROM project_entries WHERE project_id = ?", (project_id,)
         ) as cursor:
-            rows = await cursor.fetchall()
+            rows = filestore.plain_rows(project_id, await cursor.fetchall())
         plan = _MovePlan(rows, body.to, body.ids, standing, body.decisions)
         if plan.unresolved:
             await db.rollback()
@@ -1212,7 +1228,16 @@ async def _move_once(
         await db.executemany(
             "UPDATE project_entries SET parent_id = ?, name = ?, name_key = ?, updated_at = ?"
             " WHERE id = ?",
-            [(parent, name, key, now, entry_id) for parent, name, key, entry_id in plan.updates],
+            [
+                (
+                    parent,
+                    codec.seal(project_id, name),
+                    filestore.stored_key(project_id, key),
+                    now,
+                    entry_id,
+                )
+                for parent, name, key, entry_id in plan.updates
+            ],
         )
         removed = 0
         if plan.emptied:
@@ -1229,7 +1254,7 @@ async def _move_once(
         await db.commit()
     except sqlite3.IntegrityError as exc:
         await db.rollback()
-        if "idx_entries_name" in str(exc):
+        if filestore.name_clash(exc):
             raise _NameTaken from exc
         raise
     except BaseException:
@@ -1393,6 +1418,36 @@ async def delete_entries(
     return {"deleted": len(outer), "gone": gone}
 
 
+RECENT_FILES_MAX = 20
+
+
+@router.get("/projects/{project_id}/files/recent")
+async def recent_files(
+    project_id: str,
+    identity: CurrentUser,
+    db: DbConnection,
+    limit: Annotated[int, Query(ge=1, le=RECENT_FILES_MAX)] = 6,
+) -> dict[str, Any]:
+    """``{files: [FileEntry + {path}]}`` — the files whose content changed
+    most recently (their newest visible version), newest first; ``path``
+    the parent folders, ``/``-joined, "" at the root. A rename or move
+    makes no version, so it doesn't reorder."""
+    await projects.owned_project(project_id, identity, db)
+    async with db.execute(
+        "SELECT e.*, MAX(v.created_at) AS changed_at FROM project_entries e"
+        " JOIN project_file_versions v ON v.entry_id = e.id AND v.hidden_at IS NULL"
+        " WHERE e.project_id = ? AND e.kind = 'file'"
+        " GROUP BY e.id ORDER BY changed_at DESC, e.id LIMIT ?",
+        (project_id, limit),
+    ) as cursor:
+        rows = await cursor.fetchall()
+    entries = await filestore.entries_out(db, rows)
+    for row, entry in zip(rows, entries, strict=True):
+        folders = await filestore.folder_path(db, project_id, row["parent_id"])
+        entry["path"] = "/".join(folder["name"] for folder in folders)
+    return {"files": entries}
+
+
 @router.get("/projects/{project_id}/files/{file_id}")
 async def get_file(
     project_id: str, file_id: str, identity: CurrentUser, db: DbConnection
@@ -1433,7 +1488,12 @@ async def rename_entry(
         if name != row["name"]:
             await db.execute(
                 "UPDATE project_entries SET name = ?, name_key = ?, updated_at = ? WHERE id = ?",
-                (name, key, now, entry_id),
+                (
+                    codec.seal(project_id, name),
+                    filestore.stored_key(project_id, key),
+                    now,
+                    entry_id,
+                ),
             )
             await db.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
         await db.commit()
@@ -1641,6 +1701,212 @@ async def restore_version(
     )
     row = await projects.owned_entry(project_id, file_id, identity, db)
     return {"entry": await filestore.entry_out(db, row)}
+
+
+class TextEdit(BaseModel):
+    text: str
+    base_version_id: str
+
+
+_BARE_CR = re.compile(r"\r(?!\n)")
+
+
+def _edited_bytes(base: bytes, encoding: str, text: str) -> tuple[bytes, str] | str:
+    """The new bytes for ``text`` on a stored text version: the encoding, BOM
+    byte order and whole-file majority line ending of ``base``, ``(data,
+    stored text)``; or why not — ``damaged`` (a strict decode failed) or
+    ``bare_cr`` (the base has a carriage return not before a line feed,
+    which the textarea would turn into line feeds). Synchronous."""
+    try:
+        decoded = filestore.decode_for_edit(base, encoding)
+    except (UnicodeDecodeError, KeyError):
+        return "damaged"
+    if _BARE_CR.search(decoded.raw):
+        return "bare_cr"
+    stored = text if decoded.eol == "\n" else text.replace("\n", "\r\n")
+    return filestore.encode_as(stored, encoding, decoded.byte_order), stored
+
+
+@router.put("/projects/{project_id}/files/{file_id}/text")
+async def edit_text(
+    project_id: str,
+    file_id: str,
+    body: TextEdit,
+    request: Request,
+    response: Response,
+    identity: CurrentUser,
+    db: DbConnection,
+) -> dict[str, Any]:
+    """Save ``text`` as the file's next version (action ``hand_edited``),
+    made from ``base_version_id``, which must still be the latest visible
+    version: else 409 ``changed_since`` with the ``entry`` as it is now.
+    The text is normalised as a textarea's value is (CRLF, then any lone CR,
+    to LF; nothing else) and stored in the base's encoding, BOM byte order
+    and majority line ending. Text files of at most ``TEXT_PREVIEW_MAX_BYTES``
+    before and after: 422 ``not_text``, ``too_large``, ``damaged``,
+    ``bare_cr`` (a file with old Mac line breaks), ``bad_text`` (a NUL or a
+    lone surrogate). The bytes are placed before any row names them; the
+    rows go under ``BEGIN IMMEDIATE`` with Replace's gates (the quota, the
+    version caps, the disk floor). 201 ``{outcome: "edited", entry}``; 200
+    ``{outcome: "unchanged", entry}`` when the bytes equal the base's."""
+    state = request.app.state
+    settings = state.settings
+    uid = identity.uid
+    if filestore.text_ok(body.text) is not None:
+        raise _error(422, "bad_text", "The text has a character a file can't store.")
+    text = body.text.replace("\r\n", "\n").replace("\r", "\n")
+    entry, base = await _file_version(project_id, file_id, body.base_version_id, identity, db)
+    latest = await _latest(db, file_id)
+    if latest["id"] != base["id"]:
+        raise _changed_since(await filestore.entry_out(db, entry))
+    max_bytes = filestore.TEXT_PREVIEW_MAX_BYTES
+    if base["reader"] != "text":
+        raise _error(422, "not_text", "Only text files can be edited.")
+    if int(base["size"] or 0) > max_bytes:
+        raise _error(422, "too_large", f"Files up to {_size(max_bytes)} can be edited.")
+    path = _require_blob(settings.data_dir, base["blob_id"])
+    encoding = base["text_encoding"] or "utf-8"
+    try:
+        base_bytes = await asyncio.to_thread(
+            blobcrypt.read_bytes, path, filestore.sealing(project_id)
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="file not found") from None
+    except blobcrypt.DamagedFile:
+        raise _error(422, "damaged", "This file's stored copy can't be read as text.") from None
+    made = await asyncio.to_thread(_edited_bytes, base_bytes, encoding, text)
+    if made == "damaged":
+        raise _error(422, "damaged", "This file's stored copy can't be read as text.")
+    if made == "bare_cr":
+        raise _error(422, "bare_cr", "This file uses old Mac line breaks; download it to edit it.")
+    assert not isinstance(made, str)
+    data, stored = made
+    if len(data) > max_bytes:
+        raise _error(422, "too_large", f"Files up to {_size(max_bytes)} can be edited.")
+    if data == base_bytes:
+        response.status_code = 200
+        return {"outcome": "unchanged", "entry": await filestore.entry_out(db, entry)}
+    caps = await limits.in_force(db, settings)
+    min_free = caps["min_free_disk_mb"] * MIB
+    if not filestore.disk_ok(settings.data_dir, state.store_uploads, min_free, extra=len(data)):
+        raise _low_disk()
+    fields = {
+        "uid": uid,
+        "project_id": project_id,
+        "file_id": file_id,
+        "base_id": base["id"],
+        "data": data,
+        "reader": filestore.text_reader(stored, encoding),
+        "quota": caps["project_quota_mb"] * MIB,
+    }
+    # Shielded: a request that goes away never leaves placed bytes unjudged.
+    version_id, row = await asyncio.shield(
+        keyring.spawn(_store_edit(state, fields), [project_id])
+    )
+    logger.info(
+        "project file edited uid=%s project=%s entry=%s version=%s size=%d encoding=%s",
+        uid,
+        project_id,
+        file_id,
+        version_id,
+        len(data),
+        encoding,
+    )
+    response.status_code = 201
+    return {"outcome": "edited", "entry": await filestore.entry_out(db, row)}
+
+
+def _changed_since(entry: dict[str, Any]) -> HTTPException:
+    return _error(409, "changed_since", "This file changed since you started editing.", entry=entry)
+
+
+async def _store_edit(state: State, fields: dict[str, Any]) -> tuple[str, aiosqlite.Row]:
+    """The hand edit's bytes and rows on its own connection: the blob placed
+    first, then the rows under ``BEGIN IMMEDIATE`` (the file still the
+    latest's, the quota, the caps), then the bytes unlinked when no row
+    names them (a dedup, a refusal), the live id released whatever happens."""
+    data_dir: Path = state.settings.data_dir
+    blob_id = filestore.new_id()
+    state.store_live.add(blob_id)
+    try:
+        placed = await asyncio.to_thread(
+            filestore.write_text_blob,
+            data_dir,
+            blob_id,
+            fields["data"],
+            deadline=math.inf,
+            cancel=threading.Event(),
+            project_id=fields["project_id"],
+        )
+        assert placed
+        conn = await connect(db_path(data_dir))
+        try:
+            try:
+                return await _edit_rows(conn, data_dir, fields, blob_id)
+            finally:
+                await filestore.drop_if_rowless(conn, data_dir, blob_id)
+        finally:
+            await conn.close()
+    finally:
+        state.store_live.discard(blob_id)
+
+
+async def _edit_rows(
+    conn: aiosqlite.Connection, data_dir: Path, fields: dict[str, Any], blob_id: str
+) -> tuple[str, aiosqlite.Row]:
+    uid, project_id, file_id = fields["uid"], fields["project_id"], fields["file_id"]
+    data: bytes = fields["data"]
+    now = _now()
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not await _count(
+            conn, "SELECT COUNT(*) FROM projects WHERE id = ? AND owner_uid = ?", project_id, uid
+        ):
+            raise HTTPException(status_code=404, detail="project not found")
+        async with conn.execute(
+            "SELECT * FROM project_entries WHERE id = ? AND project_id = ? AND owner_uid = ?"
+            " AND kind = 'file'",
+            (file_id, project_id, uid),
+        ) as cursor:
+            entry = await cursor.fetchone()
+        if entry is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        if (await _latest(conn, file_id))["id"] != fields["base_id"]:
+            raise _changed_since(await filestore.entry_out(conn, entry))
+        try:
+            chosen, _ = await filestore.choose_blob(
+                conn,
+                data_dir,
+                uid=uid,
+                blob_id=blob_id,
+                sha256=hashlib.sha256(data).hexdigest(),
+                size=len(data),
+                quota=fields["quota"],
+                now=now,
+                project_id=project_id,
+            )
+            version_id, _ = await filestore.insert_version(
+                conn,
+                project_id=project_id,
+                uid=uid,
+                entry_id=file_id,
+                blob_id=chosen,
+                size=len(data),
+                action="hand_edited",
+                reader=fields["reader"],
+                now=now,
+            )
+        except filestore.StoreRefused as refused:
+            raise _refused(refused) from None
+        await conn.execute("UPDATE project_entries SET updated_at = ? WHERE id = ?", (now, file_id))
+        await conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+    async with conn.execute("SELECT * FROM project_entries WHERE id = ?", (file_id,)) as cursor:
+        row = await cursor.fetchone()
+    return version_id, row
 
 
 @router.delete("/projects/{project_id}/files/{file_id}/versions")
@@ -1890,7 +2156,7 @@ def _require_copy_room(request: Request, caps: dict[str, int], extra: int) -> No
 
 
 async def _image_copy(
-    request: Request, uid: str, blob_id: str, dim: int, caps: dict[str, int]
+    request: Request, uid: str, blob_id: str, dim: int, caps: dict[str, int], project_id: str
 ) -> tuple[Path, int, bool]:
     """The image copy (reused, touched, or made): ``(path, bytes, made)``.
     A copy gone between being found and measured is made once more."""
@@ -1901,7 +2167,7 @@ async def _image_copy(
         if path is None:
             _require_copy_room(request, caps, copies.COPY_IMAGE_EXTRA)
             try:
-                path, made = await copies.ensure_image(request.app, uid, blob_id, dim)
+                path, made = await copies.ensure_image(request.app, uid, blob_id, dim, project_id)
             except Exception as exc:  # noqa: BLE001 — any decoder failure is "couldn't prepare"
                 logger.info("project attach failed blob=%s (%s)", blob_id, type(exc).__name__)
                 raise _attach_failed() from None
@@ -1920,6 +2186,7 @@ async def _pdf_copy(
     dim: int,
     caps: dict[str, int],
     max_image_bytes: int,
+    project_id: str,
 ) -> tuple[int, list[tuple[Path, int]]]:
     """Every page's copy (a complete set reused and touched, or a strict
     render): ``(pages, [(path, bytes)])``. A render settles the person's
@@ -1942,7 +2209,7 @@ async def _pdf_copy(
             _require_copy_room(request, caps, min(known or cap, cap) * copies.PAGE_EXTRA)
             try:
                 made = await copies.render_for_attach(
-                    request.app, uid, blob_id, dim, cap, max_image_bytes, known
+                    request.app, uid, blob_id, dim, cap, max_image_bytes, known, project_id
                 )
             except pdf.PdfRefused as exc:
                 if exc.code == "too_many_pages":
@@ -1951,7 +2218,7 @@ async def _pdf_copy(
                 note = "pdf_encrypted" if exc.code == "encrypted" else "pdf_unreadable"
                 await _settle_pdf(data_dir, uid, blob_id, note=note)
                 raise _not_readable(note) from None
-            except (pdf.PdfWorkerFailed, OSError) as exc:
+            except (pdf.PdfWorkerFailed, OSError, blobcrypt.DamagedFile) as exc:
                 logger.info("project attach failed blob=%s (%s)", blob_id, type(exc).__name__)
                 raise _attach_failed() from None
             pages = made["pages"]
@@ -2069,7 +2336,7 @@ async def attach_version(
     image: tuple[Path, int] | None = None
     pages: list[tuple[Path, int]] = []
     if reader == "image":
-        path, size, made = await _image_copy(request, uid, blob_id, dim, caps)
+        path, size, made = await _image_copy(request, uid, blob_id, dim, caps, project_id)
         if size > max_image_bytes:
             if made:
                 with contextlib.suppress(OSError):
@@ -2077,7 +2344,9 @@ async def attach_version(
             raise _over_budget(name, size, max_image_bytes)
         image = (path, size)
     elif reader == "pdf":
-        count, pages = await _pdf_copy(request, uid, version, name, dim, caps, max_image_bytes)
+        count, pages = await _pdf_copy(
+            request, uid, version, name, dim, caps, max_image_bytes, project_id
+        )
         if known is None:
             _check_window(name, count * per_picture, count, model_row)
         total = sum(size for _, size in pages)
@@ -2107,10 +2376,12 @@ async def attach_version(
         await _check_staged(db, uid)
         folders = await filestore.folder_path(db, project_id, current["parent_id"])
         label = _attach_label([*(folder["name"] for folder in folders), current["name"]])
+        label = codec.seal(project_id, label)
+        sealed_for = filestore.sealing(project_id)
         insert = (
             "INSERT INTO attachments (id, message_id, user_uid, kind, filename, mime, size,"
-            " stored_path, token_estimate, created_at, source_id, page, version_id, copy_dim)"
-            " VALUES (?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)"
+            " stored_path, token_estimate, created_at, source_id, page, version_id, copy_dim,"
+            " sealed_for) VALUES (?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)"
         )
         if reader == "text":
             await db.execute(
@@ -2128,6 +2399,7 @@ async def attach_version(
                     None,
                     version_id,
                     None,
+                    sealed_for,
                 ),
             )
         elif image is not None:
@@ -2146,6 +2418,7 @@ async def attach_version(
                     None,
                     version_id,
                     dim,
+                    sealed_for,
                 ),
             )
         else:
@@ -2166,6 +2439,7 @@ async def attach_version(
                     None,
                     version_id,
                     dim,
+                    sealed_for,
                 ),
             )
             await db.executemany(
@@ -2175,7 +2449,7 @@ async def attach_version(
                         filestore.new_id(),
                         uid,
                         "image",
-                        f"{stem} p{number}{path.suffix}",
+                        codec.seal(project_id, f"{stem} p{number}{path.suffix}"),
                         copies.mime_of(path),
                         size,
                         per_picture,
@@ -2184,6 +2458,7 @@ async def attach_version(
                         number,
                         version_id,
                         dim,
+                        sealed_for,
                     )
                     for number, (path, size) in enumerate(pages, start=1)
                 ],
@@ -2285,7 +2560,7 @@ async def download_version(
     request: Request,
     identity: CurrentUser,
     db: DbConnection,
-) -> FileResponse:
+) -> Response:
     """The version's bytes as ``application/octet-stream``, always
     ``Content-Disposition: attachment`` (never a declared or sniffed type,
     so nothing renders in the browser) — named as the file for the latest
@@ -2303,7 +2578,9 @@ async def download_version(
         **NO_STORE_HEADERS,
         "Content-Disposition": attachments.content_disposition("attachment", name),
     }
-    return FileResponse(path, media_type="application/octet-stream", headers=headers)
+    return serving.file_response(
+        request, path, project_id, media_type="application/octet-stream", headers=headers
+    )
 
 
 @router.get("/projects/{project_id}/files/{file_id}/versions/{version_id}/text")
@@ -2325,7 +2602,7 @@ async def text_preview(
     path = _require_blob(request.app.state.settings.data_dir, version["blob_id"])
     try:
         text, truncated = await asyncio.to_thread(
-            filestore.read_text_preview, path, version["text_encoding"]
+            filestore.read_text_preview, path, version["text_encoding"], project_id
         )
     except (OSError, UnicodeDecodeError, KeyError):
         raise _preview_failed() from None
@@ -2372,10 +2649,10 @@ def _preview_refused(reason: str, message: str) -> HTTPException:
     return _error(422, "no_preview", message, reason=reason)
 
 
-def _preview_bytes(path: Path, encoding: str) -> bytes | None:
+def _preview_bytes(path: Path, encoding: str, project_id: str | None = None) -> bytes | None:
     """The whole text as UTF-8, or None past ``PREVIEW_MAX_BYTES``."""
     out = bytearray()
-    for chunk in filestore.iter_utf8(path, encoding):
+    for chunk in filestore.iter_utf8(path, encoding, project_id):
         out += chunk
         if len(out) > PREVIEW_MAX_BYTES:
             return None
@@ -2420,7 +2697,9 @@ async def version_preview(
         )
     path = _require_blob(request.app.state.settings.data_dir, version["blob_id"])
     try:
-        data = await asyncio.to_thread(_preview_bytes, path, version["text_encoding"] or "")
+        data = await asyncio.to_thread(
+            _preview_bytes, path, version["text_encoding"] or "", project_id
+        )
     except (OSError, UnicodeDecodeError, KeyError):
         raise _preview_failed() from None
     if data is None:
@@ -2437,15 +2716,18 @@ async def version_preview(
     return Response(data, media_type=media_type, headers=headers)
 
 
-async def _render_image(request: Request, uid: str, blob_id: str, max_dim: int) -> Path:
+async def _render_image(
+    request: Request, uid: str, blob_id: str, max_dim: int, project_id: str
+) -> Path:
     state = request.app.state
     async with gates.decode_gate(request.app, uid):
-        path = await asyncio.get_running_loop().run_in_executor(
+        path = await gates.in_pool(
             gates.TRANSCODE_POOL,
             filestore.write_image_rendition,
             state.settings.data_dir,
             blob_id,
             max_dim,
+            project_id,
         )
     state.store_janitor["cache_reckoned"] += path.stat().st_size
     return path
@@ -2459,7 +2741,7 @@ async def image_preview(
     request: Request,
     identity: CurrentUser,
     db: DbConnection,
-) -> FileResponse:
+) -> Response:
     """A reader-``image`` version downscaled to ``max_image_dim`` and
     re-encoded (PNG, or JPEG for a JPEG) — server-made bytes, served
     inline. A miss decodes on the transcode pool under the person's decode
@@ -2482,7 +2764,10 @@ async def image_preview(
             path = await gates.shared(
                 state,
                 ("image", blob_id, max_dim),
-                functools.partial(_render_image, request, identity.uid, blob_id, max_dim),
+                functools.partial(
+                    _render_image, request, identity.uid, blob_id, max_dim, project_id
+                ),
+                projects=[project_id],
             )
         except Exception as exc:  # noqa: BLE001 — any decoder failure is "no preview"
             logger.info("project image preview failed blob=%s (%s)", blob_id, type(exc).__name__)
@@ -2494,7 +2779,9 @@ async def image_preview(
         ),
     }
     media_type = "image/jpeg" if path.suffix == ".jpg" else "image/png"
-    return FileResponse(path, media_type=media_type, headers=headers)
+    return serving.file_response(
+        request, path, project_id, media_type=media_type, headers=headers
+    )
 
 
 async def _settle_pdf(
@@ -2524,7 +2811,7 @@ async def _settle_pdf(
 
 
 async def _render_pdf(
-    request: Request, uid: str, blob_id: str, max_dim: int, cap: int
+    request: Request, uid: str, blob_id: str, max_dim: int, cap: int, project_id: str
 ) -> dict[str, int]:
     """The first ``cap`` pages into the cache — fewer when they pass
     ``PREVIEW_SET_MAX_BYTES`` — under the person's decode gate, then the
@@ -2541,6 +2828,7 @@ async def _render_pdf(
                 max_dim=max_dim,
                 max_pages=cap,
                 max_bytes=filestore.PREVIEW_SET_MAX_BYTES,
+                project_id=filestore.sealing(project_id),
             )
             written = await asyncio.to_thread(
                 filestore.install_pdf_set, data_dir, blob_id, max_dim, cap, scratch, rendered, total
@@ -2598,7 +2886,10 @@ async def pdf_pages(
             meta = await gates.shared(
                 state,
                 ("pdf", blob_id, max_dim, cap),
-                functools.partial(_render_pdf, request, identity.uid, blob_id, max_dim, cap),
+                functools.partial(
+                    _render_pdf, request, identity.uid, blob_id, max_dim, cap, project_id
+                ),
+                projects=[project_id],
             )
         except pdf.PdfRefused:
             raise _no_preview("stored") from None
@@ -2620,7 +2911,7 @@ async def pdf_page(
     request: Request,
     identity: CurrentUser,
     db: DbConnection,
-) -> FileResponse:
+) -> Response:
     """One rendered page (1-based), inline; 404 when out of range or not
     rendered at the page cap in force (``…/pages`` renders)."""
     entry, version = await _file_version(project_id, file_id, version_id, identity, db)
@@ -2645,4 +2936,6 @@ async def pdf_page(
         ),
     }
     media_type = "image/jpeg" if path.suffix == ".jpg" else "image/png"
-    return FileResponse(path, media_type=media_type, headers=headers)
+    return serving.file_response(
+        request, path, project_id, media_type=media_type, headers=headers
+    )

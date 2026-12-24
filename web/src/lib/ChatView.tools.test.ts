@@ -154,6 +154,7 @@ vi.mock("./toggles", async (importOriginal) => {
     writeScopedItem: async (base: string, value: string | null) => {
       if (value === null) delete scoped.values[base];
       else scoped.values[base] = value;
+      return true;
     },
   };
 });
@@ -1143,10 +1144,15 @@ describe("landing", () => {
     await until(() => document.querySelector(".live-turn .reasoning .head") !== null, "the live strip");
     document.querySelector<HTMLButtonElement>(".live-turn .reasoning .head")!.focus();
     expect(document.activeElement?.closest(".live-turn")).not.toBeNull();
+    const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
     for (const item of g) item.release();
     await until(() => foldButton() !== null, "the landed fold");
     await until(() => document.activeElement === foldButton(), "focus on the fold's button");
     expect(foldButton()!.getAttribute("aria-expanded")).toBe("true");
+    // The reader may be scrolled away from the fold: moving focus must not scroll to it.
+    const calls = focusSpy.mock.calls.filter((_, i) => focusSpy.mock.contexts[i] === foldButton());
+    expect(calls).toEqual([[{ preventScroll: true }]]);
+    focusSpy.mockRestore();
   });
 });
 
@@ -2188,7 +2194,8 @@ describe("the files a reply changed, in the transcript", () => {
     expect(foldButton()!.getAttribute("aria-expanded")).toBe("false");
     expect(foldButton()!.textContent?.replace(/\s+/g, " ").trim()).toBe("▸ 2 steps · changed 1 file, created 1 · read 1 file");
     const callout = document.querySelector(".changed-files")!;
-    expect(callout.previousElementSibling?.classList.contains("user-msg")).toBe(true);
+    expect(callout.previousElementSibling?.classList.contains("user-tools")).toBe(true);
+    expect(callout.previousElementSibling?.previousElementSibling?.classList.contains("user-msg")).toBe(true);
     expect(callout.nextElementSibling).toBe(document.querySelector(".tool-fold"));
     expect(callout.closest(".assistant-msg, .tool-fold")).toBeNull();
     expect(drawnOrder().filter((kind) => kind !== "day")).toEqual(["user", "fold", "answer"]);
@@ -2899,5 +2906,23 @@ describe("a reply kept at its file change limit", () => {
     expect(changedLines()).toEqual(LINES);
     held.release();
     await until(() => indicator() === null, "done");
+  });
+});
+
+describe("M15: Plain in a fold", () => {
+  it("a step's text is shown exactly as stored; formatted again on switching back", async () => {
+    const turn = storedTurn();
+    turn[1] = { ...turn[1], content: "Looking at **your** notes." };
+    state.details = [detail({ messages: turn })];
+    mountView();
+    await until(() => foldButton() !== null, "the fold");
+    foldButton()!.click();
+    await until(() => document.querySelector(".fold-step .step-text strong") !== null, "the formatted step");
+    document.querySelector<HTMLButtonElement>(".chat-head .format-toggle")!.click();
+    await until(() => document.querySelector(".fold-step .step-text .plain-view") !== null, "the plain step");
+    expect(document.querySelector(".fold-step .step-text .plain-view")?.textContent).toBe("Looking at **your** notes.");
+    expect(document.querySelector(".fold-step .step-text strong")).toBeNull();
+    document.querySelector<HTMLButtonElement>(".chat-head .format-toggle")!.click();
+    await until(() => document.querySelector(".fold-step .step-text strong") !== null, "formatted again");
   });
 });

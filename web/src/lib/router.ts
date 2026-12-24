@@ -6,6 +6,7 @@
  *   /                        new chat
  *   /c/<id>                  conversation (Simple or in a project)
  *   /p                       Project Mode's home: the projects
+ *   /p/new                   new project (no project id is "new": ids are hex)
  *   /p/<id>                  project page: its files and chats
  *   /p/<id>/files/<fid>      … with that file open in the viewer
  *   /p/<id>/new              new chat in the project
@@ -31,12 +32,22 @@ export type Route =
   | { kind: "new" }
   | { kind: "chat"; id: string }
   | { kind: "projects" }
+  | { kind: "projects-new" }
   | { kind: "project"; id: string; file?: string }
   | { kind: "project-new"; id: string }
   | { kind: "settings" }
   | { kind: "admin" }
   | { kind: "admin-disk" }
   | { kind: "admin-endpoint"; id: string; panel?: AdminPanel };
+
+/* A one-shot ask of a project page, with no URL of its own: show this tab
+ * (and, for `waiting`, its Waiting list). `seq` tells one from the next. */
+export interface PageRequest {
+  projectId: string;
+  tab: "files" | "chats";
+  waiting: boolean;
+  seq: number;
+}
 
 /* Which long-running panel the endpoint page shows. */
 export interface AdminPanel {
@@ -70,6 +81,7 @@ export function parse(path: string): Route | null {
     case 2:
       if (decoded[0] === "admin" && decoded[1] === "disk") return { kind: "admin-disk" };
       if (decoded[0] === "c") return { kind: "chat", id: decoded[1] };
+      if (decoded[0] === "p" && decoded[1] === "new") return { kind: "projects-new" };
       if (decoded[0] === "p") return { kind: "project", id: decoded[1] };
       return null;
     case 3:
@@ -111,6 +123,8 @@ export function build(route: Route): string {
       return `/c/${encodeURIComponent(route.id)}`;
     case "projects":
       return "/p";
+    case "projects-new":
+      return "/p/new";
     case "project": {
       const base = `/p/${encodeURIComponent(route.id)}`;
       return route.file === undefined ? base : `${base}/files/${encodeURIComponent(route.file)}`;

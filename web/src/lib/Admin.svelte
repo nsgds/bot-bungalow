@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PasswordInput from "./PasswordInput.svelte";
   import { onMount, untrack } from "svelte";
   import {
     api,
@@ -41,6 +42,7 @@
   } = $props();
 
   let modes = $state<Modes | null>(null);
+  const projectOff = $derived(modes?.project === false);
   let modesLoadError = $state<string | null>(null);
   let modesSaving = $state(false);
   let modesOutcome = $state<string | null>(null);
@@ -128,7 +130,7 @@
       section: "files",
       label: "Keep free on the data disk",
       unit: "MB",
-      hint: "Uploads and new previews stop when the disk would drop below this, counting what uploads in progress still have to write. Chats keep working.",
+      hint: "Uploads and new previews stop when the disk would drop below this, counting what uploads in progress still have to write. Chats keep working. The default is 20 GB, or a tenth of a smaller disk.",
     },
     {
       key: "max_tool_steps",
@@ -260,7 +262,7 @@
     if (
       !wanted &&
       !confirm(
-        "Turn Project Mode off? Nobody will be able to open their projects until it's back on. Nothing is deleted. A reply that is reading project files is stopped and its message returned to the chat.",
+        "Turn Project Mode off? Nobody will be able to open their projects until it's back on. Nothing is deleted. A reply that is reading project files is stopped and its message returned to the chat. Automatic replies stop, and wait for Resume when it's back on.",
       )
     ) {
       input.checked = saved.project;
@@ -546,6 +548,23 @@
           </p>
         </div>
       {/if}
+      {#if limits?.disk_full === true}
+        <div class="integrity" role="alert">
+          <p>
+            <strong>The server's disk is full.</strong> Chats can be read, but nothing can be saved. Free some space:
+            the app goes on by itself.
+          </p>
+        </div>
+      {/if}
+      {#if limits?.outside_volume === true}
+        <div class="integrity" role="alert">
+          <p>
+            <strong>Your data isn't on a volume.</strong> Everything in Bungalow is deleted when its container
+            is recreated, which an upgrade does. Copy the data out before upgrading: see "Upgrading from 0.2.2" in
+            the README.
+          </p>
+        </div>
+      {/if}
       <section class="modes">
         <div class="section-head">
           <h2>Modes</h2>
@@ -613,7 +632,13 @@
             {#if formErrors.base_url}<p class="field-error">{formErrors.base_url}</p>{/if}
             <label>
               API key (optional)
-              <input name="api_key" type="password" bind:value={form.api_key} autocomplete="off" />
+              <PasswordInput
+                name="api_key"
+                label="API key"
+                placeholder=""
+                bind:value={form.api_key}
+                autocomplete="off"
+              />
             </label>
             <label>
               Output cap parameter
@@ -732,7 +757,11 @@
               >.
             </p>
           {/if}
-          {@render limitForm("files", limits)}
+          {#if projectOff}
+            <p class="hint mode-off">Project Mode is off; these limits apply when it is on.</p>
+          {:else}
+            {@render limitForm("files", limits)}
+          {/if}
         {/if}
       </section>
 
@@ -740,6 +769,9 @@
         <div class="section-head">
           <h2>Project chats</h2>
         </div>
+        {#if projectOff}
+          <p class="hint mode-off">Project Mode is off; these limits apply when it is on.</p>
+        {:else}
         <p class="hint">
           A step is one model request that reads or changes the project's files or messages its other
           chats; a reply takes the steps it needs, then answers. The environment sets the defaults; a value saved here applies
@@ -751,6 +783,7 @@
           <p class="hint">Loading…</p>
         {:else if fieldsOf("chats").length > 0}
           {@render limitForm("chats", limits)}
+        {/if}
         {/if}
       </section>
 

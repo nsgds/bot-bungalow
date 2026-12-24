@@ -369,6 +369,11 @@ async def test_giving_up_a_rerun_leaves_an_answer_that_arrived_since_to_start_th
     fake_openai.route(ANSWERED, ["Thanks for the hand answer."])
     asked = await ask(client, fake_openai, planner, "#2", "Fine?")
     await running_in(critic)
+
+    async def critic_asked() -> bool:
+        return any(ASKED in last_user(b) for b in bodies(fake_openai))
+
+    await _until(critic_asked)
     assert (await stop(client, critic)).status_code == 200
     first.set()
 

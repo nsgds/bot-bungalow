@@ -43,7 +43,7 @@ from typing import Any
 
 import aiosqlite
 
-from bungalow import attachments, copies, filestore, gates, mail, pdf, upstream
+from bungalow import attachments, blobcrypt, copies, filestore, gates, mail, pdf, upstream
 from bungalow.log import logger
 from bungalow.upstream import StepCall, clean_model_text
 
@@ -552,6 +552,11 @@ def pictures_offered(
     )
 
 
+def in_tool_project(conversation: Mapping[str, Any]) -> bool:
+    """A project chat: the file tools work in plain and encrypted projects."""
+    return _field(conversation, "project_id") is not None
+
+
 def writes_offered(
     conversation: Mapping[str, Any], settings_row: Mapping[str, Any] | None, *, usage: bool
 ) -> bool:
@@ -559,11 +564,7 @@ def writes_offered(
     has ``tools``, on an endpoint whose ``send_include_usage`` is on
     (``usage``) — without usage a cut-off call can't be seen, and a cut
     write would land."""
-    return (
-        _field(conversation, "project_id") is not None
-        and bool(_field(settings_row, "tools"))
-        and usage
-    )
+    return in_tool_project(conversation) and bool(_field(settings_row, "tools")) and usage
 
 
 def offered(
@@ -574,7 +575,7 @@ def offered(
     ``pictures_offered``, and the write and message tools when
     ``writes_offered`` (the endpoint's ``send_include_usage``, ``usage``) —
     ; None otherwise — a Simple chat never, whatever the row says."""
-    if _field(conversation, "project_id") is None or not _field(settings_row, "tools"):
+    if not in_tool_project(conversation) or not _field(settings_row, "tools"):
         return None
     return definitions(
         pictures=pictures_offered(conversation, settings_row),
@@ -1316,7 +1317,7 @@ async def _in_pool(fn: Callable[..., Any], *args: Any, deadline_s: float, **kwar
         return fn(*args, deadline=time.monotonic() + deadline_s, cancel=cancel, **kwargs)
 
     try:
-        return await asyncio.get_running_loop().run_in_executor(gates.TOOL_POOL, work)
+        return await gates.in_pool(gates.TOOL_POOL, work)
     finally:
         cancel.set()
 
@@ -1780,10 +1781,11 @@ async def _read_file(
             max_chars=window_chars,
             max_tokens=window_tokens,
             deadline_s=READ_DEADLINE_S,
+            project_id=ctx.project_id,
         )
     except FileNotFoundError:
         return _gone(path)
-    except (UnicodeDecodeError, KeyError):
+    except (UnicodeDecodeError, KeyError, blobcrypt.DamagedFile):
         return _error(
             "damaged",
             f"{path} couldn't be read as text (its stored copy is damaged).",
@@ -2109,7 +2111,7 @@ async def _view_image(
         if not _room_for_copies(ctx, copies.COPY_IMAGE_EXTRA):
             return _low_disk(path)
         try:
-            copy, _ = await copies.ensure_image(ctx.app, ctx.uid, blob_id, dim)
+            copy, _ = await copies.ensure_image(ctx.app, ctx.uid, blob_id, dim, ctx.project_id)
         except FileNotFoundError:
             return _gone(path, "view")
         except Exception as exc:  # noqa: BLE001 — any decoder failure is "couldn't show"
@@ -2203,7 +2205,13 @@ async def _view_pdf(
             return _low_disk(path)
         try:
             counted = await copies.ensure_pages(
-                ctx.app, ctx.uid, blob_id, dim, missing, budget_pages=VIEW_MAX_PAGES
+                ctx.app,
+                ctx.uid,
+                blob_id,
+                dim,
+                missing,
+                budget_pages=VIEW_MAX_PAGES,
+                project_id=ctx.project_id,
             )
         except FileNotFoundError:
             return _gone(path, "view")
@@ -2214,7 +2222,7 @@ async def _view_pdf(
             return _view_error(
                 "unreadable", f"{path} couldn't be shown ({what}).", path, "unreadable"
             )
-        except (pdf.PdfWorkerFailed, OSError) as exc:
+        except (pdf.PdfWorkerFailed, OSError, blobcrypt.DamagedFile) as exc:
             logger.info("view_file pages not made (%s)", type(exc).__name__)
             return _view_error(
                 "render",
@@ -2395,6 +2403,7 @@ async def _search_files(
         ctx.data_dir,
         files,
         query,
+        ctx.project_id,
         max_bytes=SEARCH_MAX_BYTES,
         max_matches=SEARCH_MAX_MATCHES,
         per_file=SEARCH_MATCHES_PER_FILE,
@@ -2408,13 +2417,17 @@ async def _search_files(
 
 
 def _search_blobs(
-    data_dir: Path, files: Sequence[tuple[str, str, str]], query: str, **kwargs: Any
+    data_dir: Path,
+    files: Sequence[tuple[str, str, str]],
+    query: str,
+    project_id: str | None,
+    **kwargs: Any,
 ) -> filestore.SearchResult:
     """``search_text`` over ``(path, blob id, encoding)``, the blob paths
     resolved here on the worker: each is a filesystem walk, and a project
     holds thousands of files."""
     sources = [
-        filestore.SearchSource(path, filestore.blob_path(data_dir, blob_id), encoding)
+        filestore.SearchSource(path, filestore.blob_path(data_dir, blob_id), encoding, project_id)
         for path, blob_id, encoding in files
     ]
     return filestore.search_text(sources, query, **kwargs)
@@ -2507,6 +2520,11 @@ _KIND_OF = {"pdf": "a PDF", "image": "an image"}
 _NOT_FOUND_TAIL = " Folders are created for you only by write_file and append_file."
 
 
+def _damaged_base(tool: str, path: str) -> ToolResult:
+    text = f"{path} couldn't be read as text (its stored copy is damaged)."
+    return _write_error("damaged", text, tool, path, "damaged")
+
+
 def _write_error(code: str, text: str, tool: str, path: str, reason: str) -> ToolResult:
     target = f" {_shown(path)}" if path else ""
     return _error(code, text, f"Couldn't {_VERB[tool]}{target}: {reason}")
@@ -2562,11 +2580,16 @@ def new_folders(written: Written) -> list[str]:
 
 
 def _read_prefix(
-    path: Path, limit: int, *, deadline: float, cancel: threading.Event
+    path: Path,
+    limit: int,
+    *,
+    deadline: float,
+    cancel: threading.Event,
+    project_id: str | None = None,
 ) -> bytes | None:
     """The first ``limit`` bytes of a blob; None once ``cancel`` is set or
     ``deadline`` has passed."""
-    with path.open("rb") as handle:
+    with filestore.open_blob(path, project_id) as handle:
         data = handle.read(limit)
     if cancel.is_set() or time.monotonic() > deadline:
         return None
@@ -2858,9 +2881,13 @@ async def _write(
         blob = filestore.blob_path(ctx.data_dir, latest["blob_id"])
         want = size if tool != WRITE_FILE else min(size, filestore.HEAD_BYTES)
         try:
-            base = await _in_pool(_read_prefix, blob, want, deadline_s=WRITE_DEADLINE_S)
+            base = await _in_pool(
+                _read_prefix, blob, want, deadline_s=WRITE_DEADLINE_S, project_id=ctx.project_id
+            )
         except FileNotFoundError:
             return commit_refusal("gone", _stub(tool, path, target))
+        except blobcrypt.DamagedFile:
+            return _damaged_base(tool, path)
         if base is None:
             return _timed_out(tool, path)
     # Decoded, changed, encoded and hashed on the pool: a megabyte's edit
@@ -2872,14 +2899,8 @@ async def _write(
         made = await _in_pool(
             _make, tool, arguments, base, encoding, whole_base, deadline_s=WRITE_DEADLINE_S
         )
-    except (UnicodeDecodeError, KeyError):
-        return _write_error(
-            "damaged",
-            f"{path} couldn't be read as text (its stored copy is damaged).",
-            tool,
-            path,
-            "damaged",
-        )
+    except (UnicodeDecodeError, KeyError, blobcrypt.DamagedFile):
+        return _damaged_base(tool, path)
     if made is None:
         return _timed_out(tool, path)
     if isinstance(made, filestore.EditMiss):
@@ -2900,7 +2921,9 @@ async def _write(
     same = made.same
     if base is not None and not whole_base and len(data) == size and blob is not None:
         try:
-            whole = await _in_pool(_read_prefix, blob, size, deadline_s=WRITE_DEADLINE_S)
+            whole = await _in_pool(
+                _read_prefix, blob, size, deadline_s=WRITE_DEADLINE_S, project_id=ctx.project_id
+            )
         except FileNotFoundError:
             return commit_refusal("gone", _stub(tool, path, target))
         if whole is None:
@@ -2970,7 +2993,12 @@ async def _write(
     if live is not None:
         live.add(blob_id)
     placed = await _in_pool(
-        filestore.write_text_blob, ctx.data_dir, blob_id, data, deadline_s=WRITE_DEADLINE_S
+        filestore.write_text_blob,
+        ctx.data_dir,
+        blob_id,
+        data,
+        deadline_s=WRITE_DEADLINE_S,
+        project_id=ctx.project_id,
     )
     if not placed:
         return _timed_out(tool, path)
@@ -3136,7 +3164,7 @@ _LIST_CHATS_SQL = (
     "SELECT c.id, c.project_number, c.title, c.model, c.system_prompt_name, ms.display_name,"
     " ms.tools, ms.enabled, e.send_include_usage FROM conversations c"
     " LEFT JOIN model_settings ms ON ms.endpoint_id = c.endpoint_id AND ms.model = c.model"
-    " LEFT JOIN endpoints e ON e.id = c.endpoint_id"
+    " LEFT JOIN endpoints e ON e.id = c.endpoint_id AND e.removed_at IS NULL"
     " WHERE c.project_id = ? AND c.user_uid = ? ORDER BY c.project_number"
 )
 

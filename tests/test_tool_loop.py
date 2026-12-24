@@ -26,7 +26,7 @@ from test_files_upload import execute, new_project, query
 from test_project_attach import JSON, chat, folder, upload
 
 from bungalow import compaction, filestore, sendgate, toolloop, tools, turnrun, upstream
-from bungalow.streamhub import hub
+from bungalow.streamhub import Generation, hub
 
 ALICE = as_user("alice") | JSON
 PLAN = "".join(f"plan line {n}\n" for n in range(1, 41))
@@ -691,7 +691,6 @@ async def test_a_cut_call_never_runs_and_ends_the_turn(
         call("read_file", {"path": "notes/plan.md"}, call_id="k1"),
         finish_reason=finish,
         completion_tokens=completion,
-        done_frame=finish is not None,
     )
     response = await send(client, conversation_id, "cut")
     assert response.status_code == 422, response.text
@@ -1073,7 +1072,10 @@ async def test_a_failure_at_step_three_takes_the_turn_and_frees_the_uploads(
 
 
 async def test_a_reattach_mid_turn_replays_the_steps_once_and_the_detail_leaves_them(
-    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    fake_openai: FakeOpenAI,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, conversation_id = await project_chat(app, client)
     answer(fake_openai, "first answer")
@@ -1094,8 +1096,16 @@ async def test_a_reattach_mid_turn_replays_the_steps_once_and_the_detail_leaves_
         response = await client.get(f"/api/conversations/{conversation_id}/stream", headers=ALICE)
         return sse(response)
 
+    attached: list[int] = []
+    subscribe = Generation.subscribe
+
+    def counted(self: Generation, start: int = 0) -> Any:
+        attached.append(start)
+        return subscribe(self, start)
+
+    monkeypatch.setattr(Generation, "subscribe", counted)
     replay = asyncio.create_task(reattach())
-    await asyncio.sleep(0.05)
+    await wait_until(lambda: bool(attached))
     gate.set()
     live = sse(await task)
     assert await replay == live
@@ -1475,7 +1485,7 @@ async def test_the_summarization_request_flattens_tool_turns_and_asks_to_keep_wh
     fake_openai.script("the summary")
     await compact(client, conversation_id)
     request = bodies(fake_openai)[-1]
-    assert request["stream"] is False
+    assert request["stream"] is True
     assert "tools" not in request
     roles = [m["role"] for m in request["messages"]]
     assert roles == ["user", "assistant", "user"]

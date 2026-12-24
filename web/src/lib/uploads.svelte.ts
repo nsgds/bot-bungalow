@@ -839,6 +839,26 @@ export function cancelProject(projectId: string): void {
   touch();
 }
 
+/* How many uploads each project's last lock dropped; gone once it is open. */
+export const droppedAtLock = $state<Record<string, number>>({});
+
+/* The project locked: what was still to go is dropped, files, names and
+ * all. One whose bytes the server has is left to its answer. */
+export function dropAtLock(projectId: string): void {
+  const dropped = items.filter(
+    (item) => item.projectId === projectId && PENDING.has(item.state) && item.state !== "finishing",
+  ).length;
+  cancelProject(projectId);
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].projectId === projectId && items[i].state !== "finishing") items.splice(i, 1);
+  }
+  for (let i = batches.length - 1; i >= 0; i--) {
+    if (batches[i].projectId === projectId && itemsOf(batches[i].id).length === 0) batches.splice(i, 1);
+  }
+  if (dropped > 0) droppedAtLock[projectId] = (droppedAtLock[projectId] ?? 0) + dropped;
+  touch();
+}
+
 export function retry(key: string): void {
   const item = items.find((row) => row.key === key);
   if (item === undefined || item.kind !== "file") return;

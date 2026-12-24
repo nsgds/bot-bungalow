@@ -150,11 +150,13 @@ out of scope.
 import asyncio
 import contextlib
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Coroutine
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from bungalow import keyring
 from bungalow.log import logger
 
 # Bound on how long wind_down/drain wait for a cancelled (or settling) task:
@@ -170,11 +172,26 @@ USER = "user"
 AUTO = "auto"
 ORIGINS = frozenset({USER, AUTO})
 CANCEL_REASONS = frozenset(
-    {"stop", "preempted", "project_stop", "drain", "delete", "request_withdrawn", "mode_off"}
+    {
+        "stop",
+        "preempted",
+        "project_stop",
+        "drain",
+        "delete",
+        "request_withdrawn",
+        "mode_off",
+        "key",
+    }
 )
 # An automatic generation reaped before its first step (nothing written):
 # its terminal's ``outcome`` by cancel reason; any other puts it back.
-_REAPED = {"stop": "gave_up", "project_stop": "gave_up", "drain": "paused", "mode_off": "paused"}
+_REAPED = {
+    "stop": "gave_up",
+    "project_stop": "gave_up",
+    "drain": "paused",
+    "mode_off": "paused",
+    "key": "paused",
+}
 
 Listener = Callable[["Generation"], None]
 
@@ -345,13 +362,14 @@ class Generation:
             self.done = True
             self._cond.notify_all()
 
-    async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
-        """Async-iterate every event: buffered ones first (late/reattaching
-        subscribers replay from the start), then live until ``finish``. Ends
-        after the last buffered event once done — subscribing to a finished
-        generation yields the full history and returns. Cancelling a
-        subscriber never affects the generation."""
-        index = 0
+    async def subscribe(self, start: int = 0) -> AsyncIterator[dict[str, Any]]:
+        """Async-iterate every event from index ``start``: buffered ones first
+        (late/reattaching subscribers replay from the start, or resume after
+        what they already applied), then live until ``finish``. Ends after the
+        last buffered event once done — subscribing to a finished generation
+        yields the rest of its history and returns. Cancelling a subscriber
+        never affects the generation."""
+        index = start
         while True:
             async with self._cond:
                 while index >= len(self.events) and not self.done:
@@ -363,6 +381,11 @@ class Generation:
                 yield event
             if finished:
                 return
+
+
+# How many sends of one chat, and of how many chats, are remembered.
+SENDS_PER_CHAT = 32
+SEND_CHATS = 1000
 
 
 class StreamHub:
@@ -381,6 +404,7 @@ class StreamHub:
         # turns Undo has since removed, and its commit would wipe the draft
         # Undo returned. In-process, like the registry.
         self._epochs: dict[str, int] = {}
+        self._sends: OrderedDict[str, OrderedDict[str, str]] = OrderedDict()
         # Sends, compactions and automatic turns still in their pre-flight
         # (claim, probe, fit check) — before ``start``, so a cancel has no
         # generation to reach. A cancel sets their events; each checks its
@@ -433,11 +457,41 @@ class StreamHub:
                     type(exc).__name__,
                 )
 
+    # --- what became of each send ------------------------------------------
+
+    def send_state(self, conversation_id: str, send_id: str | None) -> str | None:
+        """What became of the send or Compact a client named ``send_id``:
+        ``running`` (its pre-flight included), ``landed``, or ``back`` (refused,
+        stopped or failed: nothing of it is in the chat). None when this
+        process never saw it, or saw it too long ago."""
+        if send_id is None:
+            return None
+        return self._sends.get(conversation_id, {}).get(send_id)
+
+    def _note_send(self, conversation_id: str, send_id: str | None, state: str) -> None:
+        if send_id is None:
+            return
+        sends = self._sends.setdefault(conversation_id, OrderedDict())
+        sends[send_id] = state
+        self._sends.move_to_end(conversation_id)
+        while len(sends) > SENDS_PER_CHAT:
+            sends.popitem(last=False)
+        while len(self._sends) > SEND_CHATS:
+            self._sends.popitem(last=False)
+
+    def _note_end(self, generation: Generation) -> None:
+        last = generation.events[-1] if generation.events else {}
+        landed = last.get("type") in ("done", "compacted") or bool(last.get("files_pending"))
+        self._note_send(
+            generation.conversation_id, generation.send_id, "landed" if landed else "back"
+        )
+
     def begin_preflight(
         self, conversation_id: str, *, automatic: bool = False, send_id: str | None = None
     ) -> Preflight:
         stop = Preflight(automatic=automatic, send_id=send_id)
         self._preflights.setdefault(conversation_id, set()).add(stop)
+        self._note_send(conversation_id, send_id, "running")
         return stop
 
     def begin_user_preflight(
@@ -454,6 +508,9 @@ class StreamHub:
     def end_preflight(self, conversation_id: str, stop: Preflight) -> None:
         waiting = self._preflights.get(conversation_id)
         if waiting is not None:
+            if stop in waiting:
+                # ``start``, which follows in the same step, says otherwise.
+                self._note_send(conversation_id, stop.send_id, "back")
             waiting.discard(stop)
             if not waiting:
                 del self._preflights[conversation_id]
@@ -549,9 +606,10 @@ class StreamHub:
             send_id=send_id,
         )
         generation._hub = self
+        self._note_send(conversation_id, send_id, "running")
         self._active[conversation_id] = generation
         coro = coro_factory(generation)
-        task = asyncio.create_task(self._run(generation, coro))
+        task = keyring.spawn(self._run(generation, coro), [project_id])
         generation._task = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -567,6 +625,7 @@ class StreamHub:
         if generation.done or self._active.get(generation.conversation_id) is not generation:
             return
         coro.close()
+        self._note_end(generation)
         del self._active[generation.conversation_id]
         self._fire("idle", generation)
         terminal: dict[str, Any] = {"type": "cancelled"}
@@ -789,6 +848,7 @@ class StreamHub:
             # shield the notify so it completes even if THIS task is dying.
             # The finisher rides self._tasks so it cannot be GC'd mid-flight.
             if self._active.get(generation.conversation_id) is generation:
+                self._note_end(generation)
                 del self._active[generation.conversation_id]
                 self._fire("idle", generation)
             finisher = asyncio.ensure_future(generation.finish())

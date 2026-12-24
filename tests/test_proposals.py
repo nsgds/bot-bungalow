@@ -541,6 +541,31 @@ async def test_a_write_over_a_file_changed_since_asks_first(
     assert await text_of(app, "plan.md") == "new plan\n"
 
 
+async def test_a_hand_edit_since_the_proposal_is_a_change_since(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: RoutedFake
+) -> None:
+    project_id, _, researcher = await relayed_chat(app, client, fake_openai)
+    response = await propose(
+        client,
+        fake_openai,
+        researcher,
+        call("write_file", {"path": "plan.md", "content": "new plan\n"}, call_id="w"),
+    )
+    (row,) = tool_rows(response)
+    ((file_id,),) = await query(app, "SELECT id FROM project_entries WHERE name = 'plan.md'")
+    found = await client.get(f"/api/projects/{project_id}/files/{file_id}", headers=ALICE)
+    edited = await client.put(
+        f"/api/projects/{project_id}/files/{file_id}/text",
+        json={"text": "edited by hand\n", "base_version_id": found.json()["entry"]["latest"]["id"]},
+        headers=ALICE,
+    )
+    assert edited.status_code == 201, edited.text
+    got = (await get(client, researcher, row["id"])).json()
+    assert got["changed_since"] and got["can_apply"]
+    asked = await apply(client, researcher, row["id"])
+    assert (asked.status_code, asked.json()) == (409, {"detail": {"error": "changed_since"}})
+
+
 async def test_the_replys_own_applied_proposals_are_never_changes_since(
     app: FastAPI, client: httpx.AsyncClient, fake_openai: RoutedFake
 ) -> None:

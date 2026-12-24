@@ -27,6 +27,7 @@ limit's and the message limit's (each read by each send, at its
 pre-flight), and the two automatic ones' (the scheduler reads the cap at
 every wake)."""
 
+import shutil
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -74,7 +75,7 @@ BOUNDS: dict[str, tuple[str, int, int]] = {
     "project_quota_mb": ("project_quota_mb", 1, 10485760),
     # What stays free for the rest of the host after the uploads in flight
     # are reserved (filestore.disk_ok).
-    "min_free_disk_mb": ("min_free_disk_mb", 4096, 1048576),
+    "min_free_disk_mb": ("min_free_disk_mb", 512, 1048576),
     # Each step buffers its deltas for replay and re-reads the history, so
     # the ceiling stays low; a turn makes at most this many plus one requests.
     "max_tool_steps": ("max_tool_steps", 1, 50),
@@ -117,6 +118,8 @@ UPLOAD_READ_FACTOR = 2
 IDLE_BYTES = 100 * MIB
 DECODE_ENVELOPE_BYTES = 2 * 400 * MIB
 RENDER_ENVELOPE_BYTES = 2 * 160 * MIB
+# One password derivation at a time (bungalow.encryption), Argon2id's memory.
+KDF_ENVELOPE_BYTES = 256 * MIB
 # Below this the envelope does not fit: sends are starved, and the startup
 # warning says so.
 SEND_BUDGET_FLOOR_BYTES = 64 * MIB
@@ -132,6 +135,7 @@ def fixed_envelope(upload_mb: int) -> int:
         IDLE_BYTES
         + DECODE_ENVELOPE_BYTES
         + RENDER_ENVELOPE_BYTES
+        + KDF_ENVELOPE_BYTES
         + upload_mb * MIB * UPLOAD_READ_FACTOR * UPLOAD_CONCURRENCY
     )
 
@@ -162,8 +166,20 @@ def upload_mb_in_force(limit_bytes: int) -> int:
     return ceilings(limit_bytes)["max_upload_mb"]
 
 
+# With no floor set: 20 GB, or a tenth of a disk too small to spare that.
+FREE_DISK_DEFAULT_MB = 20480
+FREE_DISK_SHARE = 10
+
+
 def default_of(settings: Settings, key: str) -> int:
-    return int(getattr(settings, BOUNDS[key][0]))
+    value = getattr(settings, BOUNDS[key][0])
+    if value is None:  # min_free_disk_mb alone has no fixed default
+        try:
+            total = shutil.disk_usage(settings.data_dir).total // MIB
+        except OSError:
+            return FREE_DISK_DEFAULT_MB
+        return max(BOUNDS[key][1], min(FREE_DISK_DEFAULT_MB, total // FREE_DISK_SHARE))
+    return int(value)
 
 
 def ceilings(limit_bytes: int) -> dict[str, int]:

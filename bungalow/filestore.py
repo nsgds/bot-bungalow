@@ -37,6 +37,7 @@ import asyncio
 import bisect
 import codecs
 import contextlib
+import functools
 import hashlib
 import io
 import itertools
@@ -55,14 +56,14 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from uuid import uuid4
 
 import aiosqlite
 from fastapi import FastAPI
 from PIL import Image
 
-from bungalow import attachments, gates, upstream
+from bungalow import attachments, blobcrypt, codec, crypto, gates, keyring, upstream
 from bungalow.config import load_settings
 from bungalow.db import connect, db_path
 from bungalow.log import logger
@@ -84,6 +85,7 @@ BATCH_MAX = 500
 # Store uploads streaming at once, app-wide; one per person on top.
 STORE_UPLOAD_CONCURRENCY = 4
 UPLOAD_IDLE_TIMEOUT_S = 30.0
+UPLOAD_FLOOR_BPS = 2 * 1024
 # The stream is coalesced into writes of this size, or flushed this long
 # after the previous write — which also keeps a slow upload's .part mtime
 # fresh for the janitor.
@@ -147,10 +149,20 @@ READER_NOTES = frozenset(
         "binary",
     }
 )
-# A person's own: uploaded, replaced, restored. A model's tool: created,
-# written, edited, appended. Undo or Stop putting a file back: reverted.
+# A person's own: uploaded, replaced, restored, hand_edited. A model's tool:
+# created, written, edited, appended. Undo or Stop putting a file back: reverted.
 ACTIONS = frozenset(
-    {"uploaded", "replaced", "restored", "created", "written", "edited", "appended", "reverted"}
+    {
+        "uploaded",
+        "replaced",
+        "restored",
+        "hand_edited",
+        "created",
+        "written",
+        "edited",
+        "appended",
+        "reverted",
+    }
 )
 # text_encoding → the Python codec that reads the stored bytes back.
 TEXT_CODECS = {"utf-8": "utf-8", "utf-8-bom": "utf-8-sig", "utf-16": "utf-16", "utf-32": "utf-32"}
@@ -310,6 +322,37 @@ def has_surrogate(text: str) -> bool:
     return any("\ud800" <= ch <= "\udfff" for ch in text)
 
 
+# Unicode's stream-safe format (UAX #15) allows 30; real text has a handful.
+MARKS_MAX = 64
+
+
+@functools.cache
+def _long_marks() -> re.Pattern[str]:
+    marks = [cp for cp in range(0x300, sys.maxunicode + 1) if unicodedata.combining(chr(cp))]
+    spans: list[list[int]] = []
+    for cp in marks:
+        if spans and cp == spans[-1][1] + 1:
+            spans[-1][1] = cp
+        else:
+            spans.append([cp, cp])
+    inside = "".join(f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in spans)
+    return re.compile(f"[{inside}]{{{MARKS_MAX + 1}}}")
+
+
+def normal(text: str) -> str:
+    """``text`` in NFC, line by line as it is where a line holds more than
+    ``MARKS_MAX`` combining marks in a row: normalising sorts a run of them in
+    quadratic time, in one call nothing can interrupt, so a crafted megabyte
+    would hold every thread for minutes."""
+    long = _long_marks()
+    if long.search(text) is None:
+        return unicodedata.normalize("NFC", text)
+    return "\n".join(
+        line if long.search(line) else unicodedata.normalize("NFC", line)
+        for line in text.split("\n")
+    )
+
+
 def clean_name(raw: str) -> str:
     """The displayed name, or ``InvalidName``: NFC; controls, line and
     paragraph separators, bidi controls and U+FEFF dropped; trimmed; refused
@@ -323,6 +366,8 @@ def clean_name(raw: str) -> str:
         for ch in raw
         if unicodedata.category(ch) not in _DROP_CATEGORIES and ch not in _DROP_CHARS
     )
+    if len(kept) > 4 * NAME_MAX_CHARS:  # before the normalising, see ``normal``
+        raise InvalidName("too_long")
     name = unicodedata.normalize("NFC", kept).strip()
     if not name:
         raise InvalidName("empty")
@@ -378,6 +423,56 @@ def name_key(name: str) -> str:
     return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", visible).casefold())
 
 
+def stored_key(project_id: str | None, key: str) -> str:
+    """``name_key`` as the database holds it: the key itself for a plain
+    project, a keyed digest of it for an encrypted one (the unique index and
+    every lookup compare digests; the names stay sealed)."""
+    if not codec.is_encrypted(project_id):
+        return key
+    assert project_id is not None
+    return crypto.keyed_digest(keyring.key_for(project_id), "names", key.encode())
+
+
+def stored_digest(project_id: str | None, sha256: str) -> str:
+    """``file_blobs.sha256`` as stored: keyed for an encrypted project, so its
+    blobs dedup only among themselves and reveal nothing about the bytes."""
+    if not codec.is_encrypted(project_id):
+        return sha256
+    assert project_id is not None
+    return crypto.keyed_digest(keyring.key_for(project_id), "blob-id", sha256.encode())
+
+
+def row_key(project_id: str | None, row: Mapping[str, Any]) -> str:
+    """A row's plain ``name_key``, for sorting and comparing in Python."""
+    return name_key(row["name"]) if codec.is_encrypted(project_id) else row["name_key"]
+
+
+def plain_rows(project_id: str | None, rows: Sequence[Any]) -> Sequence[Any]:
+    """Entry rows with ``name_key`` as the plain key, for plans that compare
+    and sort keys in Python."""
+    if not codec.is_encrypted(project_id):
+        return rows
+    return [
+        {**{name: row[name] for name in row.keys()}, "name_key": name_key(row["name"])}  # noqa: SIM118 (a Row iterates values)
+        for row in rows
+    ]
+
+
+def open_blob(path: Path, project_id: str | None) -> IO[bytes]:
+    """A stored file's plaintext, sealed exactly when its project is encrypted."""
+    return blobcrypt.open_file(path, sealing(project_id))
+
+
+def sealing(project_id: str | None) -> str | None:
+    """The project an entry's files are sealed for: None for a plain one."""
+    return project_id if codec.is_encrypted(project_id) else None
+
+
+def name_clash(exc: sqlite3.IntegrityError) -> bool:
+    """A UNIQUE clash on a folder's names, not a trigger's refusal."""
+    return "UNIQUE" in str(exc) or "idx_entries_name" in str(exc)
+
+
 def keep_both_name(name: str, kind: str, taken: set[str]) -> str:
     """``stem (n)ext`` for the first n in 2…999 whose key is not in
     ``taken`` (the folder's keys). A file splits at its last dot past the
@@ -415,12 +510,18 @@ class StreamSink:
     running in its thread, so a descriptor is never closed, and its number
     reused, under a write."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, project_id: str | None = None) -> None:
         make_dirs(path.parent)
-        self._fd: int | None = os.open(
-            path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, FILE_MODE
+        self._sealed = (
+            blobcrypt.SealedWriter(path, project_id) if sealing(project_id) else None
+        )
+        self._fd: int | None = (
+            self._sealed.fileno()
+            if self._sealed is not None
+            else os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, FILE_MODE)
         )
         os.fchmod(self._fd, FILE_MODE)
+        self.project_id = project_id
         self._lock = threading.Lock()
         self._hash = hashlib.sha256()
         self.size = 0
@@ -444,9 +545,12 @@ class StreamSink:
     def write(self, data: bytes | bytearray) -> None:
         with self._lock:
             fd = self._open_fd()
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view) :]
+            if self._sealed is not None:
+                self._sealed.write(data)
+            else:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view) :]
             self._hash.update(data)
             self.size += len(data)
             self.unsynced += len(data)
@@ -458,8 +562,11 @@ class StreamSink:
         """Flush what is written and drop it from the page cache."""
         with self._lock:
             fd = self._open_fd()
-            os.fdatasync(fd)
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if self._sealed is not None:
+                self._sealed.sync()
+            else:
+                os.fdatasync(fd)
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
             self.unsynced = 0
 
     def close(self) -> None:
@@ -467,15 +574,21 @@ class StreamSink:
         with self._lock:
             fd = self._open_fd()
             self._finish_text()
-            os.fsync(fd)
-            os.close(fd)
+            if self._sealed is not None:
+                self._sealed.close()
+            else:
+                os.fsync(fd)
+                os.close(fd)
             self._fd = None
 
     def discard(self) -> None:
         with self._lock:
             if self._fd is not None:
                 with contextlib.suppress(OSError):
-                    os.close(self._fd)
+                    if self._sealed is not None:
+                        self._sealed.abandon()
+                    else:
+                        os.close(self._fd)
                 self._fd = None
 
     def _feed_text(self, data: bytes | bytearray) -> None:
@@ -590,9 +703,12 @@ def archive_format(head: bytes) -> str | None:
     return None
 
 
-def _image_header(path: Path) -> tuple[str, int, int] | None:
+def _image_header(path: Path, project_id: str | None = None) -> tuple[str, int, int] | None:
     try:
-        with Image.open(path, formats=attachments.IMAGE_FORMATS) as image:
+        with (
+            open_blob(path, project_id) as handle,
+            Image.open(handle, formats=attachments.IMAGE_FORMATS) as image,
+        ):
             name = "JPEG" if image.format == "MPO" else str(image.format)
             return name, image.width, image.height
     except Exception:  # noqa: BLE001 — any plugin failure means "not an image"
@@ -616,8 +732,8 @@ async def classify(
     magic = image_magic(head)
     if magic is not None and sink.size <= IMAGE_READER_MAX_BYTES:
         async with gates.decode_gate(app, uid):
-            header = await asyncio.get_running_loop().run_in_executor(
-                gates.TRANSCODE_POOL, _image_header, part
+            header = await gates.in_pool(
+                gates.TRANSCODE_POOL, _image_header, part, sink.project_id
             )
         if header is not None:
             fmt, width, height = header
@@ -810,11 +926,13 @@ async def choose_blob(
     size: int,
     quota: int,
     now: str,
+    project_id: str | None = None,
 ) -> tuple[str, bool]:
     """``(blob id, deduped)``: the person's existing blob of these bytes —
     healed from the new file when its own is gone, and never refused for the
     quota — or a new row for ``blob_id``, inserted only while the quota
     holds (``quota`` otherwise). The new file must be in place already."""
+    sha256 = stored_digest(project_id, sha256)
     async with conn.execute(
         "SELECT id FROM file_blobs WHERE owner_uid = ? AND sha256 = ?", (uid, sha256)
     ) as cursor:
@@ -853,7 +971,8 @@ async def insert_entry(
     when the folder has the name already, ``gone`` when the folder or
     project is no more, ``too_many_entries``."""
     entry_id = new_id()
-    placed = (parent_id, name) if created_turn_id is not None else (None, None)
+    sealed_name = codec.seal(project_id, name)
+    placed = (parent_id, sealed_name) if created_turn_id is not None else (None, None)
     try:
         cursor = await conn.execute(
             "INSERT INTO project_entries (id, project_id, owner_uid, parent_id, kind, name,"
@@ -867,8 +986,8 @@ async def insert_entry(
                 uid,
                 parent_id,
                 kind,
-                name,
-                key,
+                sealed_name,
+                stored_key(project_id, key),
                 now,
                 now,
                 created_turn_id,
@@ -882,6 +1001,8 @@ async def insert_entry(
     except sqlite3.IntegrityError as exc:
         if "FOREIGN KEY" in str(exc):
             raise StoreRefused("gone") from None
+        if not name_clash(exc):
+            raise
         raise StoreRefused("name_taken") from None
     if cursor.rowcount == 0:
         raise StoreRefused("too_many_entries", scope=await entry_scope(conn, project_id))
@@ -1053,7 +1174,7 @@ async def make_folders(
         async with conn.execute(
             "SELECT id, kind FROM project_entries"
             " WHERE project_id = ? AND COALESCE(parent_id, '') = ? AND name_key = ?",
-            (project_id, at or "", key),
+            (project_id, at or "", stored_key(project_id, key)),
         ) as cursor:
             found = await cursor.fetchone()
         depth += 1
@@ -1177,7 +1298,13 @@ async def delete_entries(
 
 
 def write_text_blob(
-    data_dir: Path, blob_id: str, data: bytes, *, deadline: float, cancel: threading.Event
+    data_dir: Path,
+    blob_id: str,
+    data: bytes,
+    *,
+    deadline: float,
+    cancel: threading.Event,
+    project_id: str | None = None,
 ) -> bool:
     """A tool write's bytes, written once: ``incoming/<blob_id>.part``
     (created exclusively), fsynced, then — unless ``cancel`` is set or
@@ -1190,16 +1317,19 @@ def write_text_blob(
     tool pool."""
     part = part_path(data_dir, blob_id)
     make_dirs(part.parent)
-    fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, FILE_MODE)
     try:
-        try:
-            os.fchmod(fd, FILE_MODE)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view) :]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        if sealing(project_id):
+            blobcrypt.write_bytes(part, project_id, data)
+        else:
+            fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, FILE_MODE)
+            try:
+                os.fchmod(fd, FILE_MODE)
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view) :]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         if cancel.is_set() or time.monotonic() > deadline:
             part.unlink()
             return False
@@ -1648,11 +1778,15 @@ async def _where_made(
         " UNION ALL SELECT e.id, e.parent_id, e.name, e.created_turn_id, e.created_parent_id,"
         " e.created_name, up.depth + 1 FROM project_entries e JOIN up ON e.id = up.parent_id"
         " WHERE e.project_id = ? AND up.depth < ?)"
-        " SELECT 1 FROM up WHERE (depth = 0 OR made_by = ?)"
-        " AND NOT (made_parent IS parent_id AND made_name IS name) LIMIT 1",
+        " SELECT parent_id, name, made_parent, made_name FROM up WHERE (depth = 0 OR made_by = ?)",
         (entry_id, project_id, project_id, DEPTH_MAX, turn_id),
     ) as cursor:
-        return await cursor.fetchone() is None
+        rows = await cursor.fetchall()
+    # Compared here, not in SQL: an encrypted project's sealed names never compare equal.
+    return all(
+        row["made_parent"] == row["parent_id"] and row["made_name"] == row["name"]
+        for row in rows
+    )
 
 
 async def _drop_empty_folders(
@@ -2156,10 +2290,12 @@ async def project_summary(
 # .tmp- scratch name and renamed into place; synchronous, for a thread.
 
 
-def read_text_preview(path: Path, encoding: str | None) -> tuple[str, bool]:
+def read_text_preview(
+    path: Path, encoding: str | None, project_id: str | None = None
+) -> tuple[str, bool]:
     """The first ``TEXT_PREVIEW_MAX_BYTES`` decoded with the version's codec,
     cut on a character boundary: ``(text, truncated)``."""
-    with path.open("rb") as handle:
+    with open_blob(path, project_id) as handle:
         data = handle.read(TEXT_PREVIEW_MAX_BYTES + 1)
     decoder = codecs.getincrementaldecoder(TEXT_CODECS[encoding or "utf-8"])("strict")
     if len(data) > TEXT_PREVIEW_MAX_BYTES:
@@ -2167,19 +2303,19 @@ def read_text_preview(path: Path, encoding: str | None) -> tuple[str, bool]:
     return decoder.decode(data, final=True), False
 
 
-def read_text(path: Path, encoding: str | None) -> str:
+def read_text(path: Path, encoding: str | None, project_id: str | None = None) -> str:
     """The whole blob decoded with its version's codec, strictly (the
     codecs drop a BOM). ``KeyError`` for an encoding no reader writes,
     ``UnicodeDecodeError`` for bytes that don't decode. Synchronous."""
     codec = TEXT_CODECS[encoding or ""]
-    with path.open("rb") as handle:
+    with open_blob(path, project_id) as handle:
         return handle.read().decode(codec)
 
 
 TEXT_CHUNK_BYTES = 64 * 1024
 
 
-def iter_utf8(path: Path, encoding: str) -> Iterator[bytes]:
+def iter_utf8(path: Path, encoding: str, project_id: str | None = None) -> Iterator[bytes]:
     """The blob's text as UTF-8, chunk by chunk (never held whole): UTF-8
     as stored, UTF-8 with a BOM from past it, UTF-16 and UTF-32 decoded
     incrementally and re-encoded. ``KeyError`` for an unknown encoding,
@@ -2191,7 +2327,7 @@ def iter_utf8(path: Path, encoding: str) -> Iterator[bytes]:
     )
 
     def chunks() -> Iterator[bytes]:
-        with path.open("rb") as handle:
+        with open_blob(path, project_id) as handle:
             handle.seek(skip)
             while data := handle.read(TEXT_CHUNK_BYTES):
                 if decoder is None:
@@ -2293,7 +2429,7 @@ async def resolve_path(
         path += row["name"] + ("/" if row["kind"] == "folder" else "")
         parent = row["id"]
     entry = TreeEntry(
-        row["id"], row["parent_id"], row["kind"], row["name"], row["name_key"], path
+        row["id"], row["parent_id"], row["kind"], row["name"], row_key(project_id, row), path
     )
     if entry.kind == "folder" and want == "file":
         return Resolved("is_folder", entry=entry)
@@ -2343,7 +2479,8 @@ async def _path_rows(
 ) -> dict[tuple[str | None, str], Any]:
     """Every entry of the owner's project with one of ``keys``, by
     ``(parent_id, name_key)``: a path's walk in ONE statement."""
-    distinct = sorted(set(keys))
+    plain_of = {stored_key(project_id, key): key for key in set(keys)}
+    distinct = sorted(plain_of)
     placeholders = ",".join("?" * len(distinct))
     async with db.execute(
         "SELECT id, parent_id, kind, name, name_key FROM project_entries"
@@ -2351,7 +2488,7 @@ async def _path_rows(
         (project_id, uid, *distinct),
     ) as cursor:
         rows = await cursor.fetchall()
-    return {(row["parent_id"], row["name_key"]): row for row in rows}
+    return {(row["parent_id"], plain_of[row["name_key"]]): row for row in rows}
 
 
 @dataclass(frozen=True)
@@ -2416,7 +2553,8 @@ async def resolve_for_write(
     row = by_place.get((parent, keys[-1]))
     if row is not None and row["kind"] == "folder":
         name, where = row["name"], f"{path}{row['name']}/"
-        folder = TreeEntry(row["id"], row["parent_id"], "folder", name, row["name_key"], where)
+        key = row_key(project_id, row)
+        folder = TreeEntry(row["id"], row["parent_id"], "folder", name, key, where)
         return Resolved("is_folder", entry=folder)
     if folder_asked:
         return Resolved("is_folder")
@@ -2514,7 +2652,7 @@ async def project_tree(db: aiosqlite.Connection, project_id: str, uid: str) -> l
             row["parent_id"],
             row["kind"],
             row["name"],
-            row["name_key"],
+            row_key(project_id, row),
             path_of(row["id"]),
             _version_fields(row),
         )
@@ -2603,6 +2741,7 @@ def read_lines(
     max_tokens: int,
     deadline: float,
     cancel: threading.Event,
+    project_id: str | None = None,
 ) -> LineWindow:
     """Up to ``count`` lines of the blob from line ``first`` (the first line
     is 1), within ``max_chars`` characters and ``max_tokens`` tokens by
@@ -2616,7 +2755,7 @@ def read_lines(
     ``LINE_COUNT_TAIL_BYTES`` past it. ``deadline`` (``time.monotonic``) and
     ``cancel`` are checked per chunk: ``ReadStopped``. Synchronous, for the
     tool pool; ``FileNotFoundError`` for a blob gone."""
-    chunks = iter_utf8(path, encoding)
+    chunks = iter_utf8(path, encoding, project_id)
     scanned = 0
     line = 1
     ended_newline = True
@@ -2795,6 +2934,7 @@ class SearchSource:
     path: str
     blob: Path
     encoding: str
+    project_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2844,7 +2984,7 @@ def search_text(
     """Lines of ``sources`` containing ``needle``, literally and ignoring
     case: an ASCII phrase is found in the raw UTF-8 chunks lowered (ASCII
     bytes never occur inside a multibyte sequence), any other is compared
-    NFC-normalised and casefolded. One match per line, each a
+    NFC-normalised (``normal``) and casefolded. One match per line, each a
     ``context``-character snippet either side with ``…`` where cut; at most
     ``per_file`` per source and ``max_matches`` in all, over at most
     ``max_bytes`` read before ``deadline`` (``time.monotonic``). ``cancel``
@@ -2852,7 +2992,7 @@ def search_text(
     tool pool."""
     ascii_needle = needle.isascii()
     lowered = needle.lower().encode() if ascii_needle else b""
-    folded = unicodedata.normalize("NFC", needle).casefold()
+    folded = normal(needle).casefold()
     overlap = len(lowered) if ascii_needle else 4 * len(folded)
     matches: list[SearchMatch] = []
     scanned = searched = unreadable = with_matches = 0
@@ -2890,7 +3030,7 @@ def search_text(
                 position = low.find(lowered, end + 1) if end < len(block) else -1
             return
         text = block.decode("utf-8")
-        transformed = unicodedata.normalize("NFC", text).casefold()
+        transformed = normal(text).casefold()
         position = transformed.find(folded)
         if position == -1:
             return
@@ -2901,7 +3041,7 @@ def search_text(
             index += transformed.count("\n", counted_to, position)
             counted_to = position
             if first_line + index != skip_line:
-                line = unicodedata.normalize("NFC", originals[index])
+                line = normal(originals[index])
                 line = line.removesuffix("\r")
                 at = max(0, line.casefold().find(folded))
                 yield first_line + index, line, at
@@ -2939,7 +3079,7 @@ def search_text(
                     matches.append(SearchMatch(path, hit_line, snippet))
 
             try:
-                for chunk in iter_utf8(source.blob, source.encoding):
+                for chunk in iter_utf8(source.blob, source.encoding, source.project_id):
                     _check_stop(cancel, math.inf)
                     if time.monotonic() > deadline:
                         raise _SearchStop("deadline")
@@ -2964,7 +3104,7 @@ def search_text(
                 else:
                     if carry:
                         record(itertools.islice(find(carry, line_no, matched), 1))
-            except (OSError, KeyError, UnicodeDecodeError):
+            except (OSError, KeyError, UnicodeDecodeError, blobcrypt.DamagedFile):
                 unreadable += 1
                 continue
             searched += 1
@@ -2985,7 +3125,10 @@ def _touch(path: Path) -> None:
             os.utime(path)
 
 
-def _write_new(path: Path, data: bytes) -> None:
+def _write_new(path: Path, data: bytes, project_id: str | None = None) -> None:
+    if sealing(project_id):
+        blobcrypt.write_bytes(path, project_id, data)
+        return
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, FILE_MODE)
     try:
         os.fchmod(fd, FILE_MODE)
@@ -3021,18 +3164,23 @@ def image_rendition(data_dir: Path, blob_id: str, max_dim: int) -> Path | None:
     return None
 
 
-def write_image_rendition(data_dir: Path, blob_id: str, max_dim: int) -> Path:
+def write_image_rendition(
+    data_dir: Path, blob_id: str, max_dim: int, project_id: str | None = None
+) -> Path:
     """Decode the blob (a reader-``image`` version: at most
     ``IMAGE_READER_MAX_BYTES``) into its downscaled copy — the attachment
     upload's processing — and drop its copies at other sizes. Raises
     ``attachments.UnsupportedType`` / ``ImageTooLarge`` / ``OSError``; for
     the transcode pool."""
-    with Image.open(blob_path(data_dir, blob_id), formats=attachments.IMAGE_FORMATS) as image:
+    with (
+        open_blob(blob_path(data_dir, blob_id), project_id) as handle,
+        Image.open(handle, formats=attachments.IMAGE_FORMATS) as image,
+    ):
         processed = attachments.decode_image(image, max_dim=max_dim)
     scratch = _scratch(data_dir, blob_id)
     target = scratch.parent / f"image-{max_dim}.{processed.extension}"
     try:
-        _write_new(scratch, processed.data)
+        _write_new(scratch, processed.data, project_id)
         os.replace(scratch, target)
     except BaseException:
         _remove(scratch)

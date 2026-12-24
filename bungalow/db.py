@@ -11,6 +11,7 @@ from typing import Annotated
 import aiosqlite
 from fastapi import Depends, Request
 
+from bungalow import codec
 from bungalow.log import logger
 
 DB_FILENAME = "bungalow.db"
@@ -25,7 +26,7 @@ async def connect(path: Path) -> aiosqlite.Connection:
     """Open a connection with the invariants every query relies on:
     WAL journal, foreign keys enforced, rows addressable by column name."""
     db = await aiosqlite.connect(path)
-    db.row_factory = aiosqlite.Row
+    db.row_factory = codec.Row
     await db.execute("PRAGMA journal_mode=WAL")
     await db.execute("PRAGMA foreign_keys=ON")
     return db
@@ -165,8 +166,14 @@ async def _apply_migrations(path: Path, migrations_dir: Path) -> Integrity:
                     await db.execute(statement)
                 await db.execute(f"PRAGMA user_version = {number}")
                 await db.commit()
-            except BaseException:
+            except BaseException as exc:
                 await db.rollback()
+                logger.error(
+                    "migration %s failed (%s) and was undone: the database is still at schema %d",
+                    file.name,
+                    type(exc).__name__,
+                    number - 1,
+                )
                 raise
         # M8.11: a file stamped by a NEWER build is refused, not opened —
         # older code reading newer rows does the wrong thing silently (a

@@ -1,8 +1,10 @@
 <script lang="ts">
+  import PasswordInput from "./PasswordInput.svelte";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import {
     api,
     ApiError,
+    isOwnAnswer,
     type AdminEndpointDetail,
     type AdminModelEntry,
     type ContextProbeResult,
@@ -30,6 +32,8 @@
     modelCounts,
     noRuns,
     modelFormFrom,
+    outputCapHint,
+    endpointDeleteText,
     modelPayload,
     modelRowId,
     parseLevels,
@@ -296,18 +300,26 @@
     }
   }
 
+  /* The count may have grown since the page loaded; the list is cheap
+   * (no upstream call), the detail is not. */
+  async function currentChats(id: string, loaded: number): Promise<number> {
+    try {
+      const row = (await api.admin.endpoints.list()).find((entry) => entry.id === id);
+      return row?.chats ?? loaded;
+    } catch {
+      return loaded;
+    }
+  }
+
   async function deleteEndpoint() {
     if (detail === null) return;
-    if (!confirm(`Delete the endpoint "${detail.name}" and its model settings?`)) return;
+    if (!confirm(endpointDeleteText(detail.name, await currentChats(detail.id, detail.chats ?? 0)))) return;
     deleteError = null;
     try {
       await api.admin.endpoints.remove(endpointId);
       navigate(build({ kind: "admin" }));
     } catch (cause) {
-      deleteError =
-        cause instanceof ApiError && cause.status === 409
-          ? "Conversations still pin a model of this endpoint; it can be deleted once they are gone."
-          : describeApiError(cause, "Could not delete the endpoint");
+      deleteError = describeApiError(cause, "Could not delete the endpoint");
     }
   }
 
@@ -316,13 +328,20 @@
    * as pristine); a dirty form keeps its explicit Cancel. */
   let seededForm: ModelForm | null = null;
 
-  /* The row's Edit / Configure: a disclosure toggle on the open row — it
-   * closes a pristine form and does nothing to a dirty one (Cancel does
-   * that); any other row opens its form. `configure` itself never toggles
-   * (add-by-name and "Use proposal" want the form open, whatever state). */
+  /* The row's Edit / Configure: a disclosure toggle on the open row. A
+   * dirty open form is never closed or replaced by it: the form says so
+   * instead. `configure` itself never toggles (add-by-name and "Use
+   * proposal" want the form open, whatever state). */
+  let unsavedNotice = $state(false);
+
   function toggleEdit(row: AdminModelEntry) {
+    if (editingModel !== null && !formPristine()) {
+      unsavedNotice = true;
+      document.querySelector("form.model-form")?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
     if (editingModel === row.model) {
-      if (formPristine()) closeModelForm();
+      closeModelForm();
       return;
     }
     configure(row);
@@ -337,6 +356,7 @@
     modelErrors = {};
     modelError = null;
     probeArmed = false;
+    unsavedNotice = false;
   }
 
   function formPristine(): boolean {
@@ -344,6 +364,7 @@
   }
 
   function closeModelForm() {
+    unsavedNotice = false;
     editingModel = null;
     seededForm = null;
     modelError = null;
@@ -414,7 +435,7 @@
     if (detail === null) return;
     if (
       !confirm(
-        `Delete the settings row for ${row.model}? Users lose it until it is configured again.`,
+        `Delete settings for ${row.model}? It disappears from the model picker; chats on it become read-only.`,
       )
     ) {
       return;
@@ -792,6 +813,11 @@
       if (id !== endpointId || wizards[model]?.running === false) return;
       wizards[model] = landedWizard(id, model, run);
     } catch (cause) {
+      /* The request can end long before the run does: a laptop asleep, a
+       * proxy's own limit. Only the server knows; the poll follows it. */
+      if (!(cause instanceof ApiError) || ([502, 503, 504].includes(cause.status) && !isOwnAnswer(cause))) {
+        if (await stillRunning(id, model)) return;
+      }
       const state = wizards[model];
       if (id !== endpointId || state === undefined || !state.running) return;
       /* The shared in-flight slot answers 409 to whichever action asks
@@ -803,6 +829,28 @@
           : describeApiError(cause, "The wizard could not run"),
       );
     }
+  }
+
+  /* Asked until the server answers: whether the run goes on, or landed while
+   * its request was down. */
+  async function stillRunning(id: string, model: string): Promise<boolean> {
+    while (alive && id === endpointId && wizards[model]?.running === true) {
+      try {
+        const progress = await api.admin.wizardProgress(id, model);
+        const state = wizards[model];
+        if (state?.running !== true || id !== endpointId) return true;
+        if (progress.running) return true; // the poll beside it goes on
+        if (progress.run !== null && progress.run.ran_at !== state.previousRanAt) {
+          wizards[model] = landedWizard(id, model, progress.run);
+          return true;
+        }
+        return false;
+      } catch (cause) {
+        if (cause instanceof ApiError) return false;
+        await new Promise((resolve) => setTimeout(resolve, WIZARD_POLL_MS));
+      }
+    }
+    return true;
   }
 
   /* Follows one run until it lands: an immediate read (so the first step
@@ -1007,6 +1055,7 @@
   {@const pb = probeButton(model)}
   {@const refused = toolsRefused(lastRun(model))}
   {@const picturesFailed = picturesRefused(lastRun(model))}
+  {@const formRow = detail?.models.find((entry) => entry.model === model) ?? null}
   <form class="fields model-form" onsubmit={saveModel}>
     <h3>{model}</h3>
     <div class="context-row">
@@ -1142,12 +1191,13 @@
         inputmode="numeric"
         bind:value={modelForm.max_output_tokens}
         autocomplete="off"
-        placeholder="a quarter of the context length"
+        placeholder="default"
       />
     </label>
+    <p class="hint cap-default">{outputCapHint(modelForm.context_length)}</p>
     <p class="hint">
       The most a reply may run to, reasoning included, reserved out of the context on every
-      send. Blank means a quarter of the context length (at most 16,384); at most half of it.
+      send; at most half of it. Leave it blank to use the default.
     </p>
     {#if modelErrors.max_output_tokens}
       <p class="field-error">Max output tokens: {modelErrors.max_output_tokens}</p>
@@ -1255,11 +1305,17 @@
     </fieldset>
 
     {#if modelError}<p class="error" role="alert">{modelError}</p>{/if}
+    {#if unsavedNotice && !formPristine()}
+      <p class="error unsaved" role="alert">This form has unsaved changes. Save or Cancel them first.</p>
+    {/if}
     <div class="actions">
       <button class="primary" disabled={modelSaving}>
         {modelSaving ? "Saving…" : "Save model"}
       </button>
       <button type="button" class="secondary" onclick={closeModelForm}>Cancel</button>
+      {#if formRow?.settings}
+        <button type="button" class="danger delete-row" onclick={() => deleteRow(formRow)}>Delete row</button>
+      {/if}
     </div>
   </form>
 {/snippet}
@@ -1279,7 +1335,9 @@
         {#if detail.reachable}
           Reachable — {listedCount} {listedCount === 1 ? "model" : "models"} listed.
         {:else}
-          Unreachable — the live listing is unknown; configured models are kept.
+          {detail.key_unusable === true
+            ? "Its API key holds a character that can't be sent. Enter the key again."
+            : "Unreachable — the live listing is unknown; configured models are kept."}
         {/if}
         <button class="link" onclick={refresh} disabled={refreshing}>
           {refreshing ? "Checking…" : "Re-check"}
@@ -1301,16 +1359,18 @@
           {#if formErrors.base_url}<p class="field-error">{formErrors.base_url}</p>{/if}
           <label>
             API key
-            <input
-              name="api_key"
-              type="password"
-              autocomplete="off"
-              bind:value={form.api_key}
-              disabled={form.clear_api_key}
-              placeholder={detail.api_key === null
-                ? "none stored"
-                : `${detail.api_key} stored — leave empty to keep it`}
-            />
+            {#key endpointId}
+              <PasswordInput
+                name="api_key"
+                label="API key"
+                autocomplete="off"
+                bind:value={form.api_key}
+                disabled={form.clear_api_key}
+                placeholder={detail.api_key === null
+                  ? "none stored"
+                  : `${detail.api_key} stored — leave empty to keep it`}
+              />
+            {/key}
           </label>
           {#if detail.api_key !== null}
             <label class="check">
@@ -1355,14 +1415,16 @@
 
       <section>
         <h2>Models</h2>
-        <p class="hint">
-          What the endpoint lists now, merged with what has a settings row. Users see enabled rows
-          only; a row is removed by "Delete row" (or with the endpoint), not because the model
-          vanished from the listing. "Run wizard" measures a model's reasoning shape, replay
-          behaviour, vision and tool calls and proposes its settings; a row whose measured fields
-          match the last run is badged verified (the default level is a preference, outside the
-          comparison).
-        </p>
+        <details class="hint more-hint">
+          <summary>What the endpoint lists, merged with configured rows; users see enabled ones. <span class="more">More</span></summary>
+          <p>
+            A row is removed by "Delete row" in its form (or with the endpoint), not because the
+            model vanished from the listing. "Run wizard" measures a model's reasoning shape, replay
+            behaviour, vision and tool calls and proposes its settings; a row whose measured fields
+            match the last run is badged verified (the default level is a preference, outside the
+            comparison).
+          </p>
+        </details>
         {#if rowsError}<p class="error" role="alert">{rowsError}</p>{/if}
         {#if detail.models.length === 0}
           <p class="hint">Nothing listed and nothing configured.</p>
@@ -1371,11 +1433,7 @@
             <thead>
               <tr>
                 <th>Model</th>
-                <th>Status</th>
-                <th>Enabled</th>
                 <th>Context</th>
-                <th>Vision</th>
-                <th>Tools</th>
                 <th>Reasoning</th>
                 <th><span class="sr">Actions</span></th>
               </tr>
@@ -1385,23 +1443,29 @@
                 {@const verified = verifiedBadge(row.settings?.verified)}
                 {@const wb = wizardButton(row.model)}
                 <tr class="model" id={modelRowId(row.model)} class:editing={editingModel === row.model}>
-                  <td data-label="Model">
-                    <span class="id">{row.model}</span>
-                    {#if row.settings?.display_name}
-                      <span class="display">{row.settings.display_name}</span>
+                  <td data-label="Model" class="model-cell">
+                    {#if row.settings?.display_name && row.settings.display_name !== row.model}
+                      <span class="name">{row.settings.display_name}</span>
+                      <span class="id">{row.model}</span>
+                    {:else}
+                      <span class="id">{row.model}</span>
                     {/if}
-                  </td>
-                  <td data-label="Status">
-                    <span class="badge {row.status}" title={badgeFor(row.status).title}>
-                      {badgeFor(row.status).label}
+                    <span class="chips">
+                      {#if row.status !== "ok"}
+                        <span class="badge {row.status}" title={badgeFor(row.status).title}>
+                          {badgeFor(row.status).label}
+                        </span>
+                      {/if}
+                      {#if row.settings !== null && !row.enabled}
+                        <span class="badge off" title="Disabled: users don't see it">off</span>
+                      {/if}
+                      {#if row.settings?.vision}<span class="badge feature">vision</span>{/if}
+                      {#if row.settings?.tools}<span class="badge feature">tools</span>{/if}
                     </span>
                   </td>
-                  <td data-label="Enabled">{row.enabled ? "yes" : "no"}</td>
                   <td data-label="Context">
                     {row.settings === null ? "—" : row.settings.context_length.toLocaleString()}
                   </td>
-                  <td data-label="Vision">{row.settings?.vision ? "yes" : "no"}</td>
-                  <td data-label="Tools">{row.settings?.tools ? "yes" : "no"}</td>
                   <td data-label="Reasoning">
                     {#if row.settings === null}
                       —
@@ -1437,15 +1501,12 @@
                         {#if wizards[row.model]?.running}<span class="spinner inline" aria-hidden="true"></span>{/if}
                         {wb.label}
                       </button>
-                      {#if row.settings !== null}
-                        <button class="danger small" onclick={() => deleteRow(row)}>Delete row</button>
-                      {/if}
                     </div>
                   </td>
                 </tr>
                 {#if editingModel === row.model}
                   <tr class="expand">
-                    <td colspan="8">{@render settingsForm(row.model)}</td>
+                    <td colspan="4">{@render settingsForm(row.model)}</td>
                   </tr>
                 {/if}
               {/each}
@@ -1469,8 +1530,8 @@
       <section class="dangerzone">
         <h2>Delete endpoint</h2>
         <p class="hint">
-          Removes the endpoint and its model settings. Refused while conversations still pin one
-          of its models.
+          Removes the endpoint and its model settings. Chats that use it stay readable but can't
+          continue.
         </p>
         {#if deleteError}<p class="error" role="alert">{deleteError}</p>{/if}
         <button class="danger" onclick={deleteEndpoint}>Delete endpoint</button>
@@ -1990,10 +2051,56 @@
     overflow-wrap: anywhere;
   }
 
-  .display {
+  .name {
     display: block;
-    font-size: 0.8rem;
+    font-weight: 600;
+  }
+
+  .name + .id {
+    display: block;
+    font-size: 0.78rem;
     color: var(--fg-dim);
+  }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    margin-top: 0.25rem;
+  }
+
+  .chips:empty {
+    display: none;
+  }
+
+  .badge.off {
+    color: var(--danger);
+  }
+
+  .more-hint summary {
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .more-hint summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .more-hint .more {
+    color: var(--accent-text);
+    text-decoration: underline;
+  }
+
+  .more-hint[open] .more {
+    display: none;
+  }
+
+  .more-hint p {
+    margin: 0.35rem 0 0;
+  }
+
+  .delete-row {
+    margin-left: auto;
   }
 
   .reasoning-summary {
@@ -2041,9 +2148,17 @@
    * a table-cell box, so it no longer stretches to its row and its bottom
    * border (the row divider) detached from the row whenever another cell
    * was taller — up to 22 px under a three-line Reasoning cell. */
+  .actions-cell {
+    width: 1%;
+  }
+
+  .actions-cell button {
+    white-space: nowrap;
+  }
+
   .actions-cell .actions {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 0.35rem;
     justify-content: flex-end;
   }
@@ -2073,8 +2188,8 @@
       grid-template-columns: 1fr;
     }
 
-    /* The table collapses to cards: one row per model, each cell labelled
-     * by its column header (the header row itself is hidden). */
+    /* The table collapses to two-line cards: name and chips, then
+     * context · reasoning · actions on one wrapping line. */
     .models,
     .models tbody,
     .models tr,
@@ -2087,9 +2202,13 @@
     }
 
     .models tr.model {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.25rem 0.75rem;
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 0.4rem 0.6rem;
+      padding: 0.45rem 0.6rem;
       margin-bottom: 0.5rem;
       background: var(--bg-elev);
     }
@@ -2098,24 +2217,27 @@
       border-color: var(--accent);
     }
 
-    /* align-items: a flex cell's default `stretch` pulled the verified pill
-     * to the height of its wrapped neighbours — an ellipse. */
     .models td {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.25rem 0;
+      padding: 0;
       border: 0;
+      min-width: 0;
     }
 
-    .models td[data-label]::before {
-      content: attr(data-label);
-      flex-shrink: 0;
+    .models td.model-cell {
+      flex-basis: 100%;
+    }
+
+    .models td[data-label="Context"]::before {
+      content: "Context ";
+      color: var(--fg-dim);
       font-size: 0.75rem;
       text-transform: uppercase;
       letter-spacing: 0.04em;
-      color: var(--fg-dim);
+    }
+
+    .reasoning-summary {
+      display: inline;
+      margin: 0 0.35rem 0 0;
     }
 
     tr.editing td {
@@ -2123,11 +2245,12 @@
     }
 
     .actions-cell {
-      padding-top: 0.4rem;
+      width: auto;
+      margin-left: auto;
     }
 
     .actions-cell .actions {
-      justify-content: flex-start;
+      flex-wrap: wrap;
     }
 
     .models tr.expand {

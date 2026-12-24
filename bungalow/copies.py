@@ -228,25 +228,28 @@ def _sync(path: Path) -> None:
         os.close(fd)
 
 
-def _write_synced(path: Path, data: bytes) -> None:
-    filestore._write_new(path, data)
+def _write_synced(path: Path, data: bytes, project_id: str | None = None) -> None:
+    filestore._write_new(path, data, project_id)
     _sync(path)
 
 
-def write_image(data_dir: Path, blob_id: str, dim: int) -> Path:
+def write_image(data_dir: Path, blob_id: str, dim: int, project_id: str | None = None) -> Path:
     """Decode the blob into its copy at ``dim`` — a Simple image upload's
     processing — never touching its copies at other sizes. Raises what the
     decoder raises, or ``OSError``; for the transcode pool."""
     dim = checked_dim(dim)
     blob = filestore.blob_path(data_dir, blob_id)
-    with Image.open(blob, formats=attachments.IMAGE_FORMATS) as image:
+    with (
+        filestore.open_blob(blob, project_id) as handle,
+        Image.open(handle, formats=attachments.IMAGE_FORMATS) as image,
+    ):
         processed = attachments.decode_image(image, max_dim=dim)
     directory = copy_dir(data_dir, blob_id)
     filestore.make_dirs(directory)
     scratch = directory / f".tmp-{filestore.new_id()}"
     target = directory / f"image-{dim}.{processed.extension}"
     try:
-        _write_synced(scratch, processed.data)
+        _write_synced(scratch, processed.data, project_id)
         os.replace(scratch, target)
     except BaseException:
         filestore._remove(scratch)
@@ -357,25 +360,30 @@ def install_pages(data_dir: Path, blob_id: str, dim: int, scratch: Path, total: 
         filestore._remove(scratch)
 
 
-async def ensure_image(app: FastAPI, uid: str, blob_id: str, dim: int) -> tuple[Path, bool]:
+async def ensure_image(
+    app: FastAPI, uid: str, blob_id: str, dim: int, project_id: str | None = None
+) -> tuple[Path, bool]:
     """The blob's image copy at ``dim``, made when missing: ``(path, made)``.
     One task per blob and size; under the person's decode gate, where a copy
     that appeared meanwhile is used instead."""
     return await gates.shared(
         app.state,
         ("copy-image", blob_id, dim),
-        functools.partial(_make_image, app, uid, blob_id, dim),
+        functools.partial(_make_image, app, uid, blob_id, dim, project_id),
+        projects=[project_id],
     )
 
 
-async def _make_image(app: FastAPI, uid: str, blob_id: str, dim: int) -> tuple[Path, bool]:
+async def _make_image(
+    app: FastAPI, uid: str, blob_id: str, dim: int, project_id: str | None
+) -> tuple[Path, bool]:
     data_dir = app.state.settings.data_dir
     async with gates.decode_gate(app, uid):
         found = await asyncio.to_thread(image_file, data_dir, blob_id, dim)
         if found is not None:
             return found, False
-        path = await asyncio.get_running_loop().run_in_executor(
-            gates.TRANSCODE_POOL, write_image, data_dir, blob_id, dim
+        path = await gates.in_pool(
+            gates.TRANSCODE_POOL, write_image, data_dir, blob_id, dim, filestore.sealing(project_id)
         )
     return path, True
 
@@ -388,6 +396,7 @@ async def render_for_attach(
     cap: int,
     max_bytes: int,
     expected: int | None = None,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     """Every page of the blob's PDF at ``dim``, rendered strictly (past
     ``cap`` pages the worker refuses, ``pdf.PdfRefused`` naming the count):
@@ -400,7 +409,10 @@ async def render_for_attach(
     return await gates.shared(
         app.state,
         ("copy-pdf", blob_id, dim, "attach", cap),
-        functools.partial(_render_attach, app, uid, blob_id, dim, cap, max_bytes, expected),
+        functools.partial(
+            _render_attach, app, uid, blob_id, dim, cap, max_bytes, expected, project_id
+        ),
+        projects=[project_id],
     )
 
 
@@ -427,6 +439,7 @@ async def _render_attach(
     cap: int,
     max_bytes: int,
     expected: int | None,
+    project_id: str | None,
 ) -> dict[str, Any]:
     data_dir = app.state.settings.data_dir
     async with gates.decode_gate(app, uid), gates.render_gate(app):
@@ -443,6 +456,7 @@ async def _render_attach(
                 mode="strict",
                 cpu_s=pdf.cpu_budget(cap),
                 wall_s=pdf.wall_budget(cap),
+                project_id=filestore.sealing(project_id),
             )
             pages = verdict.get("pages")
             files = await asyncio.to_thread(_scratch_pages, scratch)
@@ -531,6 +545,7 @@ async def ensure_pages(
     numbers: Iterable[int],
     *,
     budget_pages: int,
+    project_id: str | None = None,
 ) -> int | None:
     """Pages ``numbers`` of the blob's PDF at ``dim``: those missing rendered
     in one ``pages``-mode run — whatever the file's length; a page past the
@@ -547,12 +562,21 @@ async def ensure_pages(
     return await gates.shared(
         app.state,
         ("copy-pdf", blob_id, dim, "pages", wanted),
-        functools.partial(_render_pages, app, uid, blob_id, dim, wanted, budget_pages),
+        functools.partial(
+            _render_pages, app, uid, blob_id, dim, wanted, budget_pages, project_id
+        ),
+        projects=[project_id],
     )
 
 
 async def _render_pages(
-    app: FastAPI, uid: str, blob_id: str, dim: int, wanted: tuple[int, ...], budget_pages: int
+    app: FastAPI,
+    uid: str,
+    blob_id: str,
+    dim: int,
+    wanted: tuple[int, ...],
+    budget_pages: int,
+    project_id: str | None,
 ) -> int | None:
     data_dir = app.state.settings.data_dir
     async with gates.decode_gate(app, uid), gates.render_gate(app):
@@ -569,6 +593,7 @@ async def _render_pages(
                 numbers=missing,
                 cpu_s=pdf.cpu_budget(budget_pages),
                 wall_s=pdf.wall_budget(budget_pages),
+                project_id=filestore.sealing(project_id),
             )
             await asyncio.to_thread(install_pages, data_dir, blob_id, dim, scratch, total)
         finally:
@@ -598,6 +623,7 @@ async def remake(
     data_dir = state.settings.data_dir
     listed = list(rows)
     images, sets = await asyncio.to_thread(_look, data_dir, listed)
+    owner = {_field(row, "v_blob"): _field(row, "v_project") for row in listed}
     low_disk = False
     work: list[tuple[str, int, list[int] | None]] = [(b, d, None) for b, d in images]
     work += [(b, d, sorted(numbers)) for (b, d), numbers in sets.items()]
@@ -610,7 +636,7 @@ async def remake(
             continue
         try:
             if numbers is None:
-                await ensure_image(app, uid, blob_id, dim)
+                await ensure_image(app, uid, blob_id, dim, owner.get(blob_id))
             else:
                 await ensure_pages(
                     app,
@@ -619,6 +645,7 @@ async def remake(
                     dim,
                     numbers,
                     budget_pages=max(len(numbers), limits.BOUNDS["pdf_max_pages"][2]),
+                    project_id=owner.get(blob_id),
                 )
         except Exception as exc:  # noqa: BLE001 — a copy that can't be made is a note
             logger.warning(

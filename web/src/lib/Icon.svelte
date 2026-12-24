@@ -17,7 +17,14 @@
     | "history"
     | "pencil"
     | "move"
-    | "mail";
+    | "mail"
+    | "chevron-up"
+    | "chevron-down"
+    | "to-bottom"
+    | "lock"
+    | "key"
+    | "eye"
+    | "eye-off";
 </script>
 
 <script lang="ts">
@@ -67,6 +74,24 @@
   {:else if name === "mail"}
     <path d="M1.75 3.75h12.5v8.5H1.75Z" />
     <path d="m2 4 6 4.75L14 4" />
+  {:else if name === "chevron-up"}
+    <path d="M3.75 10.25 8 6l4.25 4.25" />
+  {:else if name === "chevron-down"}
+    <path d="M3.75 5.75 8 10l4.25-4.25" />
+  {:else if name === "lock"}
+    <path d="M3.75 7.25h8.5v6.5h-8.5Z" />
+    <path d="M5.5 7.25V5a2.5 2.5 0 0 1 5 0v2.25" />
+  {:else if name === "key"}
+    <circle cx="5" cy="8" r="2.75" />
+    <path d="M7.75 8h6.5M12.25 8v2.25M10.25 8v1.75" />
+  {:else if name === "eye"}
+    <path d="M1.75 8S4.25 3.75 8 3.75 14.25 8 14.25 8 11.75 12.25 8 12.25 1.75 8 1.75 8Z" />
+    <circle cx="8" cy="8" r="2" />
+  {:else if name === "eye-off"}
+    <path d="M6.6 4a6.6 6.6 0 0 1 1.4-.25C11.75 3.75 14.25 8 14.25 8a11 11 0 0 1-1.6 2.05M4.1 5.15C2.6 6.3 1.75 8 1.75 8S4.25 12.25 8 12.25a5.9 5.9 0 0 0 2.95-.8" />
+    <path d="M6.6 6.6a2 2 0 0 0 2.8 2.8M2.25 2.25l11.5 11.5" />
+  {:else if name === "to-bottom"}
+    <path d="M4.25 3.5 8 7.25l3.75-3.75M4.25 7.75 8 11.5l3.75-3.75M3.5 13.75h9" />
   {:else}
     <path d="M8 2.5v8M4.75 7.25 8 10.5l3.25-3.25M3 13.5h10" />
   {/if}

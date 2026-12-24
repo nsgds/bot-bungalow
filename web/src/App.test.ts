@@ -28,6 +28,7 @@
  *
  * Project Mode turned off by an admin: the mocked routes refuse with 403
  * project_mode_off and tell the shell's listener, as api.ts's hook does. */
+import { clearLeaveGuard, leaveGuarded, setLeaveGuard } from "./lib/leaveGuard";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import type {
@@ -78,6 +79,7 @@ const state = vi.hoisted(() => ({
   /* Gates holding /api/me and the project list open, the list GETs made,
    * and a list that fails. */
   meGate: null as Promise<void> | null,
+  modelsGate: null as Promise<void> | null,
   projectsGate: null as Promise<void> | null,
   projectsListCalls: 0,
   projectsFail: false,
@@ -90,6 +92,9 @@ const state = vi.hoisted(() => ({
    * the real api.ts does. */
   projectOff: false,
   offListener: null as (() => void) | null,
+  lockedListener: null as ((projectId: string) => void) | null,
+  projectGets: 0,
+  projectGetInits: [] as RequestInit[],
   meCalls: 0,
   /* Fields laid over the chat detail every GET answers (a project chat's). */
   detailExtra: {} as Partial<ConversationDetail>,
@@ -181,6 +186,12 @@ vi.mock("./lib/api", async (importOriginal) => {
         if (state.offListener === listener) state.offListener = null;
       };
     },
+    onProjectLocked: (listener: (projectId: string) => void) => {
+      state.lockedListener = listener;
+      return () => {
+        if (state.lockedListener === listener) state.lockedListener = null;
+      };
+    },
     api: {
       ...actual.api,
       me: async () => {
@@ -189,7 +200,10 @@ vi.mock("./lib/api", async (importOriginal) => {
         if (state.meGate !== null) await state.meGate;
         return answer;
       },
-      models: async () => [model],
+      models: async () => {
+        if (state.modelsGate !== null) await state.modelsGate;
+        return [model];
+      },
       conversations: {
         ...actual.api.conversations,
         list: async () => {
@@ -266,7 +280,9 @@ vi.mock("./lib/api", async (importOriginal) => {
           const row = state.projects.find((p) => p.id === id)!;
           return { ...row, name };
         },
-        get: async (id: string) => {
+        get: async (id: string, init: RequestInit = {}) => {
+          state.projectGets += 1;
+          state.projectGetInits.push(init);
           if (state.projectOff) throw refused();
           return structuredClone(state.projects.find((p) => p.id === id)!);
         },
@@ -426,6 +442,7 @@ vi.mock("./lib/AdminDisk.svelte", () => pageStub("admin-disk"));
 vi.mock("./lib/AdminEndpoint.svelte", () => pageStub("admin-endpoint"));
 vi.mock("./lib/ProjectPage.svelte", () => pageStub("project"));
 vi.mock("./lib/ProjectsHome.svelte", () => pageStub("projects-home"));
+vi.mock("./lib/NewProjectPage.svelte", () => pageStub("new-project"));
 
 import App from "./App.svelte";
 
@@ -554,6 +571,7 @@ beforeEach(() => {
   state.chatsFail = false;
   state.projectOff = false;
   state.offListener = null;
+  state.lockedListener = null;
   state.meCalls = 0;
   state.mailSummaries = {};
   state.summaryCalls = [];
@@ -910,6 +928,43 @@ describe("in-app navigation", () => {
     expect(history.length).toBe(depth + 3);
   });
 
+  it("M17 leave guard: a declined navigation or Back changes nothing; accepting asks once and clears it", async () => {
+    await mountAt("/");
+    await until(() => attachButton() !== null, "the new-chat composer");
+    const asked: string[] = [];
+    let reply = false;
+    vi.stubGlobal("confirm", (question: string) => {
+      asked.push(question);
+      return reply;
+    });
+    const guard = { dirty: () => true, message: () => "Discard your changes to a.txt?", state: () => "a" };
+    setLeaveGuard(guard);
+    const depth = history.length;
+
+    click('a[aria-label="Settings"]');
+    expect(location.pathname).toBe("/");
+    expect(history.length).toBe(depth);
+    expect(asked).toEqual(["Discard your changes to a.txt?"]);
+
+    /* Back declined: the browser moved the URL; the app puts it back. */
+    history.replaceState(null, "", "/settings");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    flushSync();
+    expect(location.pathname).toBe("/");
+    expect(page("settings")).toBeNull();
+    expect(asked).toHaveLength(2);
+
+    reply = true;
+    click('a[aria-label="Settings"]');
+    expect(location.pathname).toBe("/settings");
+    expect(asked).toHaveLength(3);
+    expect(leaveGuarded()).toBe(true);
+    click(".brand");
+    expect(location.pathname).toBe("/");
+    expect(asked).toHaveLength(3);
+    clearLeaveGuard(guard);
+  });
+
   it("navigating to the current page pushes nothing and moves no focus", async () => {
     await mountAt("/settings");
     await until(() => page("settings") !== null, "the settings page");
@@ -1125,6 +1180,22 @@ describe("desktop sidebar collapse", () => {
   });
 });
 
+describe("a model server that takes its time", () => {
+  it("keeps nothing else waiting: the chats and an open chat show", async () => {
+    let come: () => void = () => {};
+    state.modelsGate = new Promise((resolve) => (come = resolve));
+    try {
+      state.list = [{ ...CONVERSATION, title: "Already here" }];
+      await mountAt("/c/c1");
+      await until(() => state.getCalls === 1, "the chat's own read");
+      expect(document.querySelector("header h1")?.textContent?.trim()).toBe("Already here");
+    } finally {
+      come();
+      state.modelsGate = null;
+    }
+  });
+});
+
 describe("header rename", () => {
   async function openChat(): Promise<void> {
     state.list = [{ ...CONVERSATION, title: "Old title" }];
@@ -1207,6 +1278,23 @@ describe("header rename", () => {
     flushSync();
     await until(() => state.renameCalls.length === 1, "the rename PUT on blur");
     expect(state.renameCalls[0]).toEqual({ id: "c1", title: "Blurred" });
+  });
+
+  it("Back during an edit renames the chat it was started on, not the one it lands on", async () => {
+    state.list = [
+      { ...CONVERSATION, title: "Chat A" },
+      { ...CONVERSATION, id: "c2", title: "Chat B" },
+    ];
+    await mountAt("/c/c2");
+    click('a[href="/c/c1"]');
+    await until(() => document.querySelector("header h1")?.textContent?.trim() === "Chat A", "chat A");
+    click("header h1 button");
+    setValue(input(), "Meant for A");
+    history.replaceState(null, "", "/c/c2");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await until(() => state.renameCalls.length > 0, "the rename");
+    expect(state.renameCalls).toEqual([{ id: "c1", title: "Meant for A" }]);
+    expect(document.querySelector("header h1")?.textContent?.trim()).toBe("Chat B");
   });
 });
 
@@ -1548,7 +1636,10 @@ describe("Project Mode in the shell", () => {
     /* The current page is the h1 after the nav, not a crumb. */
     expect(document.querySelector("header nav.trail + h1")?.textContent?.trim()).toBe("Beds");
     const link = document.querySelectorAll<HTMLAnchorElement>("header nav.trail a")[1];
-    expect(document.querySelector("header .chip.model")?.classList.contains("in-project")).toBe(true);
+    /* M15: the model chip stays in a project chat, its full name as its title.
+     * Whether it shows on a phone is CSS jsdom cannot see: measured on the
+     * rig (360 and 411 px, Simple and project chats). */
+    expect(document.querySelector("header .chip.model")?.getAttribute("title")).toBe(document.querySelector("header .chip.model")?.textContent);
     expect(modeValue()).toBe("project");
     expect(document.querySelector(".sidebar .row.active .title")?.textContent?.trim()).toBe("Beds");
     expect(document.querySelector(".notfound")).toBeNull();
@@ -1557,11 +1648,158 @@ describe("Project Mode in the shell", () => {
     expect(location.pathname).toBe("/p/p1");
   });
 
-  it("a Simple chat's model chip is not the project kind (control)", async () => {
+  it("a project locked while one of its chats is open lands on its page (the row's emptied list must not hide the route)", async () => {
+    state.projects = [GARDEN];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => trail().length === 2, "the trail");
+    state.lockedListener?.("p1");
+    flushSync();
+    expect(location.pathname).toBe("/p/p1");
+  });
+
+  it("a stale 423 for a project this tab holds unlocked is checked and ignored when it is still unlocked", async () => {
+    state.projects = [{ ...GARDEN, encrypted: true, locked: false }];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => trail().length === 2, "the trail");
+    state.lockedListener?.("p1");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+    expect(location.pathname).toBe("/c/pc1");
+    expect(sidebarRows()).toEqual(["Beds"]);
+  });
+
+  it("a 423 for a project this tab holds unlocked routes once the check says it is locked", async () => {
+    state.projects = [{ ...GARDEN, encrypted: true, locked: false }];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => trail().length === 2, "the trail");
+    state.projects = [{ ...GARDEN, encrypted: true, locked: true, name: null }];
+    const before = state.projectGets;
+    state.lockedListener?.("p1");
+    state.lockedListener?.("p1");
+    state.lockedListener?.("p1");
+    await until(() => location.pathname === "/p/p1", "the project page");
+    expect(state.projectGets - before).toBe(1);
+    expect(state.projectGetInits.at(-1)).toEqual(expect.objectContaining({ headers: { "X-Bungalow-Background": "1" } }));
+    expect(sidebarRows()).toEqual([]);
+  });
+
+  it("a locked project keeps its name in the header, with no rename", async () => {
+    state.projects = [{ ...GARDEN, encrypted: true, locked: true }];
+    await mountAt("/p/p1");
+    await until(() => document.querySelector("header h1")?.textContent?.trim() === "Garden", "the header");
+    expect(document.querySelector("header h1 button")).toBeNull();
+  });
+
+  it("a name still sealed reads Locked project in the header", async () => {
+    state.projects = [{ ...GARDEN, encrypted: true, locked: true, name: null }];
+    await mountAt("/p/p1");
+    await until(() => document.querySelector("header h1")?.textContent?.trim() === "Locked project", "the header");
+  });
+
+  it("a lock found by the check keeps the project's name", async () => {
+    state.projects = [{ ...GARDEN, encrypted: true, locked: false }];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => trail().length === 2, "the trail");
+    state.projects = [{ ...GARDEN, encrypted: true, locked: true }];
+    state.lockedListener?.("p1");
+    await until(() => location.pathname === "/p/p1", "the project page");
+    await until(() => document.querySelector("header h1")?.textContent?.trim() === "Garden", "the header");
+  });
+
+  it("an open chat of an encrypted project closes when the feed says the project locked", async () => {
+    state.projects = [{ ...GARDEN, encrypted: true, locked: false }];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => trail().length === 2, "the trail");
+    await until(() => state.feeds.length >= 1, "the feed");
+    /* Still unlocked here (this browser changed the password): it stays. */
+    state.feeds.at(-1)!.push({ type: "locked", project: "p1" });
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    flushSync();
+    expect(location.pathname).toBe("/c/pc1");
+    state.projects = [{ ...GARDEN, encrypted: true, locked: true }];
+    state.feeds.at(-1)!.push({ type: "locked", project: "p1" });
+    await until(() => location.pathname === "/p/p1", "the unlock form", 3000);
+    expect(state.projectGetInits.at(-1)).toEqual(
+      expect.objectContaining({ headers: { "X-Bungalow-Background": "1" } }),
+    );
+  });
+
+  it("old unsent text goes only on a list the server just gave: a project made in another tab keeps its own", async () => {
+    localStorage.setItem("bungalow.newChatDraft.project.p1.u1", "encrypted, stored by an earlier version");
+    state.projects = [{ ...GARDEN, encrypted: true, locked: false }];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => localStorage.getItem("bungalow.newChatDraft.project.p1.u1") === null, "the removal");
+    localStorage.setItem("bungalow.newChatDraft.project.elsewhere.u1", "typed in another tab");
+    const before = state.projectGets;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await until(() => state.projectGets > before, "the check, which edits this tab's list");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    flushSync();
+    expect(localStorage.getItem("bungalow.newChatDraft.project.elsewhere.u1")).toBe("typed in another tab");
+    localStorage.clear();
+  });
+
+  it("an open chat of an encrypted project closes when its unlock runs out", async () => {
+    const soon = (ms: number) => new Date(Date.now() + ms).toISOString();
+    const row = { ...GARDEN, encrypted: true, locked: false, unlock_idle_at: soon(300), unlock_ends_at: soon(9e6) };
+    state.projects = [row];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => trail().length === 2, "the trail");
+    state.projects = [{ ...row, locked: true, unlock_idle_at: null, unlock_ends_at: null }];
+    await until(() => location.pathname === "/p/p1", "the unlock form", 3000);
+  });
+
+  it("a return to the tab asks about the unlock; a failed answer locks nothing", async () => {
+    state.projects = [{ ...GARDEN, encrypted: true, locked: false }];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => trail().length === 2, "the trail");
+    const before = state.projectGets;
+    const real = state.projects;
+    state.projects = []; // the read fails
+    document.dispatchEvent(new Event("visibilitychange"));
+    await until(() => state.projectGets > before, "the check");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    flushSync();
+    expect(location.pathname).toBe("/c/pc1");
+    state.projects = real.map((row) => ({ ...row, locked: true }));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await until(() => location.pathname === "/p/p1", "the unlock form");
+  });
+
+  it("a lock of another project leaves the open chat alone (control)", async () => {
+    state.projects = [GARDEN];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => trail().length === 2, "the trail");
+    state.lockedListener?.("p2");
+    flushSync();
+    expect(location.pathname).toBe("/c/pc1");
+  });
+
+  it("a Simple chat's model chip carries its full name as its title too (control: no trail)", async () => {
     state.list = [{ ...CONVERSATION }];
     await mountAt("/c/c1");
     await until(() => document.querySelector("header .chip.model") !== null, "the model chip");
-    expect(document.querySelector("header .chip.model")?.classList.contains("in-project")).toBe(false);
+    const chip = document.querySelector("header .chip.model")!;
+    expect(chip.textContent?.trim()).not.toBe("");
+    expect(chip.getAttribute("title")).toBe(chip.textContent);
     expect(document.querySelector("header nav.trail")).toBeNull();
   });
 
@@ -1571,26 +1809,143 @@ describe("Project Mode in the shell", () => {
     await until(() => document.querySelector(".notfound") !== null, "the not-found state");
   });
 
-  it("New project in the sidebar creates it and opens its page; the Projects home can too", async () => {
+  async function createFromPage(name: string, password?: string): Promise<void> {
+    (component as { navigate: (path: string) => void }).navigate("/p/new");
+    await until(() => page("new-project") !== null, "the New project page");
+    await (state.pageProps["new-project"].oncreate as (name: string, password?: string) => Promise<void>)(
+      name,
+      password,
+    );
+  }
+
+  it("New project in the sidebar opens its page; Create opens the project in the page's place", async () => {
     state.projects = [GARDEN];
     await mountAt("/p");
     await until(() => modeValue() === "project", "Project Mode");
     click('.sidebar .new[aria-label="New project"]');
-    await until(() => document.querySelector(".sidebar .new-project input") !== null, "the name field");
-    const input = document.querySelector<HTMLInputElement>(".sidebar .new-project input")!;
-    input.value = "Porch";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    document
-      .querySelector(".sidebar .new-project")!
-      .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await until(() => location.pathname === "/p/pnew", "the new project's page");
+    await until(() => location.pathname === "/p/new" && page("new-project") !== null, "the New project page");
+    expect(document.querySelector("header h1")?.textContent?.trim()).toBe("New project");
+    expect(state.pageProps["new-project"].canCreate).toBe(true);
+    await (state.pageProps["new-project"].oncreate as (name: string) => Promise<void>)("Porch");
     expect(state.projectCalls[0]).toBe("create Porch");
-    await until(() => page("project") !== null, "the project page");
-    (component as { navigate: (path: string) => void }).navigate("/p");
+    await until(() => location.pathname === "/p/pnew" && page("project") !== null, "the project page");
+    history.back();
+    await until(() => location.pathname === "/p", "Back to the Projects home, not the form");
+  });
+
+  it("the Projects home's New project opens the page; Cancel goes back where it came from", async () => {
+    state.projects = [GARDEN];
+    await mountAt("/p");
     await until(() => page("projects-home") !== null, "the Projects home");
-    await (state.pageProps["projects-home"].oncreate as (name: string) => Promise<void>)("Shed");
-    expect(state.projectCalls).toContain("create Shed");
-    expect(location.pathname).toBe("/p/pnew");
+    (state.pageProps["projects-home"].onnew as () => void)();
+    await until(() => location.pathname === "/p/new" && page("new-project") !== null, "the New project page");
+    (state.pageProps["new-project"].oncancel as () => void)();
+    await until(() => location.pathname === "/p", "back on the Projects home");
+  });
+
+  it("a New project page reached directly cancels to the Projects home", async () => {
+    state.projects = [GARDEN];
+    await mountAt("/p/new");
+    await until(() => page("new-project") !== null, "the New project page");
+    (state.pageProps["new-project"].oncancel as () => void)();
+    await until(() => location.pathname === "/p" && page("projects-home") !== null, "the Projects home");
+  });
+
+  /* M19: the sidebar's waiting line and All files ask the project page for
+   * a tab; the ask belongs to the navigation that made it. */
+  function pageRequest(): { projectId: string; tab: string; waiting: boolean; seq: number } | null {
+    return (state.pageProps.project?.request as never) ?? null;
+  }
+
+  it("the waiting line opens the project page with a request for its Waiting list; done clears it", async () => {
+    state.projects = [GARDEN];
+    state.projectChats = { p1: [{ ...BEDS, waiting_requests: 2 }] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => document.querySelector(".sidebar .waiting-line") !== null, "the waiting line");
+    expect(document.querySelector(".sidebar .waiting-words")?.textContent).toBe("2 waiting for you");
+    click(".sidebar .waiting-line");
+    await until(() => location.pathname === "/p/p1" && page("project") !== null, "the project page");
+    const asked = pageRequest()!;
+    expect({ ...asked, seq: undefined }).toEqual({ projectId: "p1", tab: "chats", waiting: true, seq: undefined });
+    (state.pageProps.project.onrequestdone as (seq: number) => void)(asked.seq);
+    flushSync();
+    expect(pageRequest()).toBeNull();
+  });
+
+  it("All files while already on the page asks it in place; a later navigation drops an unanswered ask", async () => {
+    state.projects = [GARDEN];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/p/p1");
+    await until(() => document.querySelector(".sidebar .all-files") !== null, "All files");
+    click(".sidebar .all-files");
+    flushSync();
+    expect(location.pathname).toBe("/p/p1");
+    expect(pageRequest()).toMatchObject({ projectId: "p1", tab: "files", waiting: false });
+    (component as { navigate: (path: string) => void }).navigate("/c/pc1");
+    await until(() => location.pathname === "/c/pc1", "the chat");
+    (component as { navigate: (path: string) => void }).navigate("/p/p1");
+    await until(() => page("project") !== null, "the project page again");
+    expect(pageRequest()).toBeNull();
+  });
+
+  it("All files from an open file of that project leaves the file for the listing; a declined leave keeps it", async () => {
+    state.projects = [GARDEN];
+    state.projectChats = { p1: [BEDS] };
+    await mountAt("/p/p1/files/f1");
+    await until(() => document.querySelector(".sidebar .all-files") !== null, "All files");
+    const guard = { dirty: () => true, message: () => "Leave?", state: () => "x" };
+    setLeaveGuard(guard);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      click(".sidebar .all-files");
+      flushSync();
+      expect(confirm).toHaveBeenCalled();
+      expect(location.pathname).toBe("/p/p1/files/f1");
+      expect(pageRequest()).toBeNull();
+    } finally {
+      clearLeaveGuard(guard);
+      confirm.mockRestore();
+    }
+    click(".sidebar .all-files");
+    await until(() => location.pathname === "/p/p1", "the listing");
+    expect(pageRequest()).toMatchObject({ projectId: "p1", tab: "files", waiting: false });
+  });
+
+  it("a declined leave makes no request", async () => {
+    state.projects = [GARDEN];
+    state.projectChats = { p1: [BEDS] };
+    state.metaRows = { pc1: BEDS };
+    await mountAt("/c/pc1");
+    await until(() => document.querySelector(".sidebar .all-files") !== null, "All files");
+    const guard = { dirty: () => true, message: () => "Leave?", state: () => "x" };
+    setLeaveGuard(guard);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      click(".sidebar .all-files");
+      flushSync();
+      expect(confirm).toHaveBeenCalled();
+      expect(location.pathname).toBe("/c/pc1");
+      expect(state.pageProps.project).toBeUndefined();
+    } finally {
+      clearLeaveGuard(guard);
+      confirm.mockRestore();
+    }
+  });
+
+  it("the switcher's New project opens the New project page", async () => {
+    state.projects = [GARDEN];
+    state.projectChats = { p1: [BEDS] };
+    await mountAt("/p/p1");
+    await until(() => document.querySelector(".sidebar button.switch") !== null, "the switcher");
+    click(".sidebar button.switch");
+    const item = [...document.querySelectorAll<HTMLAnchorElement>("#project-menu a")].find((a) =>
+      a.textContent?.includes("New project"),
+    )!;
+    item.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    await until(() => page("new-project") !== null, "the New project page");
+    expect(location.pathname).toBe("/p/new");
   });
 
   it("a deleted project lands on the Projects home with focus on the top bar", async () => {
@@ -1718,7 +2073,7 @@ describe("Project Mode in the shell", () => {
     expect(sidebarRows()).toEqual(["Oven"]);
   });
 
-  it("at the project cap the field says why, not to try again", async () => {
+  it("at the project cap the page says why, not to try again", async () => {
     state.projects = [GARDEN];
     const { api } = await import("./lib/api");
     const create = vi
@@ -1729,20 +2084,12 @@ describe("Project Mode in the shell", () => {
         }),
       );
     try {
-      await mountAt("/p");
-      await until(() => modeValue() === "project", "Project Mode");
-      click('.sidebar .new[aria-label="New project"]');
-      await until(() => document.querySelector(".sidebar .new-project input") !== null, "the field");
-      const input = document.querySelector<HTMLInputElement>(".sidebar .new-project input")!;
-      input.value = "One more";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      document
-        .querySelector(".sidebar .new-project")!
-        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-      await until(() => document.querySelector(".sidebar .name-error") !== null, "the error");
-      expect(document.querySelector(".sidebar .name-error")?.textContent).toBe(
-        "Could not create the project: at most 100 projects per user.",
-      );
+      await mountAt("/p/new");
+      await until(() => page("new-project") !== null, "the New project page");
+      await expect(
+        (state.pageProps["new-project"].oncreate as (name: string) => Promise<void>)("One more"),
+      ).rejects.toThrow("Could not create the project: at most 100 projects per user.");
+      expect(location.pathname).toBe("/p/new");
     } finally {
       create.mockRestore();
     }
@@ -1799,10 +2146,10 @@ describe("Project Mode in the shell", () => {
     await mountAt("/c/pc1");
     await until(() => document.querySelector(".sidebar .row.active") !== null, "the active row");
     state.releaseGet();
-    await until(() => document.querySelector(".user-text") !== null, "the transcript");
+    await until(() => document.querySelector(".user-md") !== null, "the transcript");
     expect(document.querySelector(".sidebar .list .empty")?.textContent).toBe("This project's chats couldn't be loaded.");
-    expect(document.querySelector(".user-text")?.textContent).toBe("Ask @Soil about it");
-    expect(document.querySelector(".user-text a")).toBeNull();
+    expect(document.querySelector(".user-md")?.textContent?.trim()).toBe("Ask @Soil about it");
+    expect(document.querySelector(".user-md a")).toBeNull();
     expect(document.body.textContent).not.toContain("(deleted)");
     const box = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
     const type = (value: string) => {
@@ -1825,8 +2172,8 @@ describe("Project Mode in the shell", () => {
     type("@ and @");
     await until(() => document.querySelector('[role="listbox"]') !== null, "the list");
     expect([...document.querySelectorAll('[role="option"]')].map((option) => option.textContent?.trim())).toEqual(["Soil"]);
-    await until(() => document.querySelector(".user-text a.mention") !== null, "the mention linked");
-    expect(document.querySelector(".user-text a.mention")?.getAttribute("href")).toBe("/c/pc2");
+    await until(() => document.querySelector(".user-md a.mention") !== null, "the mention linked");
+    expect(document.querySelector(".user-md a.mention")?.getAttribute("href")).toBe("/c/pc2");
   });
 
   it("a project's new chat asks for the project's chats afresh as its picker opens", async () => {
@@ -2055,7 +2402,7 @@ describe("Project Mode in the shell", () => {
     pickMode("project");
     await until(() => page("projects-home") !== null, "the Projects home");
     state.projectsGate = null;
-    await (state.pageProps["projects-home"].oncreate as (name: string) => Promise<void>)("Shed");
+    await createFromPage("Shed");
     expect(location.pathname).toBe("/p/pnew");
     state.projects = [SHED, GARDEN];
     const calls = state.projectsListCalls;
@@ -2114,7 +2461,7 @@ describe("Project Mode in the shell", () => {
     await mountAt("/p");
     await until(() => page("projects-home") !== null, "the Projects home");
     /* A local change made before this page opened does not block it. */
-    await (state.pageProps["projects-home"].oncreate as (name: string) => Promise<void>)("Shed");
+    await createFromPage("Shed");
     state.projects = [{ ...GARDEN, id: "pnew", name: "Shed" }, GARDEN];
     click(".sidebar .back");
     await until(() => cards().join() === "Shed,Garden", "the cards");

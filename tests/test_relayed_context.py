@@ -89,7 +89,7 @@ async def test_a_carrying_turn_in_flight_is_not_held_until_it_lands(
         conn = await app_db(app)
         try:
             turn = hub.get(researcher).turn_id  # type: ignore[union-attr]
-            assert not await mail.relayed_context(conn, researcher)
+            assert await mail.relayed_context(conn, researcher)
             assert not await mail.relayed_context(conn, researcher, excluding=turn)
         finally:
             await conn.close()

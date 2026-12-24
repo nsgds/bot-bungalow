@@ -175,7 +175,8 @@ vi.mock("./toggles", async (importOriginal) => {
   };
 });
 
-import NewChat from "./NewChat.svelte";
+import NewChat, { resetPickerMemory } from "./NewChat.svelte";
+import { forgetUnsent } from "./unsentMemory";
 
 const MODEL: ModelOption = {
   endpoint_id: "e1",
@@ -330,6 +331,7 @@ async function mountNewChat(): Promise<void> {
 }
 
 beforeEach(() => {
+  resetPickerMemory();
   document.body.innerHTML = "";
   state.calls = [];
   state.createCalls = [];
@@ -438,6 +440,20 @@ describe("NewChat prompt picker", () => {
     await new Promise((resolve) => setTimeout(resolve, 400)); // past the write debounce
     expect(state.store.has("bungalow.newChatTitle")).toBe(false);
     expect(state.createTitles).toEqual(["Soup ideas"]);
+  });
+
+  it("a send that is refused keeps the typed message and title at once, before the debounce", async () => {
+    state.createFailsOnce = true;
+    await mountNewChat();
+    const field = () => document.querySelector<HTMLInputElement>("#title-input")!;
+    await until(() => field() !== null, "the title field");
+    field().value = "Kept";
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    typeMessage("typed just now");
+    sendButton().click();
+    await until(() => state.createTitles.length === 1, "the refused create");
+    expect(state.store.get("bungalow.newChatDraft")).toBe("typed just now");
+    expect(state.store.get("bungalow.newChatTitle")).toBe("Kept");
   });
 
   it("re-selecting the preset after an edit restores its text and clears the mark", async () => {
@@ -820,6 +836,24 @@ describe("NewChat model list refetch", () => {
     expect(optionValues()).toEqual(["e1::sw"]);
   });
 
+  it("a remount starts from the latest refetched list, not the older boot list", async () => {
+    const dialNull = { ...DIAL, live: null };
+    const switchNull = { ...SWITCH, live: null };
+    /* First visit: the refetch says the dial is down. */
+    state.modelsResults = [[{ ...DIAL, live: false }, SWITCH]];
+    await mountWithModels([DIAL, SWITCH]);
+    await until(() => optionValues().join() === "e1::sw", "the dial hidden");
+    unmount(component!);
+    document.body.innerHTML = "";
+    /* Second visit: the shell's boot list still says live, and the new
+     * refetch is inconclusive — the dial must stay hidden. */
+    state.modelsResults = [[dialNull, switchNull]];
+    await mountWithModels([DIAL, SWITCH]);
+    await until(() => state.modelsCalls === 2, "the second refetch");
+    await settle();
+    expect(optionValues()).toEqual(["e1::sw"]);
+  });
+
   it("a refetch that hides the picked model falls back to the first live one", async () => {
     state.modelsResults = [[DIAL, SWITCH], [{ ...DIAL, live: false }, SWITCH]];
     await mountWithModels([DIAL, SWITCH]);
@@ -848,16 +882,52 @@ describe("NewChat model list refetch", () => {
 });
 
 describe("NewChat in a project", () => {
-  async function mountInProject(navigate = vi.fn()): Promise<typeof navigate> {
+  async function mountInProject(extra: Record<string, unknown> = {}, navigate = vi.fn()): Promise<typeof navigate> {
     state.modelsResults = [[MODEL, DIAL, SWITCH]];
     component = mount(NewChat, {
       target: document.body,
-      props: { models: [MODEL, DIAL, SWITCH], isAdmin: false, oncreated, navigate, projectId: "p1" },
+      props: { models: [MODEL, DIAL, SWITCH], isAdmin: false, oncreated, navigate, projectId: "p1", ...extra },
     });
     await until(() => document.querySelector("button.send") !== null, "the composer");
     await settle();
     return navigate;
   }
+
+  const kept = () => [...state.store].filter(([key]) => /Draft|Title/.test(key));
+
+  for (const encrypted of [true, null]) {
+    it(`unsent text of ${encrypted ? "an encrypted project" : "a project not known yet"} stays out of the browser's storage`, async () => {
+      await mountInProject({ encrypted });
+      typeMessage("a secret");
+      const title = document.querySelector<HTMLInputElement>("#title-input")!;
+      title.value = "Secret title";
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(kept()).toEqual([]);
+      /* Refused at the send too, which saves at once. */
+      state.createFailsOnce = true;
+      sendButton().click();
+      await until(() => state.createTitles.length === 1, "the refused create");
+      expect(kept()).toEqual([]);
+      /* This tab still has it when the page is opened again, until the lock. */
+      unmount(component!);
+      component = null;
+      await mountInProject({ encrypted });
+      expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")!.value).toBe("a secret");
+      unmount(component!);
+      component = null;
+      forgetUnsent("p1");
+      await mountInProject({ encrypted });
+      expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")!.value).toBe("");
+    });
+  }
+
+  it("control: a plain project's is kept in the browser", async () => {
+    await mountInProject({ encrypted: false });
+    typeMessage("ordinary");
+    await until(() => kept().length > 0, "the save");
+    expect(kept()).toEqual([["bungalow.newChatDraft.project.p1", "ordinary"]]);
+  });
 
   it("offers the same picker as a Simple chat — nothing layered above the prompt", async () => {
     await mountInProject();
@@ -870,7 +940,7 @@ describe("NewChat in a project", () => {
     state.store.set("bungalow.lastModel.project.p1", "e1::dial");
     state.store.set("bungalow.newChatDraft", "a Simple draft");
     state.store.set("bungalow.newChatDraft.project.p1", "the project draft");
-    await mountInProject();
+    await mountInProject({ encrypted: false });
     expect(modelSelect().value).toBe("e1::dial");
     expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")!.value).toBe(
       "the project draft",
@@ -1203,5 +1273,112 @@ describe("NewChat in a project", () => {
     sendButton().click();
     await until(() => oncreated.mock.calls.length === 1, "the handover");
     expect(state.createProjects).toEqual([null]);
+  });
+});
+
+describe("M15: the model picker grouped by endpoint", () => {
+  const OTHER: ModelOption = { ...MODEL, endpoint_id: "e2", endpoint_name: "Router", model: "big", display_name: "Big" };
+  const OTHER2: ModelOption = { ...OTHER, model: "small", display_name: "Small" };
+
+  function setVisibility(value: "visible" | "hidden"): void {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
+  }
+
+  afterEach(() => {
+    delete (document as { visibilityState?: unknown }).visibilityState;
+  });
+
+  function groups(): Array<[string, string[]]> {
+    return Array.from(modelSelect().querySelectorAll("optgroup")).map((group) => [
+      group.label,
+      Array.from(group.querySelectorAll("option")).map((option) => `${option.value}=${option.textContent}`),
+    ]);
+  }
+
+  it("two endpoints: a group each in the list's order, each option its name alone; the last-used choice preselected", async () => {
+    state.store.set("bungalow.lastModel", "e2::small");
+    state.modelsResults = [[OTHER, OTHER2, MODEL, DIAL]];
+    await mountWithModels([OTHER, OTHER2, MODEL, DIAL]);
+    expect(groups()).toEqual([
+      ["Router", ["e2::big=Big", "e2::small=Small"]],
+      ["E", ["e1::m1=Model One", "e1::dial=Dial"]],
+    ]);
+    expect(modelSelect().querySelectorAll(":scope > option")).toHaveLength(0);
+    expect(modelSelect().value).toBe("e2::small");
+  });
+
+  it("control: one endpoint has no group, and its options are the names alone", async () => {
+    await mountWithModels([MODEL, DIAL]);
+    expect(groups()).toEqual([]);
+    expect(Array.from(modelSelect().options).map((option) => option.textContent)).toEqual(["Model One", "Dial"]);
+  });
+
+  it("an endpoint whose models are all hidden has no group (the other, then alone, has none either)", async () => {
+    const down = { ...OTHER, live: false };
+    state.modelsResults = [[down, MODEL, DIAL]];
+    await mountWithModels([down, MODEL, DIAL]);
+    await settle();
+    expect(groups()).toEqual([]);
+    expect(Array.from(modelSelect().options).map((option) => option.value)).toEqual(["e1::m1", "e1::dial"]);
+  });
+
+  it("an inconclusive refetch keeps each model's last state inside its group", async () => {
+    state.modelsResults = [
+      [OTHER, { ...OTHER2, live: false }, MODEL],
+      [{ ...OTHER, live: null }, { ...OTHER2, live: null }, { ...MODEL, live: null }],
+    ];
+    await mountWithModels([OTHER, OTHER2, MODEL]);
+    await until(() => state.modelsCalls === 1, "the mount refetch");
+    await settle();
+    const before = groups();
+    expect(before).toEqual([
+      ["Router", ["e2::big=Big"]],
+      ["E", ["e1::m1=Model One"]],
+    ]);
+    setVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await until(() => state.modelsCalls === 2, "the inconclusive refetch");
+    await settle();
+    expect(groups()).toEqual(before);
+  });
+
+  it("in an encrypted project: a paperclip, and saving a prompt warns it leaves the project readable", async () => {
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [MODEL], isAdmin: false, oncreated, projectId: "p1", encrypted: true },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    expect(document.querySelector('button[aria-label="Attach files"]')).not.toBeNull();
+    choose("custom");
+    expect(document.querySelector(".save-warning")).toBeNull();
+    document.querySelector<HTMLInputElement>(".save input")!.click();
+    flushSync();
+    expect(document.querySelector(".save-warning")?.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "My prompts aren't encrypted: the prompt is saved there readable, outside this project.",
+    );
+  });
+});
+
+describe("the model list on its way", () => {
+  it("says so; one that failed offers to ask again", () => {
+    const asked = vi.fn();
+    const props = { models: null, isAdmin: false, oncreated, onretrymodels: asked };
+    component = mount(NewChat, { target: document.body, props });
+    flushSync();
+    expect(document.body.textContent).toContain("Loading models…");
+    /* The message can be written meanwhile, not sent. */
+    const box = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    expect(box.disabled).toBe(false);
+    box.value = "already typing";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(document.querySelector<HTMLButtonElement>("button.send")!.disabled).toBe(true);
+    unmount(component);
+    component = mount(NewChat, { target: document.body, props: { ...props, modelsFailed: true } });
+    flushSync();
+    expect(document.body.textContent).toContain("Could not load the models.");
+    [...document.querySelectorAll("button")].find((b) => b.textContent === "Try again")!.click();
+    expect(asked).toHaveBeenCalledOnce();
   });
 });

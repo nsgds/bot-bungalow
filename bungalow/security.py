@@ -7,8 +7,9 @@ the CSRF checks a hostile page could ride a logged-in session. The body cap
 """
 
 import contextlib
+import ipaddress
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import Any, Literal
 
 from fastapi import HTTPException, Request, Response
@@ -32,7 +33,13 @@ ALLOWED_CONTENT_TYPES = frozenset({"application/json"})
 # can, and cross-origin script needs a CORS preflight this app never
 # grants), which is the same property the JSON rule rests on.
 MULTIPART_ROUTES = frozenset({("POST", "/api/attachments")})
-STREAM_ROUTE = re.compile(r"/api/projects/[^/]+/files")
+# The project file upload, and an encrypted project's attachment upload (raw,
+# so no multipart parser ever spools its plaintext to a temporary file).
+STREAM_ROUTE = re.compile(r"/api/projects/[^/]+/(?:files|attachments)")
+# The hand edit's JSON body: a 1 MiB text with every character escaped as
+# ``\u00XX`` is six times that; still capped before parsing.
+TEXT_EDIT_ROUTE = re.compile(r"/api/projects/[^/]+/files/[^/]+/text")
+TEXT_EDIT_BODY_MAX_BYTES = 6 * 1024 * 1024 + 64 * 1024
 UPLOAD_HEADER = "x-bungalow-upload"
 UPLOAD_HEADER_VALUE = "1"
 UploadRoute = Literal["multipart", "stream"]
@@ -111,6 +118,70 @@ async def csrf_middleware(
     return await call_next(request)
 
 
+# --- the Host of a single-user install ----------------------------------
+
+
+def host_name(value: str) -> str:
+    """A Host header's name, without its port, brackets or trailing dot."""
+    value = value.strip().lower()
+    if value.startswith("["):
+        return value[1:].partition("]")[0]
+    return value.partition(":")[0].rstrip(".")
+
+
+def listed_host(entry: str) -> str:
+    """A ``BUNGALOW_ALLOWED_HOSTS`` entry as ``host_name`` reads a Host; an
+    IPv6 address may come without its brackets."""
+    try:
+        return str(ipaddress.ip_address(entry.strip()))
+    except ValueError:
+        return host_name(entry)
+
+
+def host_allowed(value: str, allowed: Collection[str]) -> bool:
+    name = host_name(value)
+    if name == "localhost" or name.endswith(".localhost") or name in allowed:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+class HostMiddleware:
+    """Outermost, in single-user mode, and in header mode once
+    ``BUNGALOW_ALLOWED_HOSTS`` is set. A web page whose own name was
+    re-pointed at this address (DNS rebinding) is same-origin with the app:
+    in single-user mode every request is the admin, and in header mode
+    without a proxy secret the page can write the identity headers itself.
+    Such a request carries that name as its Host: only localhost, a bare
+    address (which can't be re-pointed) and the listed names are answered."""
+
+    def __init__(self, app: ASGIApp, *, allowed: Collection[str]) -> None:
+        self.app = app
+        self.allowed = frozenset(allowed)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            hosts = Headers(scope=scope).getlist("host")
+            if len(hosts) != 1 or not host_allowed(hosts[0], self.allowed):
+                response = JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": {
+                            "error": "host_not_allowed",
+                            "message": "This address isn't allowed here. Use"
+                            " localhost or the server's IP address, or add this name to"
+                            " BUNGALOW_ALLOWED_HOSTS.",
+                        }
+                    },
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 # --- request-body cap ---------------------------------------------------
 
 BODY_TOO_LARGE_DETAIL = "request body too large"
@@ -155,8 +226,11 @@ class BodyCapMiddleware:
         if upload_kind(scope["method"], scope["path"], headers) is not None:
             await self.app(scope, receive, send)
             return
+        cap = self.max_bytes
+        if scope["method"] == "PUT" and TEXT_EDIT_ROUTE.fullmatch(scope["path"]):
+            cap = max(cap, TEXT_EDIT_BODY_MAX_BYTES)
         declared = headers.get("content-length", "")
-        if declared.isdigit() and int(declared) > self.max_bytes:
+        if declared.isdigit() and int(declared) > cap:
             response = JSONResponse(status_code=413, content={"detail": BODY_TOO_LARGE_DETAIL})
             await response(scope, receive, send)
             return
@@ -167,7 +241,7 @@ class BodyCapMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_bytes:
+                if received > cap:
                     raise BodyTooLarge
             return message
 

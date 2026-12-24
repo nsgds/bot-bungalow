@@ -111,7 +111,7 @@ async def test_migration_023_keeps_every_row_and_adds_the_automatic_columns(
     db, before = await _migrated(tmp_path)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         for table, rows in before.items():
             columns = {
                 "conversations": CONVERSATION_ROWS,

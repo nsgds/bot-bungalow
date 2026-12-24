@@ -37,7 +37,7 @@ from test_streaming_routes import (
 
 from bungalow import attachments, compaction
 from bungalow.db import connect, db_path
-from bungalow.streamhub import hub
+from bungalow.streamhub import Generation, hub
 from bungalow.upstream import CLAMP_MARGIN_TOKENS, est_prompt_tokens
 
 JSON = {"Content-Type": "application/json"}
@@ -231,7 +231,7 @@ async def test_compact_writes_the_summary_and_the_payload_carries_the_block(
     # request leaves in the window, and what the result can hold — room
     # (8192 − 4352 = 3840) minus the system prompt and the kept tail.
     request = chat_bodies(fake_openai)[-1]
-    assert request["stream"] is False
+    assert request["stream"] is True
     kept_tail = [
         {"role": "user", "content": "q2"},
         {"role": "assistant", "content": "a2"},
@@ -424,7 +424,10 @@ async def test_compact_409_when_the_model_is_unavailable(
     await seed_model(app)
     conversation_id = await new_conversation(client)
     await exchanges(client, fake_openai, conversation_id, 3)
-    fake_openai.models = []
+    # A listing that names another model but not this one: definitive at
+    # once. (An EMPTY one right after the exchanges would be inside the
+    # endpoint's busy tail — availability.EndpointActivity — and proceed.)
+    fake_openai.models = ["another-model"]
     response = await compact(client, conversation_id)
     assert response.status_code == 409
     assert response.json()["detail"] == {"error": "model_unavailable", "reason": "model_not_listed"}
@@ -1304,3 +1307,62 @@ async def test_stop_during_the_compaction_preflight_answers_cancelled(
     )
     assert hub.get(conversation_id) is None or hub.get(conversation_id).done
     assert hub._preflights == {}
+
+
+async def test_a_summary_cut_off_is_refused_and_none_of_it_is_shown(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    fake_openai: CompactFake,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_tool_loop import answer, project_chat, send, sse, wait_until
+
+    _, chat = await project_chat(app, client)
+    for n in range(6):
+        answer(fake_openai, f"answer {n}")
+        assert (await send(client, chat, f"question {n}")).status_code == 201
+    gate = asyncio.Event()
+    fake_openai.script_stream(
+        ["They spoke", gate, " of"], finish_reason=None, done_frame=False
+    )
+    url = f"/api/conversations/{chat}"
+    started = await client.post(f"{url}/compact", json={}, headers=as_user("alice"))
+    assert started.status_code == 202, started.text
+    attached: list[int] = []
+    subscribe = Generation.subscribe
+
+    def counted(self: Generation, start: int = 0) -> Any:
+        attached.append(start)
+        return subscribe(self, start)
+
+    monkeypatch.setattr(Generation, "subscribe", counted)
+    reading = asyncio.create_task(client.get(f"{url}/stream", headers=as_user("alice")))
+    await wait_until(lambda: bool(attached))
+    gate.set()
+    events = sse(await reading)
+    assert [e["type"] for e in events if e["type"] in ("content", "reasoning")] == []
+    assert events[-1]["type"] == "error"
+    assert (await client.get(url, headers=as_user("alice"))).json()["summary"] is None
+
+
+async def test_stop_ends_a_summary_on_its_way(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: CompactFake
+) -> None:
+    from test_tool_loop import answer, bodies, project_chat, send, wait_until
+
+    _, chat = await project_chat(app, client)
+    for n in range(6):
+        answer(fake_openai, f"answer {n}")
+        assert (await send(client, chat, f"question {n}")).status_code == 201
+    fake_openai.script_stream(["They spoke", asyncio.Event(), " of"])
+    url = f"/api/conversations/{chat}"
+    await client.post(f"{url}/compact", json={}, headers=as_user("alice"))
+    await wait_until(lambda: len(bodies(fake_openai)) == 7)  # the summary is asked for
+    stopped = await client.post(f"{url}/cancel", json={}, headers=as_user("alice"))
+    assert stopped.status_code == 200, stopped.text
+    for _ in range(200):
+        detail = (await client.get(url, headers=as_user("alice"))).json()
+        if not detail["generating"]:
+            break
+        await asyncio.sleep(0.01)
+    assert (detail["generating"], detail["summary"]) == (False, None)

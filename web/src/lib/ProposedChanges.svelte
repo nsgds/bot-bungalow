@@ -52,7 +52,9 @@
 
   const shown = $derived(items.slice(0, SHOWN));
   const more = $derived(items.length - shown.length);
-  const open = $derived(items.filter((item) => !board.closed(item.proposal, item.row.change ?? null)));
+  const open = $derived(
+    items.filter((item) => item.proposal.copied !== true && !board.closed(item.proposal, item.row.change ?? null)),
+  );
   const blocked = $derived(
     running || board.applyingAll !== null || items.some((item) => board.isBusy(item.proposal.id)),
   );

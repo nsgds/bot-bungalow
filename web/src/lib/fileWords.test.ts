@@ -14,6 +14,7 @@ import {
   bulkDeleteQuestion,
   cantAttachReason,
   changedFilesLine,
+  changedSinceParts,
   conflictText,
   coverageHint,
   folderLabel,
@@ -177,6 +178,17 @@ describe("fileWords", () => {
     expect(lineText(newerVersionParts(version({ number: 6 })))).toBe("A newer version exists (version 6, uploaded with Replace).");
     expect(lineText(newerVersionParts(version({ number: 8, action: "reverted", restored_from: 3, writer: planner })))).toBe(
       "A newer version exists (version 8, put back to v3).",
+    );
+  });
+
+  it("M17: a hand edit reads as the person's own, and the editor's banner names the newer version", () => {
+    const now = new Date("2026-09-20T12:00:00Z");
+    expect(versionLine(version({ action: "hand_edited", writer: null }), now)).toBe(
+      "v2 · edited by you · 1.2 MB · 5 min ago",
+    );
+    const planner = { conversation_id: "c7", title: "Planner", number: 3 };
+    expect(lineText(changedSinceParts(version({ number: 6, action: "edited", writer: planner })))).toBe(
+      "This file changed since you started editing (version 6, edited by “Planner”).",
     );
   });
 

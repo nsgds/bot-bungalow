@@ -102,7 +102,7 @@ async def test_migration_019_keeps_every_row_and_starts_without_pictures(tmp_pat
     db, models, rows = await _migrated(tmp_path)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         cursor = await db.execute(
             f"SELECT {MODEL_COLUMNS}, tool_pictures, picture_tokens FROM model_settings"
             " ORDER BY id"

@@ -21,7 +21,7 @@ from typing import Any, Literal
 import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from bungalow import limits, mail, modes, projects
+from bungalow import codec, keyring, limits, mail, modes, projects
 from bungalow.db import DbConnection
 from bungalow.feed import feed
 from bungalow.identity import CurrentUser
@@ -61,7 +61,9 @@ async def project_mail(
 async def get_mail(mail_id: str, identity: CurrentUser, db: DbConnection) -> dict[str, Any]:
     """One piece in the wire shape with its text whole (Show all); 404 when
     there is no such piece of the caller's."""
-    piece = await mail.owned(db, mail_id, identity.uid)
+    piece = await mail.owned(db, mail_id, identity.uid) or await mail.owned_copy(
+        db, mail_id, identity.uid
+    )
     if piece is None:
         raise HTTPException(status_code=404, detail="mail not found")
     return mail.wire(piece, clip=mail.TEXT_MAX_CHARS)
@@ -163,6 +165,12 @@ async def _changed_chain(
     raise HTTPException(status_code=409, detail={"error": "not_paused", "paused": found["paused"]})
 
 
+def _arm(project_id: str, chain_ids: list[str]) -> None:
+    if codec.is_encrypted(project_id):
+        for chain_id in chain_ids:
+            keyring.arm_chain(chain_id, project_id)
+
+
 def _started(request: Request, uid: str, project_id: str) -> None:
     request.app.state.scheduler.wake()
     feed.refresh_project(uid, project_id)
@@ -201,9 +209,10 @@ async def resume_automatic(
     project_id: str, request: Request, identity: CurrentUser, db: DbConnection
 ) -> dict[str, Any]:
     """Resume the project's automatic replies: the project-wide Stop lifted,
-    and every run of replies paused by it, by a restart or by Project Mode
-    off going again — with the budgets it had (one paused at its limits
-    needs its own Allow). → ``{auto_paused: null, resumed: [chain ids]}``."""
+    and every run of replies paused by it, by a restart, by Project Mode off
+    or by an encrypted project's key leaving the server going again — with
+    the budgets it had (one paused at its limits needs its own Allow). →
+    ``{auto_paused: null, resumed: [chain ids]}``."""
     await projects.owned_project(project_id, identity, db)
     await db.execute(
         "UPDATE projects SET auto_paused = NULL WHERE id = ? AND owner_uid = ?",
@@ -211,11 +220,14 @@ async def resume_automatic(
     )
     cursor = await db.execute(
         "UPDATE mail_chains SET paused = NULL, banner_hidden_at = NULL WHERE project_id = ?"
-        " AND owner_uid = ? AND paused IN ('stopped', 'restart', 'mode_off') RETURNING id",
+        f" AND owner_uid = ? AND paused IN {mail.RESUMABLE!r} RETURNING id",
         (project_id, identity.uid),
     )
     resumed = [row["id"] for row in await cursor.fetchall()]
     await db.commit()
+    # A project's Stop pauses no chain, but every key went with it.
+    waiting = await mail.chains_waiting(db, project_id=project_id)
+    _arm(project_id, sorted({*resumed, *waiting}))
     _started(request, identity.uid, project_id)
     logger.info(
         "automatic replies resumed project=%s uid=%s chains=%d",
@@ -257,6 +269,7 @@ async def allow_chain(
         more = caps["hop_budget"]
     row = await _changed_chain(db, project_id, chain_id, identity.uid, sql, (more,))
     await db.commit()
+    _arm(project_id, [chain_id])
     _started(request, identity.uid, project_id)
     logger.info(
         "automatic replies allowed chain=%s uid=%s more=%d", chain_id, identity.uid, more
@@ -278,10 +291,11 @@ async def resume_chain(
         chain_id,
         identity.uid,
         "UPDATE mail_chains SET paused = NULL, banner_hidden_at = NULL"
-        " WHERE paused IN ('stopped', 'restart', 'mode_off')",
+        f" WHERE paused IN {mail.RESUMABLE!r}",
         (),
     )
     await db.commit()
+    _arm(project_id, [chain_id])
     _started(request, identity.uid, project_id)
     return chain_out(row, {})
 

@@ -57,6 +57,7 @@ async def test_header_identity(client: httpx.AsyncClient) -> None:
         "username": "alice",
         "is_admin": False,
         "may_create_projects": True,
+        "may_encrypt": False,
         "modes": {"project": True},
     }
 
@@ -69,6 +70,7 @@ async def test_username_defaults_to_uid(client: httpx.AsyncClient) -> None:
         "username": "u-bob",
         "is_admin": False,
         "may_create_projects": True,
+        "may_encrypt": False,
         "modes": {"project": True},
     }
 
@@ -135,7 +137,7 @@ async def test_single_user_pair(tmp_path: Path) -> None:
     async with client_for(off) as client:
         assert (await client.get("/api/me")).status_code == 401
 
-    on = make_settings(tmp_path / "on", single_user="me")
+    on = make_settings(tmp_path / "on", single_user="me", allowed_hosts=("testserver",))
     async with client_for(on) as client:
         response = await client.get("/api/me")
         assert response.status_code == 200
@@ -144,12 +146,13 @@ async def test_single_user_pair(tmp_path: Path) -> None:
             "username": "me",
             "is_admin": True,
             "may_create_projects": True,
+            "may_encrypt": False,
             "modes": {"project": False},
         }
 
 
 async def test_single_user_ignores_headers(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path / "data", single_user="me")
+    settings = make_settings(tmp_path / "data", single_user="me", allowed_hosts=("testserver",))
     async with client_for(settings) as client:
         response = await client.get("/api/me", headers=as_user("u-mallory", "mallory"))
         assert response.json() == {
@@ -157,6 +160,7 @@ async def test_single_user_ignores_headers(tmp_path: Path) -> None:
             "username": "me",
             "is_admin": True,
             "may_create_projects": True,
+            "may_encrypt": False,
             "modes": {"project": False},
         }
         assert await fetch_user_row(settings, "me") is not None
@@ -255,6 +259,7 @@ async def test_proxy_secret_right_value_resolves_identity(tmp_path: Path) -> Non
             "username": "alice",
             "is_admin": True,
             "may_create_projects": True,
+            "may_encrypt": False,
             "modes": {"project": False},
         }
         # The secret alone is not an identity: the uid rule still applies after it.
@@ -299,7 +304,9 @@ async def test_proxy_secret_empty_in_settings_is_off(tmp_path: Path) -> None:
 
 
 async def test_proxy_secret_ignored_in_single_user_mode(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path, single_user="me", proxy_secret=SECRET)
+    settings = make_settings(
+        tmp_path, single_user="me", proxy_secret=SECRET, allowed_hosts=("testserver",)
+    )
     async with client_for(settings) as c:
         response = await c.get("/api/me")
         assert response.status_code == 200
@@ -366,3 +373,51 @@ async def test_json_mutation_passes_through(client: httpx.AsyncClient) -> None:
         # 404, or 405 when a built web/dist adds the GET-only SPA catch-all —
         # either proves the middleware passed the request to the router.
         assert response.status_code in (404, 405), content_type
+
+
+# --- header bytes that aren't ASCII --------------------------------------------
+
+
+def raw(**headers: str | bytes) -> list[tuple[bytes, bytes]]:
+    """Headers as a proxy sends them: text as UTF-8, bytes as they are."""
+    names = {"uid": UID_HEADER, "groups": GROUPS_HEADER}
+    return [
+        (
+            names.get(name, name.replace("_", "-")).encode(),
+            value if isinstance(value, bytes) else value.encode("utf-8"),
+        )
+        for name, value in headers.items()
+    ]
+
+
+async def test_names_and_groups_are_read_as_utf8_and_a_uid_as_ever(tmp_path: Path) -> None:
+    settings = make_settings(
+        tmp_path / "data", admin_group="Gérants", projects_group="Équipe", proxy_secret=None
+    )
+    name = settings.username_header.lower().replace("-", "_")
+    async with client_for(settings) as client:
+        me = await client.get(
+            "/api/me", headers=raw(uid="u1", groups="Équipe|Gérants", **{name: "José 王"})
+        )
+        assert me.json()["username"] == "José 王"
+        assert me.json()["is_admin"] is True
+        assert me.json()["may_create_projects"] is True
+        # Not UTF-8: as before.
+        latin = await client.get("/api/me", headers=raw(uid="u1", **{name: b"Jos\xe9"}))
+        assert latin.json()["username"] == "José"
+        # The key of a person's data keeps the reading it was stored under.
+        other = await client.get("/api/me", headers=raw(uid="josé"))
+        assert other.json()["uid"] == "josé".encode().decode("latin-1")
+        assert other.json()["username"] == "josé"  # shown as it is written
+
+
+async def test_an_admin_and_a_secret_match_in_either_reading(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path / "data", admin_users=("josé",), proxy_secret="clé-secrète")
+    secret = settings.proxy_secret_header.lower().replace("-", "_")
+    async with client_for(settings) as client:
+        for sent in ("clé-secrète", "clé-secrète".encode("latin-1")):
+            me = await client.get("/api/me", headers=raw(uid="josé", **{secret: sent}))
+            assert me.status_code == 200, me.text
+            assert me.json()["is_admin"] is True
+        wrong = await client.get("/api/me", headers=raw(uid="josé", **{secret: "cle-secrete"}))
+        assert wrong.status_code == 401

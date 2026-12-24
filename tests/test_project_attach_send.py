@@ -397,8 +397,8 @@ async def test_a_larger_remake_is_weighed_as_it_came_out(
     real_write = copies.write_image
     grown = 5000
 
-    def larger(data_dir: Any, blob: str, dim: int) -> Any:
-        path = real_write(data_dir, blob, dim)
+    def larger(data_dir: Any, blob: str, dim: int, project_id: Any = None) -> Any:
+        path = real_write(data_dir, blob, dim, project_id)
         with path.open("ab") as handle:
             handle.write(b"\x00" * grown)
         return path

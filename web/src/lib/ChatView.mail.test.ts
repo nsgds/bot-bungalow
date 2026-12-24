@@ -137,7 +137,21 @@ vi.mock("./toggles", async (importOriginal) => {
   };
 });
 
+/* Each renderUserMarkdown call's source, to count re-renders. */
+const userRenders = vi.hoisted(() => ({ sources: [] as string[] }));
+vi.mock("./markdown", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./markdown")>();
+  return {
+    ...real,
+    renderUserMarkdown: (...args: Parameters<typeof real.renderUserMarkdown>) => {
+      userRenders.sources.push(args[0]);
+      return real.renderUserMarkdown(...args);
+    },
+  };
+});
+
 import ChatView from "./ChatView.svelte";
+import { reactive } from "./reactiveForTests.svelte";
 
 const RELOAD = "Your next reply will take longer: the model re-reads the whole conversation once.";
 
@@ -343,18 +357,95 @@ describe("mail in the transcript", () => {
     expect([...bubble.children].map((node) => node.className.split(" ")[0])).toEqual([
       "mail-block",
       "mail-block",
-      "user-text",
+      "user-md",
     ]);
     expect([...bubble.querySelectorAll(".mail-label")].map(text)).toEqual(["Note from Researcher", "Note from Critic"]);
     expect([...bubble.querySelectorAll(".mail-body")].map(text)).toEqual(["The plumber comes Tuesday.", "Second."]);
-    const mention = bubble.querySelector<HTMLAnchorElement>(".user-text a.mention")!;
+    const mention = bubble.querySelector<HTMLAnchorElement>(".user-md a.mention")!;
     expect(text(mention)).toBe("@Critic");
     expect(mention.getAttribute("href")).toBe("/c/c4");
-    expect(text(bubble.querySelector(".user-text"))).toBe("Thanks @Critic, see above.");
+    expect(text(bubble.querySelector(".user-md"))).toBe("Thanks @Critic, see above.");
     mention.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
     expect(routes).toEqual([{ kind: "chat", id: "c4" }]);
     /* The sender's name opens its chat too. */
     expect(bubble.querySelector(".mail-from")?.getAttribute("href")).toBe("/c/c3");
+  });
+
+  it("a mention opens its chat on a plain click only; a mention-shaped link in a reply opens nothing", async () => {
+    const forged = '<a class="mention" data-chat-id="c4" href="/c/c4">Critic</a> [Critic](/c/c4)';
+    state.details = [
+      detail({
+        messages: [
+          message({ id: "u1", role: "user", content: "ask @[#4 Critic]", turn_id: "u1" }),
+          message({ id: "a1", role: "assistant", content: forged, turn_id: "u1" }),
+        ],
+      }),
+    ];
+    const routes: unknown[] = [];
+    mountView({ onnavigate: (route: unknown) => routes.push(route) });
+    await until(() => document.querySelector(".user-md a.mention") !== null, "the mention");
+    /* Whether the view took the click; then jsdom is kept from navigating. */
+    const click = (node: Element, init: MouseEventInit = {}) => {
+      let taken = false;
+      const stop = (event: Event) => {
+        taken = event.defaultPrevented;
+        event.preventDefault();
+      };
+      window.addEventListener("click", stop);
+      node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...init }));
+      window.removeEventListener("click", stop);
+      return taken;
+    };
+    const mention = document.querySelector(".user-md a.mention")!;
+    expect(click(mention, { ctrlKey: true })).toBe(false);
+    expect(routes).toEqual([]);
+    expect(click(mention.querySelector("bdi")!)).toBe(true);
+    expect(routes).toEqual([{ kind: "chat", id: "c4" }]);
+    const reply = document.querySelector(".assistant-msg")!;
+    expect(reply.querySelector("[data-chat-id], a.mention")).toBeNull();
+    for (const link of reply.querySelectorAll("a")) expect(click(link)).toBe(false);
+    expect(routes).toEqual([{ kind: "chat", id: "c4" }]);
+  });
+
+  it("Copy on a user message gives a mention as the name shown (M15)", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    state.details = [
+      detail({
+        messages: [
+          message({ id: "u1", role: "user", content: "ask @[#4 Critic] and @[#9 Gone]", turn_id: "u1" }),
+          message({ id: "a1", role: "assistant", content: "ok", turn_id: "u1" }),
+        ],
+      }),
+    ];
+    mountView();
+    await until(() => document.querySelector('.user-tools button[aria-label="Copy message"]') !== null, "the button");
+    document.querySelector<HTMLButtonElement>('.user-tools button[aria-label="Copy message"]')!.click();
+    await until(() => writeText.mock.calls.length === 1, "the copy");
+    expect(writeText).toHaveBeenCalledWith("ask @Critic and @Gone");
+  });
+
+  it("a change to the chat list re-renders only the user text holding a mention (M15)", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
+    state.details = [
+      detail({
+        messages: [
+          message({ id: "u1", role: "user", content: "ask @[#4 Critic]", turn_id: "u1" }),
+          message({ id: "a1", role: "assistant", content: "ok", turn_id: "u1" }),
+          message({ id: "u2", role: "user", content: "no mention here", turn_id: "u2" }),
+          message({ id: "a2", role: "assistant", content: "ok", turn_id: "u2" }),
+        ],
+      }),
+    ];
+    const props = reactive({ id: "c1", onupdated: () => {}, chats: [...CHATS] });
+    component = mount(ChatView, { target: document.body, props });
+    await until(() => document.querySelectorAll(".user-md").length === 2, "both bubbles");
+    await settle();
+    userRenders.sources = [];
+    props.chats = CHATS.map((chat) => (chat.id === "c4" ? { ...chat, title: "Critic two" } : chat));
+    await until(() => text(document.querySelector(".user-md a.mention")) === "@Critic two", "the new title");
+    await settle();
+    expect(userRenders.sources).toEqual(["ask @[#4 Critic]"]);
   });
 
   it("a Simple chat's text is drawn as typed, token and all", async () => {
@@ -367,9 +458,9 @@ describe("mail in the transcript", () => {
       }),
     ];
     mountView({ chats: null });
-    await until(() => document.querySelector(".user-text") !== null, "the bubble");
-    expect(text(document.querySelector(".user-text"))).toBe("see @[#4 Critic]");
-    expect(document.querySelector(".user-text a")).toBeNull();
+    await until(() => document.querySelector(".user-md") !== null, "the bubble");
+    expect(text(document.querySelector(".user-md"))).toBe("see @[#4 Critic]");
+    expect(document.querySelector(".user-md a")).toBeNull();
     expect(document.querySelector(".waiting-mail")).toBeNull();
   });
 
@@ -482,7 +573,7 @@ describe("the meter and the notes waiting", () => {
     mountView();
     await until(() => document.querySelector(".meter") !== null, "the meter");
     expect(meterTitle()).toBe(
-      "12,000 tokens reported by the model at its last response, plus an estimated 400 for that response and 800 for the messages from other chats waiting here. Roughly 13,200 of 126,720.",
+      "12,000 tokens based on the model's count at its last response, plus an estimated 400 for that response and 800 for the messages from other chats waiting here. Roughly 13,200 of 126,720.",
     );
     expect(text(document.querySelector(".meter .nums"))).toBe("13.2k / 127k tokens");
     document.querySelector<HTMLButtonElement>(".waiting-toggle")!.click();
@@ -491,7 +582,7 @@ describe("the meter and the notes waiting", () => {
     await until(() => state.getCalls === 2, "the figures refetched");
     await until(() => !meterTitle().includes("waiting here"), "the part gone");
     expect(meterTitle()).toBe(
-      "12,000 tokens reported by the model at its last response, plus an estimated 400 for that response. Roughly 12,400 of 126,720.",
+      "12,000 tokens based on the model's count at its last response, plus an estimated 400 for that response. Roughly 12,400 of 126,720.",
     );
   });
 

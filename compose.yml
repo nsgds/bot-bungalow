@@ -22,7 +22,8 @@ services:
     # = 2 at once; up to pdf.RENDER_CONCURRENCY = 2 render children, each
     # under pdf.RENDER_MEMORY_BYTES (512 MB of address space, ~130 MB RSS
     # measured); up to limits.UPLOAD_CONCURRENCY = 4 upload bodies at ~2x
-    # their size while read, at the upload cap in force. What is left is
+    # their size while read, at the upload cap in force; one password derivation
+    # (256 MB, encrypted projects) at a time. What is left is
     # the send budget: a send holds ~1.7x its conversation's stored image
     # bytes while its request is built and sent, and a conversation whose
     # images exceed the budget is refused. 4g is the shipped value; 2g works
@@ -32,9 +33,24 @@ services:
     # again as swap, so the app would page (slowly) past the number it read
     # and sized its budgets by, and the OOM kill would come later, not never.
     memswap_limit: 4g
+    # No core dumps: a crash must not write an unlocked project's key, or the
+    # text it was decrypting, to disk.
+    ulimits:
+      core: 0
     # An OOM kill under that limit must not leave users without the app; a
     # deliberate `docker compose stop` still sticks.
     restart: unless-stopped
+    # A bare connection: it adds no log line, and says the server started and
+    # still listens, not that it answers (a hung one would pass).
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; socket.create_connection(('127.0.0.1', 8000), 3).close()"
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
     # Docker's json-file default never rotates. Takes effect when the
     # container is recreated (`docker compose up -d`), not on a restart.
     logging:
@@ -47,7 +63,6 @@ services:
     volumes:
       - ./data:/data
     environment:
-      - BUNGALOW_DATA_DIR
       - BUNGALOW_UID_HEADER
       - BUNGALOW_USERNAME_HEADER
       - BUNGALOW_GROUPS_HEADER
@@ -55,6 +70,7 @@ services:
       - BUNGALOW_ADMIN_GROUP
       - BUNGALOW_ADMIN_USERS
       - BUNGALOW_SINGLE_USER
+      - BUNGALOW_ALLOWED_HOSTS
       - BUNGALOW_UPSTREAM_TIMEOUT_S
       - BUNGALOW_MAX_UPLOAD_MB
       - BUNGALOW_MAX_IMAGE_DIM

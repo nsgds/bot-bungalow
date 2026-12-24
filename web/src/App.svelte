@@ -3,7 +3,11 @@
   import {
     api,
     ApiError,
+    BACKGROUND,
+    keyRequested,
     isProjectModeOff,
+    lockedProjectOf,
+    onProjectLocked,
     onProjectModeOff,
     type Conversation,
     type Me,
@@ -13,6 +17,7 @@
   } from "./lib/api";
   import { isFileDrag } from "./lib/attachments";
   import ChatView from "./lib/ChatView.svelte";
+  import Icon from "./lib/Icon.svelte";
   import NewChat from "./lib/NewChat.svelte";
   import RenameTitle from "./lib/RenameTitle.svelte";
   import {
@@ -24,8 +29,10 @@
     plainLeftClick,
     samePanel,
     sameRoute,
+    type PageRequest,
     type Route,
   } from "./lib/router";
+  import { mayLeave } from "./lib/leaveGuard";
   import Settings from "./lib/Settings.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import Trail from "./lib/Trail.svelte";
@@ -38,7 +45,11 @@
   } from "./lib/sidebarState";
   import { describeApiError } from "./lib/format";
   import { DELETE_CHAT_QUESTION, DELETE_CHAT_UNCHECKED, deleteChatQuestion } from "./lib/chatMail";
-  import { loadSettings, readScopedItem, writeScopedItem } from "./lib/toggles";
+  import { loadSettings, readScopedItem, scopedUid, writeScopedItem } from "./lib/toggles";
+  import { parseTimestamp, serverNow } from "./lib/time";
+  import { purgeKept } from "./lib/keptDraft";
+  import { forgetUnsent, purgeNewChats, purgeUnsent } from "./lib/unsentMemory";
+  import { dropAtLock } from "./lib/uploads.svelte";
   import {
     activity,
     activityAnnouncement,
@@ -81,6 +92,7 @@
    * did, and a refusal says off. */
   const projectMode = $derived(me === null ? !refusedEarly : me.modes.project);
   let models = $state<ModelOption[] | null>(null);
+  let modelsFailed = $state(false);
   /* Simple Mode's chats; a project's are in projectChats. */
   let conversations = $state<Conversation[]>([]);
   let projects = $state<Project[]>([]);
@@ -186,6 +198,8 @@
     void saveCollapsed(collapsed);
   }
   let loadError = $state<string | null>(null);
+  /* The server was told no user: a login that ran out, or none set up. */
+  let signInMissing = $state(false);
   let topbar = $state<HTMLElement | null>(null);
   let showButton = $state<HTMLButtonElement | null>(null);
   let sidebar = $state<{ focusToggle: () => void } | null>(null);
@@ -203,6 +217,7 @@
    * something automatic to show on one of its pages. */
   const loadActivityBar = () => import("./lib/ActivityBar.svelte");
   const loadProjectsHome = () => import("./lib/ProjectsHome.svelte");
+  const loadNewProjectPage = () => import("./lib/NewProjectPage.svelte");
 
   onMount(() => {
     window.addEventListener("dragover", guardFileDrag);
@@ -285,20 +300,30 @@
     if (event.type === "dragover" && event.dataTransfer) event.dataTransfer.dropEffect = "none";
   }
 
+  /* Asks every endpoint, so it takes as long as the slowest: nothing but the
+   * new-chat picker waits for it. */
+  async function loadModels(): Promise<void> {
+    modelsFailed = false;
+    try {
+      models = await api.models();
+    } catch {
+      modelsFailed = models === null;
+    }
+  }
+
   async function init() {
+    void loadModels();
     let identity: Me;
     try {
-      [identity, models, conversations] = await Promise.all([
-        api.me(),
-        api.models(),
-        api.conversations.list(),
-      ]);
+      [identity, conversations] = await Promise.all([api.me(), api.conversations.list()]);
     } catch (cause) {
+      signInMissing = cause instanceof ApiError && cause.status === 401;
       loadError = cause instanceof Error ? cause.message : String(cause);
       return;
     }
     me = refusedEarly ? { ...identity, modes: { ...identity.modes, project: false } } : identity;
     listLoaded = true;
+    void forgetKeptDrafts({ project: null, chats: conversations.map((row) => row.id) });
     /* The Projects home fetches its own on arrival. */
     if (projectMode && view.kind !== "projects") void refreshProjects();
     /* The remembered mode matters only on a page of neither mode. */
@@ -325,6 +350,11 @@
     else if (view.kind === "chat") void verifyExists(view.id);
   }
 
+  function retryLoad(): void {
+    loadError = null;
+    void init();
+  }
+
   async function refreshConversations() {
     try {
       conversations = await api.conversations.list();
@@ -337,19 +367,21 @@
     }
   }
 
-  async function refreshProjects(): Promise<void> {
+  async function refreshProjects(init: RequestInit = {}): Promise<void> {
     const asked = ++projectsAsked;
     const edits = projectEdits;
     try {
-      const rows = await api.projects.list();
+      const rows = await api.projects.list(init);
       /* A later GET answers instead; one sent before a local change asks again. */
       if (asked !== projectsAsked) return;
       if (edits !== projectEdits) {
-        void refreshProjects();
+        void refreshProjects(init);
         return;
       }
       projects = rows;
       projectsStatus = "ready";
+      void purgeOldText(rows);
+      void forgetKeptDrafts({ projects: rows.map((row) => row.id) });
     } catch {
       /* as above, once a list is held */
       if (asked === projectsAsked && projectsStatus === "loading") projectsStatus = "failed";
@@ -363,16 +395,18 @@
     untrack(() => void refreshProjects());
   });
 
-  async function loadProjectChats(projectId: string): Promise<void> {
+  async function loadProjectChats(projectId: string, init: RequestInit = {}): Promise<void> {
     if (projectChats?.projectId !== projectId) projectChats = { projectId, chats: null };
     /* An answer lands only while the page is still on this project, and
      * never over one found gone meanwhile (a GET out across its delete). */
     const lands = () => projectChats?.projectId === projectId && projectChats.error !== "missing";
     try {
-      const chats = await api.projects.conversations(projectId);
+      const chats = await api.projects.conversations(projectId, init);
       if (lands()) projectChats = { projectId, chats };
+      void forgetKeptDrafts({ project: projectId, chats: chats.map((row) => row.id) });
     } catch (cause) {
-      if (!lands() || projectChats === null) return;
+      /* Locked: the 423 listener has set what shows. */
+      if (!lands() || projectChats === null || lockedProjectOf(cause) !== null) return;
       const missing = cause instanceof ApiError && cause.status === 404;
       /* No answer keeps the rows already held (a refresh that failed must
        * not lose the open chat's row); only a 404 clears them. */
@@ -455,6 +489,12 @@
           if (stillOpen()) refusedChatId = id;
           return;
         }
+        /* Locked here: its project's page asks for the password. */
+        const locked = lockedProjectOf(cause);
+        if (locked !== null) {
+          if (stillOpen()) apply({ kind: "project", id: locked }, "replace");
+          return;
+        }
         /* a 404 (or no answer): not found, as before the lookup existed */
       }
     }
@@ -481,7 +521,13 @@
    * the URL whichever way it arrived (a refused address is not worth a Back
    * stop); the server enforces the same regardless of what the client
    * renders. */
-  function apply(route: View, mode: "push" | "replace" | "none"): void {
+  /* False when the person declined to leave unsaved work. */
+  function apply(route: View, mode: "push" | "replace" | "none"): boolean {
+    /* A person's own navigation checks for unsaved work first; a redirect
+     * the app makes (replace, none) does not. */
+    if (mode === "push" && !mayLeave()) return false;
+    /* A one-shot request belongs to the navigation that made it. */
+    pageRequest = null;
     let target = route;
     if (isAdminRoute(target) && me !== null && !me.is_admin) {
       target = { kind: "new" };
@@ -533,9 +579,43 @@
         }
       });
     }
+    return true;
+  }
+
+  /* The sidebar's waiting line and All files: the project's page on that
+   * tab. Already there, the page takes the request itself (a file open
+   * goes through its own leave checks). */
+  let pageRequest = $state<PageRequest | null>(null);
+  let pageRequests = 0;
+  function openProjectPage(id: string, tab: "files" | "chats", waiting = false): void {
+    const here = view.kind === "project" && view.id === id && !view.file;
+    if (here) {
+      drawerOpen = false;
+    } else if (!apply({ kind: "project", id }, "push")) {
+      return;
+    }
+    pageRequest = { projectId: id, tab, waiting, seq: ++pageRequests };
+  }
+
+  function newProject(): void {
+    apply({ kind: "projects-new" }, "push");
+  }
+
+  /* Back to where the New project page was opened from, in the app; else
+   * the Projects home in its place. */
+  function leaveNewProject(): void {
+    const from = (history.state as { from?: unknown } | null)?.from;
+    if (typeof from === "string" && parse(from) !== null) history.back();
+    else apply({ kind: "projects" }, "replace");
   }
 
   function onPopState(): void {
+    /* Declined: the page stays, and so does its URL — re-pushed, which
+     * drops any forward history. */
+    if (!mayLeave()) {
+      history.pushState(null, "", build(view));
+      return;
+    }
     const route = parse(location.pathname);
     if (route === null) apply({ kind: "new" }, "replace");
     else apply(route, "none");
@@ -561,10 +641,10 @@
     apply(route, "push");
   }
 
-  async function createProject(name: string): Promise<void> {
+  async function createProject(name: string, password?: string): Promise<void> {
     let project: Project;
     try {
-      project = await api.projects.create(name);
+      project = await api.projects.create(name, password);
     } catch (cause) {
       throw new Error(
         cause instanceof ApiError && cause.status === 403
@@ -573,7 +653,8 @@
       );
     }
     editProjects([project, ...projects]);
-    apply({ kind: "project", id: project.id }, "push");
+    /* From the New project page, the form's entry gives way to the project. */
+    apply({ kind: "project", id: project.id }, view.kind === "projects-new" ? "replace" : "push");
   }
 
   function projectRenamed(project: Project): void {
@@ -591,6 +672,24 @@
     } else if (projectEdits === editsAtPageOpen) {
       editProjects(projects.map((row) => (row.id === project.id ? { ...row, ...project } : row)));
     }
+  }
+
+  /* Whether a project is encrypted; null until the list says. */
+  function projectEncrypted(projectId: string): boolean | null {
+    const row = projects.find((project) => project.id === projectId);
+    if (row !== undefined) return row.encrypted === true;
+    return projectsStatus === "ready" ? false : null;
+  }
+
+  /* Unlocked or locked on its page: the row as the server has it now,
+   * whatever was edited meanwhile, and its chats read again. */
+  function projectKeyChanged(project: Project): void {
+    editProjects(
+      projects.some((row) => row.id === project.id)
+        ? projects.map((row) => (row.id === project.id ? project : row))
+        : [project, ...projects],
+    );
+    if (projectChats?.projectId === project.id) void loadProjectChats(project.id);
   }
 
   /* The project is gone with its chats. From its page (or one of its
@@ -781,8 +880,18 @@
         if (projectsTimer !== null) clearTimeout(projectsTimer);
         projectsTimer = setTimeout(() => {
           projectsTimer = null;
-          if (projectMode && cardsShown) void refreshProjects();
+          if (projectMode && cardsShown) void refreshProjects(BACKGROUND);
         }, LIST_REFRESH_MS);
+        return;
+      }
+      if (event.type === "locked") {
+        /* This browser may be the one that changed the password: its new
+         * cookie lands with the response, after the event. */
+        const projectId = event.project;
+        setTimeout(() => {
+          const row = projects.find((candidate) => candidate.id === projectId);
+          if (row?.encrypted === true && row.locked !== true) void checkUnlock(projectId);
+        }, LOCK_NOTICE_MS);
         return;
       }
       if (event.type !== "turn_ended" || event.outcome !== "done") return;
@@ -791,7 +900,7 @@
       if (listTimer !== null) clearTimeout(listTimer);
       listTimer = setTimeout(() => {
         listTimer = null;
-        if (projectMode && projectChats?.projectId === event.project) void loadProjectChats(event.project);
+        if (projectMode && projectChats?.projectId === event.project) void loadProjectChats(event.project, BACKGROUND);
       }, LIST_REFRESH_MS);
     });
     return () => {
@@ -800,12 +909,142 @@
       if (projectsTimer !== null) clearTimeout(projectsTimer);
     };
   });
+  /* A 423 from anywhere: the project is locked in this browser. Its cards
+   * lose their names; from one of its chats, its page shows the unlock form. */
+  let lockNotice = $state(0);
+  onMount(() =>
+    onProjectLocked((projectId) => {
+      /* Read first: emptying its chats drops the open chat's row, and with it the route. */
+      const here = routeProjectId === projectId;
+      const row = projects.find((candidate) => candidate.id === projectId);
+      if (rechecking.has(projectId)) return;
+      if (row?.encrypted === true && row.locked !== true) void lockedIfStill(projectId, here);
+      else projectLocked(projectId, here);
+    }),
+  );
+
+  /* A 423 for a project this tab holds unlocked may be stale (sent before an
+   * unlock that has since landed): ask once before clearing anything. One
+   * check per project at a time; 423s meanwhile, its own included, wait for it. */
+  const rechecking = new Set<string>();
+  async function lockedIfStill(projectId: string, here: boolean): Promise<void> {
+    rechecking.add(projectId);
+    let locked = true;
+    try {
+      locked = (await api.projects.get(projectId, BACKGROUND)).locked === true;
+    } catch {
+      /* a 423 or no answer: the lock is meant */
+    } finally {
+      rechecking.delete(projectId);
+    }
+    if (locked) projectLocked(projectId, here && routeProjectId === projectId);
+  }
+
+  /* An unlock that ended elsewhere, or by time, makes no 423 on a page that
+   * asks for nothing. While a page of an unlocked encrypted project is open
+   * the server is asked each minute, when the unlock is due to end, on a
+   * return to the tab, and when the feed says it locked. Only a clear answer
+   * locks: a lost connection does not. */
+  const KEY_CHECK_MS = 60_000;
+  const LOCK_NOTICE_MS = 1_000;
+  async function checkUnlock(projectId: string): Promise<void> {
+    /* This tab's own unlock or password change is on its way: its new cookie
+     * comes with the answer, and asking with the old one would say locked. */
+    if (rechecking.has(projectId) || keyRequested(projectId)) return;
+    let row: Project | null = null;
+    let locked = false;
+    try {
+      row = await api.projects.get(projectId, BACKGROUND);
+      locked = row.locked === true;
+    } catch (cause) {
+      locked = cause instanceof ApiError && cause.status === 423;
+    }
+    if (locked) projectLocked(projectId, routeProjectId === projectId);
+    else if (row) {
+      const { unlock_idle_at, unlock_ends_at } = row;
+      editProjects(projects.map((p) => (p.id === projectId ? { ...p, unlock_idle_at, unlock_ends_at } : p)));
+    }
+  }
+  const openUnlocked = $derived(
+    currentProject?.encrypted === true && currentProject.locked !== true ? currentProject.id : null,
+  );
+  const unlockDue = $derived.by((): number | null => {
+    if (openUnlocked === null) return null;
+    const ends = [currentProject?.unlock_idle_at, currentProject?.unlock_ends_at].flatMap((at) =>
+      at == null ? [] : [parseTimestamp(at).getTime()],
+    );
+    return ends.length === 0 ? null : Math.min(...ends);
+  });
+  $effect(() => {
+    const projectId = openUnlocked;
+    if (projectId === null) return;
+    const check = () => void checkUnlock(projectId);
+    const shown = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    const timer = setInterval(check, KEY_CHECK_MS);
+    document.addEventListener("visibilitychange", shown);
+    window.addEventListener("pageshow", shown);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", shown);
+      window.removeEventListener("pageshow", shown);
+    };
+  });
+  $effect(() => {
+    const projectId = openUnlocked;
+    if (projectId === null || unlockDue === null) return;
+    const wait = unlockDue - serverNow();
+    /* Past already, or beyond the minute check's next turn: that one asks. */
+    if (wait <= 0 || wait > KEY_CHECK_MS) return;
+    const timer = setTimeout(() => void checkUnlock(projectId), wait + 500);
+    return () => clearTimeout(timer);
+  });
+  /* Earlier versions kept unsent text of encrypted projects in this browser.
+   * Asked only of a list the server just gave: one this tab has held a while
+   * doesn't know a plain project made in another, whose text would go too. */
+  async function purgeOldText(rows: readonly Project[]): Promise<void> {
+    const uid = await scopedUid();
+    if (uid === null) return;
+    purgeNewChats(uid, rows.filter((row) => row.encrypted !== true).map((row) => row.id));
+  }
+  /* Unsaved drafts kept in this browser: those past their time, and those of
+   * chats a list just read no longer has. */
+  async function forgetKeptDrafts(known: Parameters<typeof purgeKept>[2]): Promise<void> {
+    const uid = await scopedUid();
+    if (uid !== null) purgeKept(uid, serverNow(), known);
+  }
+  $effect(() => {
+    const listed = projectChats;
+    if (listed?.chats && projectEncrypted(listed.projectId) === true) {
+      purgeUnsent(listed.chats.map((chat) => chat.id));
+    }
+  });
+
+  function projectLocked(projectId: string, here: boolean): void {
+    editProjects(
+      projects.map((row) =>
+        row.id === projectId
+          ? { ...row, locked: true, unlock_idle_at: null, unlock_ends_at: null }
+          : row,
+      ),
+    );
+    forgetUnsent(projectId);
+    dropAtLock(projectId);
+    if (projectChats?.projectId === projectId) projectChats = { projectId, chats: [] };
+    if (here) {
+      lockNotice += 1;
+      if (view.kind !== "project") apply({ kind: "project", id: projectId }, "replace");
+    }
+  }
+
   /* A page of Project Mode while it is off; a chat is one by its row, or by
    * the server's refusal when the row is not held. */
   const offPage = $derived.by((): boolean => {
     if (projectMode) return false;
     switch (view.kind) {
       case "projects":
+      case "projects-new":
       case "project":
       case "project-new":
         return true;
@@ -824,6 +1063,7 @@
       case "new":
         return "simple";
       case "projects":
+      case "projects-new":
       case "project":
       case "project-new":
         return "project";
@@ -848,7 +1088,12 @@
    * or reached by Back) is Simple Mode's home, once the list says so. With
    * the mode off it is the off page instead. */
   $effect(() => {
-    if (view.kind === "projects" && projectMode && projectsStatus === "ready" && !showModes) {
+    if (
+      (view.kind === "projects" || view.kind === "projects-new") &&
+      projectMode &&
+      projectsStatus === "ready" &&
+      !showModes
+    ) {
       untrack(() => apply({ kind: "new" }, "replace"));
     }
   });
@@ -869,9 +1114,11 @@
     }
     return {
       id: routeProjectId,
-      name: currentProject?.name ?? "Project",
+      name: currentProject === null ? "Project" : (currentProject.name ?? "Locked project"),
       chats: projectChats.chats,
       failed: projectChats.error === "failed",
+      encrypted: currentProject?.encrypted === true,
+      locked: currentProject?.locked === true,
     };
   });
   /* The projects' cards are on screen: the Projects home, or the sidebar's
@@ -907,6 +1154,8 @@
         return notFound ? "Not found" : "Conversation";
       case "projects":
         return "Projects";
+      case "projects-new":
+        return "New project";
       case "project":
         return "Project";
       case "project-new":
@@ -927,12 +1176,16 @@
     const projectsCrumb = { label: "Projects", route: { kind: "projects" } as Route };
     const inProject = (id: string) => [
       projectsCrumb,
-      { label: currentProject?.name ?? "Project", route: { kind: "project", id } as Route },
+      {
+        label: currentProject === null ? "Project" : (currentProject.name ?? "Locked project"),
+        route: { kind: "project", id } as Route,
+      },
     ];
     const settingsCrumb = { label: "Settings", route: { kind: "settings" } as Route };
     if (offPage) return [];
     switch (view.kind) {
       case "project":
+      case "projects-new":
         return [projectsCrumb];
       case "project-new":
         return inProject(view.id);
@@ -951,8 +1204,21 @@
   });
 </script>
 
-{#if loadError !== null}
-  <div class="fatal">Failed to load: {loadError}</div>
+{#if signInMissing}
+  <div class="fatal">
+    <p><strong>Bot Bungalow doesn't know who you are.</strong></p>
+    <p>If you were signed in, reload the page to sign in again.</p>
+    <p>
+      Setting it up? It has no login of its own. For yourself on this computer, start it with
+      <code>BUNGALOW_SINGLE_USER=yourname</code>. For several people, put it behind a proxy that signs them in:
+      see "Reverse-proxy auth" in the README.
+    </p>
+  </div>
+{:else if loadError !== null}
+  <div class="fatal">
+    <p>Failed to load: {loadError}</p>
+    <button type="button" class="secondary" onclick={retryLoad}>Try again</button>
+  </div>
 {:else}
   <div class="app">
     <Sidebar
@@ -976,8 +1242,10 @@
       activeProjectId={view.kind === "project" || view.kind === "project-new" ? view.id : null}
       {canCreateProjects}
       onopenproject={(id) => apply({ kind: "project", id }, "push")}
-      oncreateproject={createProject}
       onnewprojectchat={(id) => apply({ kind: "project-new", id }, "push")}
+      onprojectpage={openProjectPage}
+      onnewproject={newProject}
+      onopenfile={(id, file) => apply({ kind: "project", id, file }, "push")}
     />
     {#if drawerOpen}
       <!-- A pointer target; the drawer's own Hide is the keyboard path. -->
@@ -1012,22 +1280,27 @@
         {#if offPage}
           <h1>{heading}</h1>
         {:else if current !== null && !notFound}
-          <RenameTitle title={current.title} onsave={(title) => rename(current.id, title)} />
+          {#key current.id}
+            <RenameTitle id={current.id} title={current.title} onsave={rename} />
+          {/key}
           {#if modelLabel !== null}
-            <span class="chip model" class:in-project={current.project_id !== null}
-              >{modelLabel}</span
-            >
+            <span class="chip model" title={modelLabel}>{modelLabel}</span>
           {/if}
           {#if current.system_prompt_name !== null}
             <span class="chip prompt" title="System prompt">▸ {current.system_prompt_name}</span>
           {/if}
         {:else if view.kind === "project" && currentProject !== null}
           {@const project = currentProject}
-          <RenameTitle
-            title={project.name}
-            kind="project"
-            onsave={(name) => renameProject(project.id, name)}
-          />
+          {#if project.locked || project.name === null}
+            <h1>{project.name ?? "Locked project"}</h1>
+          {:else}
+            {#key project.id}
+              <RenameTitle id={project.id} title={project.name} kind="project" onsave={renameProject} />
+            {/key}
+          {/if}
+          {#if project.encrypted}
+            <span class="chip" title="Encrypted project"><Icon name="lock" /><span class="sr-only">Encrypted</span></span>
+          {/if}
         {:else}
           <h1>{heading}</h1>
         {/if}
@@ -1074,16 +1347,26 @@
           </div>
         </div>
       {:else if view.kind === "new"}
-        <NewChat {models} isAdmin={me?.is_admin ?? false} {oncreated} {navigate} />
+        <NewChat
+          {models}
+          {modelsFailed}
+          onretrymodels={() => void loadModels()}
+          isAdmin={me?.is_admin ?? false}
+          {oncreated}
+          {navigate}
+        />
       {:else if view.kind === "project-new"}
         {@const newChatProject = view.id}
         {#key view.id}
           <NewChat
             {models}
+            {modelsFailed}
+            onretrymodels={() => void loadModels()}
             isAdmin={me?.is_admin ?? false}
             {oncreated}
             {navigate}
             projectId={view.id}
+            encrypted={projectEncrypted(newChatProject)}
             chats={mentionChats(view.id)}
             chatsFailed={mentionChatsFailed(view.id)}
             onrefreshchats={() => refreshProjectChats(newChatProject)}
@@ -1095,8 +1378,17 @@
             projects={me === null || projectsStatus === "loading" ? null : projects}
             failed={projectsStatus === "failed"}
             canCreate={canCreateProjects}
-            oncreate={createProject}
             onopen={(id: string) => apply({ kind: "project", id }, "push")}
+            onnew={newProject}
+          />
+        {/await}
+      {:else if view.kind === "projects-new"}
+        {#await loadNewProjectPage() then newProjectPage}
+          <newProjectPage.default
+            canCreate={canCreateProjects}
+            mayEncrypt={me?.may_encrypt ?? false}
+            oncreate={createProject}
+            oncancel={leaveNewProject}
           />
         {/await}
       {:else if view.kind === "project"}
@@ -1109,9 +1401,15 @@
               chatsFailed={projectChats?.projectId === view.id && projectChats.error === "failed"}
               {navigate}
               onloaded={projectLoaded}
+              onkeychanged={projectKeyChanged}
+              {lockNotice}
               ondeleted={projectDeleted}
               onanswer={openAndAnswer}
               onmailchanged={() => refreshProjectChats(view.kind === "project" ? view.id : null)}
+              request={pageRequest}
+              onrequestdone={(seq: number) => {
+                if (pageRequest?.seq === seq) pageRequest = null;
+              }}
             />
           {/key}
         {/await}
@@ -1125,6 +1423,7 @@
           {#key view.id}
             <ChatView
               id={view.id}
+              encrypted={routeProjectId === null ? false : projectEncrypted(routeProjectId)}
               pendingSend={view.pendingSend}
               pendingAttachments={view.pendingAttachments}
               pendingReasoningLevel={view.pendingReasoningLevel}
@@ -1250,6 +1549,15 @@
     white-space: nowrap;
   }
 
+  /* M15: shown on a phone and in a project chat too; it gives way before
+   * the title (the trail gives way first), down to a few letters. */
+  .chip.model {
+    flex-shrink: 10;
+    min-width: 3.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .chip.prompt {
     flex-shrink: 1;
     min-width: 0;
@@ -1304,11 +1612,6 @@
     /* ChatView's prompt button names the prompt (M4; the M3 strip before
      * it); on a phone the chip only starves the title of width. */
     .chip.prompt {
-      display: none;
-    }
-
-    /* In a project chat the trail takes the model chip's place. */
-    .chip.model.in-project {
       display: none;
     }
   }

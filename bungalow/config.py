@@ -5,6 +5,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from bungalow.log import logger
+from bungalow.security import listed_host
+
 
 @dataclass(frozen=True, slots=True)
 class Settings:
@@ -36,12 +39,16 @@ class Settings:
     # The group whose members may create projects; empty = everyone. Owning
     # a project is enough to read, chat in and delete it either way.
     projects_group: str = ""
+    # Host names answered besides localhost and bare addresses
+    # (security.HostMiddleware): single-user mode always, header mode when set.
+    allowed_hosts: tuple[str, ...] = ()
     # M9.2a: the project file store's defaults, in MiB — the per-file cap,
     # the per-person quota and the free-disk floor below which uploads stop.
     # bungalow.limits lets an admin override each at runtime.
     project_file_max_mb: int = 1024
     project_quota_mb: int = 10240
-    min_free_disk_mb: int = 20480
+    # None: worked out from the disk (limits.default_of).
+    min_free_disk_mb: int | None = None
     # How many tool steps one reply in a project chat may take; bungalow.limits
     # lets an admin override it at runtime.
     max_tool_steps: int = 20
@@ -64,6 +71,15 @@ def _default_data_dir() -> Path:
     return Path("data")
 
 
+def outside_volume(data_dir: Path) -> bool:
+    """In a container, whether the data sits in the container's own layer —
+    no mount at it or above it — and so goes when the container is recreated."""
+    if not any(Path(mark).exists() for mark in ("/.dockerenv", "/run/.containerenv")):
+        return False
+    here = data_dir.resolve()
+    return not any(os.path.ismount(p) for p in (here, *here.parents) if p != p.parent)
+
+
 def _value(source: Mapping[str, str], name: str, default: str) -> str:
     """The variable's value, or ``default`` when it is absent OR EMPTY.
     Compose's bare pass-through (``- BUNGALOW_X``) hands the container an
@@ -76,12 +92,45 @@ def _value(source: Mapping[str, str], name: str, default: str) -> str:
     return source.get(name) or default
 
 
+def _number[N: (int, float)](
+    source: Mapping[str, str], name: str, default: str, kind: type[N], *, least: float = 0
+) -> N:
+    value = _value(source, name, default).strip()
+    try:
+        number = kind(value)
+    except ValueError:
+        raise ValueError(f"{name}={value} is not a number") from None
+    if not least <= number < float("inf"):
+        raise ValueError(f"{name}={value} must be at least {least:g}")
+    return number
+
+
+_OFF_WORDS = {"false", "0", "no", "off"}
+_ON_WORDS = {"true", "1", "yes", "on"}
+
+
+def _single_user(source: Mapping[str, str]) -> str | None:
+    """The one user's name; blank = off. The variable holds a NAME, and every
+    request is that user and an admin, so a word meant as "off" refuses to
+    start rather than switching sign-in off for everyone."""
+    name = (source.get("BUNGALOW_SINGLE_USER") or "").strip()
+    if name.lower() in _OFF_WORDS:
+        raise ValueError(
+            f"BUNGALOW_SINGLE_USER={name} is not a user name: any value turns single-user mode"
+            " on (every visitor is an admin). Unset the variable to turn it off."
+        )
+    if name.lower() in _ON_WORDS:
+        logger.warning("BUNGALOW_SINGLE_USER is a user name: this user is called %r", name)
+    return name or None
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """Build Settings from `env` (default: os.environ). Pure — creates no directories."""
     source = os.environ if env is None else env
-    if "BUNGALOW_DATA_DIR" in source:
-        data_dir = Path(source["BUNGALOW_DATA_DIR"])
-    else:
+    # Empty reads as unset: compose passes it through bare, and an empty
+    # path would put the database in the working directory, off the volume.
+    data_dir = Path(source["BUNGALOW_DATA_DIR"]) if source.get("BUNGALOW_DATA_DIR") else None
+    if data_dir is None:
         data_dir = _default_data_dir()
     admin_users = tuple(
         uid.strip() for uid in source.get("BUNGALOW_ADMIN_USERS", "").split(",") if uid.strip()
@@ -95,20 +144,25 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         groups_header=_value(source, "BUNGALOW_GROUPS_HEADER", "X-Forwarded-Groups"),
         # An empty separator would make str.split raise on EVERY request.
         groups_separator=_value(source, "BUNGALOW_GROUPS_SEPARATOR", "|"),
-        admin_group=source.get("BUNGALOW_ADMIN_GROUP", "admins"),
+        admin_group=source.get("BUNGALOW_ADMIN_GROUP", "admins").strip(),
         admin_users=admin_users,
-        single_user=source.get("BUNGALOW_SINGLE_USER") or None,
+        single_user=_single_user(source),
+        allowed_hosts=tuple(
+            name
+            for host in source.get("BUNGALOW_ALLOWED_HOSTS", "").split(",")
+            if (name := listed_host(host))
+        ),
         # 0 (the default) = no upstream timeout: the visible elapsed timer and
         # Cancel are the escape. Positive = idle-gap net between streamed
         # chunks (see upstream.make_client).
         # The four numeric reads go through _value too: ``float("")`` would
         # crash-loop the container under restart: unless-stopped.
-        upstream_timeout_s=float(_value(source, "BUNGALOW_UPSTREAM_TIMEOUT_S", "0")),
+        upstream_timeout_s=_number(source, "BUNGALOW_UPSTREAM_TIMEOUT_S", "0", float),
         # Per-attachment byte cap and the image downscale bound (max(w, h)).
-        max_upload_mb=int(_value(source, "BUNGALOW_MAX_UPLOAD_MB", "20")),
-        max_image_dim=int(_value(source, "BUNGALOW_MAX_IMAGE_DIM", "2048")),
-        pdf_max_pages=int(_value(source, "BUNGALOW_PDF_MAX_PAGES", "20")),
-        max_body_kb=int(_value(source, "BUNGALOW_MAX_BODY_KB", "256")),
+        max_upload_mb=_number(source, "BUNGALOW_MAX_UPLOAD_MB", "20", int),
+        max_image_dim=_number(source, "BUNGALOW_MAX_IMAGE_DIM", "2048", int, least=16),
+        pdf_max_pages=_number(source, "BUNGALOW_PDF_MAX_PAGES", "20", int),
+        max_body_kb=_number(source, "BUNGALOW_MAX_BODY_KB", "256", int, least=16),
         # Set-but-empty is OFF, not "require an empty secret": compose's bare
         # pass-through hands the container "" whenever the host has none, and
         # a required empty secret would lock every such deployment out.
@@ -121,12 +175,16 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             source, "BUNGALOW_PROXY_SECRET_HEADER", "X-Bungalow-Proxy-Secret"
         ),
         projects_group=_value(source, "BUNGALOW_PROJECTS_GROUP", "").strip(),
-        project_file_max_mb=int(_value(source, "BUNGALOW_PROJECT_FILE_MAX_MB", "1024")),
-        project_quota_mb=int(_value(source, "BUNGALOW_PROJECT_QUOTA_MB", "10240")),
-        min_free_disk_mb=int(_value(source, "BUNGALOW_MIN_FREE_DISK_MB", "20480")),
-        max_tool_steps=int(_value(source, "BUNGALOW_MAX_TOOL_STEPS", "20")),
-        max_file_changes=int(_value(source, "BUNGALOW_MAX_FILE_CHANGES", "32")),
-        max_messages=int(_value(source, "BUNGALOW_MAX_MESSAGES", "8")),
-        hop_budget=int(_value(source, "BUNGALOW_HOP_BUDGET", "10")),
-        auto_cap=int(_value(source, "BUNGALOW_AUTO_CAP", "1")),
+        project_file_max_mb=_number(source, "BUNGALOW_PROJECT_FILE_MAX_MB", "1024", int),
+        project_quota_mb=_number(source, "BUNGALOW_PROJECT_QUOTA_MB", "10240", int),
+        min_free_disk_mb=(
+            _number(source, "BUNGALOW_MIN_FREE_DISK_MB", "0", int)
+            if source.get("BUNGALOW_MIN_FREE_DISK_MB")
+            else None
+        ),
+        max_tool_steps=_number(source, "BUNGALOW_MAX_TOOL_STEPS", "20", int),
+        max_file_changes=_number(source, "BUNGALOW_MAX_FILE_CHANGES", "32", int),
+        max_messages=_number(source, "BUNGALOW_MAX_MESSAGES", "8", int),
+        hop_budget=_number(source, "BUNGALOW_HOP_BUDGET", "10", int),
+        auto_cap=_number(source, "BUNGALOW_AUTO_CAP", "1", int),
     )

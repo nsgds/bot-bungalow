@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bungalow"
-version = "0.2.2"
+version = "0.3.0"
 description = "Bot Bungalow: a minimal, self-hosted, multi-user LLM chat frontend"
 readme = "README.md"
 license = "0BSD"
@@ -14,9 +14,10 @@ dependencies = [
     "uvicorn[standard]",
     "aiosqlite",
     "httpx",
-    "pillow",
+    "pillow>=13",
     "python-multipart",
     "pypdfium2",
+    "cryptography>=44",
 ]
 
 [project.optional-dependencies]
@@ -30,7 +31,7 @@ dev = [
 include = ["bungalow*"]
 
 [tool.setuptools.package-data]
-bungalow = ["migrations/*.sql"]
+bungalow = ["migrations/*.sql", "migrations/down/*.sql"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

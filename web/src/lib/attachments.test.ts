@@ -30,6 +30,7 @@ import {
   pageRanges,
   pageSetLabel,
   pastedName,
+  pastesAsText,
   isLargeForContext,
   MAX_ATTACHMENTS,
   partitionForModel,
@@ -232,6 +233,38 @@ describe("describeUploadError", () => {
     expect(describeUploadError(new TypeError("Failed to fetch"))).toBe(
       "Upload failed: network error.",
     );
+  });
+});
+
+describe("pastesAsText", () => {
+  const files = [new File(["p"], "image.png", { type: "image/png" })];
+  const clip = (text: string, html = "") =>
+    ({ getData: (kind: string) => (kind === "text/plain" ? text : kind === "text/html" ? html : "") }) as DataTransfer;
+
+  it.each([
+    ["a table copied from a spreadsheet", clip("a\tb\n1\t2", "<table><tr><td>a</td></tr></table>"), true],
+    ["words copied from a document", clip("Some words", "<p>Some words</p><img src=x>"), true],
+    ["text without html", clip("Some words"), true],
+    ["no text: a screenshot", clip(""), false],
+    ["blank text", clip(" \n"), false],
+    ["a picture's address", clip("https://example.org/cat.png"), false],
+    ["a picture copied from a page, its description as text", clip("A cat", '<meta><img src="x" alt="A cat">'), false],
+    ["the file's name", clip("image.png"), false],
+    ["its path", clip("/home/me/Pictures/image.png"), false],
+    ["a Windows path", clip("C:\\me\\image.png"), false],
+    ["a file address", clip("file:///home/me/image.png\r\n"), false],
+    ["another file's name is text", clip("notes.png"), true],
+    ["a heading", clip("# Notes for Monday"), true],
+    ["numbered with #", clip("#1 first item\n#2 second item"), true],
+    ["an address list with a comment", clip("# copied\r\nfile:///home/me/image.png"), false],
+  ])("%s", (_name, data, asText) => {
+    expect(pastesAsText(data, files)).toBe(asText);
+  });
+
+  it("a file address is read decoded, and every line must name a file", () => {
+    const named = [new File(["p"], "my cat.png"), new File(["p"], "b.png")];
+    expect(pastesAsText(clip("file:///x/my%20cat.png\nfile:///x/b.png"), named)).toBe(false);
+    expect(pastesAsText(clip("my cat.png\nis a nice picture"), named)).toBe(true);
   });
 });
 
@@ -725,12 +758,19 @@ describe("Composer attachments (mounted)", () => {
 
     const pasted = new File(["p"], "image.png", { type: "image/png" });
     const paste = new Event("paste", { bubbles: true, cancelable: true });
-    Object.defineProperty(paste, "clipboardData", { value: { files: [pasted] } });
+    Object.defineProperty(paste, "clipboardData", { value: { files: [pasted], getData: () => "" } });
     document.querySelector("textarea")!.dispatchEvent(paste);
     flushSync();
     expect(paste.defaultPrevented).toBe(true);
     expect(state.uploads).toHaveLength(2);
     expect((state.uploads[1].args[0] as File).name).toBe("image.png");
+
+    /* Text with a picture of itself (Office): the text, by the browser. */
+    const both = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(both, "clipboardData", { value: { files: [pasted], getData: () => "a\tb" } });
+    document.querySelector("textarea")!.dispatchEvent(both);
+    expect(both.defaultPrevented).toBe(false);
+    expect(state.uploads).toHaveLength(2);
 
     /* A text-only paste is left to the textarea. */
     const textPaste = new Event("paste", { bubbles: true, cancelable: true });

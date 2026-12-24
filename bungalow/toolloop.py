@@ -77,6 +77,9 @@ KEPT_ENDS = bool(tools.arm("KEPT_ENDS", 1))
 PROPOSAL_REPEAT_END = tools.arm("REPEAT_END", 3, low=2, high=100)
 # The message limit's kept end. Off, a resend past it goes on to the guard.
 MESSAGES_KEPT_END = bool(tools.arm("MESSAGES_KEPT", 1))
+# An ok write's text of at most this many characters replays as sent within
+# its own reply; longer, and in every later reply, its stand-in.
+WRITE_REPLAY_CAP = tools.arm("WRITE_REPLAY_CAP", 32000, high=1_000_000)
 # What the loop guard found repeated, named on its end (``repeated``).
 REPEATED_FILE_CALL, REPEATED_MESSAGE, REPEATED_LISTING = "file_call", "message", "list_chats"
 _REPEATED = {
@@ -153,13 +156,15 @@ def end_detail(
     pending: bool = False,
     repeated: str = REPEATED_FILE_CALL,
     relayed: int = 0,
+    unread: bool = False,
 ) -> str:
     """The sentence an early end's ``detail`` carries — the client's notice,
     so an older client's generic wording still reads. ``pictures``: worded
     by the picture budget the reply had used up (``TurnEnded``), not as a
     repeated call; ``viewed``: an out-of-room end of a reply that had shown
-    pictures; ``repeated``: what a loop guard found repeated (a file call, a
-    message, the chat list); ``relayed``: the refused writes a step-limit
+    pictures; ``unread``: one of a reply that had only written;
+    ``repeated``: what a loop guard found repeated (a file call, a message,
+    the chat list); ``relayed``: the refused writes a step-limit
     end is put down to (``TurnEnded.relayed``) — it then says so
     (``relayed_end_reason``), with no advice.
     ``files``, what taking the reply back did to its files
@@ -206,6 +211,11 @@ def end_detail(
         if said or pending:
             return tail(what, "Try rephrasing.")
         return f"{what} Nothing was kept — your message is back in the composer; try rephrasing."
+    if reason == OUT_OF_ROOM and unread:
+        return tail(
+            f"Ran out of room{after_steps(steps)}: what it wrote didn't fit in this chat.",
+            "Ask for less at once.",
+        )
     if reason == OUT_OF_ROOM:
         return tail(
             f"Ran out of room{after_steps(steps)}: what it read didn't fit in this chat.",
@@ -401,6 +411,8 @@ class TurnState:
     steps: int = 0
     counts: Counter[tuple[str, str]] = field(default_factory=Counter)
     used_ids: set[str] = field(default_factory=set)
+    # Whether a step called anything but a write or a message.
+    read: bool = False
     # The previous request's prompt_tokens: the prefix of the next one.
     measured: int | None = None
     last_created: str | None = None
@@ -749,21 +761,22 @@ def replayed_call(
     written: bool = True,
     refused: bool = False,
 ) -> Mapping[str, Any]:
-    """A committed call as every later request replays it: a write_file's
-    content or an append_file's text replaced by its ``stand_in`` when that
-    makes the arguments shorter, so a file written in parts doesn't replay
-    every part on every later step — the same text each time, so a prefix
-    cache holds. Only a call whose result was ``ok`` goes through here, one
-    refused for want of room (not ``saved``: replayed whole it would
-    overflow the room its refusal found, and its result asks for a Compact,
-    not a retry), and a write kept as a proposal (not ``written``: always
-    the stand-in, edit_file's new text too, so a proposal never reads as
-    written nor fills the room); any other that failed or didn't run
-    replays as stored, since its result asks for the same content again —
-    except in a reply that carried another chat's words, where it is
-    ``refused``: always the "not saved" stand-in, edit_file's new text too.
-    The stored row never changes; edit_file's texts otherwise replay as
-    stored."""
+    """A committed call as later requests replay it, once it no longer
+    replays as sent (``replays_raw``: later replies, or a text over
+    ``WRITE_REPLAY_CAP``): a write_file's content or an append_file's text
+    replaced by its ``stand_in`` when that makes the arguments shorter, so a
+    file written in parts doesn't replay every part in every later reply —
+    the same text each time, so a prefix cache holds. Only a call whose
+    result was ``ok`` goes through here, one refused for want of room (not
+    ``saved``: replayed whole it would overflow the room its refusal found,
+    and its result asks for a Compact, not a retry), and a write kept as a
+    proposal (not ``written``: always the stand-in, edit_file's new text
+    too, so a proposal never reads as written nor fills the room); any
+    other that failed or didn't run replays as stored, since its result
+    asks for the same content again — except in a reply that carried
+    another chat's words, where it is ``refused``: always the "not saved"
+    stand-in, edit_file's new text too. The stored row never changes;
+    edit_file's texts otherwise replay as stored."""
     key = (_REFUSED_OF if refused or not written else _CONTENT_OF).get(call.get("name") or "")
     parsed = _parsed(call) if key is not None else None
     if parsed is None or not isinstance(parsed.get(key), str):
@@ -803,9 +816,25 @@ def room_left(room: int, prompt: int, message: Mapping[str, Any]) -> int:
     return room - prompt - upstream.est_prompt_tokens([message])
 
 
+def replays_raw(call: Mapping[str, Any], *, running: bool) -> bool:
+    """Whether an ok write replays as sent: in the running reply, when its
+    text is at most ``WRITE_REPLAY_CAP`` characters — unless the request
+    doesn't fit that way, when the history replays the reply's ok writes as
+    stand-ins instead (``turnrun._assemble_history``'s ``raw_writes``)."""
+    if not running:
+        return False
+    key = _CONTENT_OF.get(call.get("name") or "")
+    parsed = _parsed(call) if key is not None else None
+    text = parsed.get(key) if parsed is not None else None
+    return isinstance(text, str) and len(text) <= WRITE_REPLAY_CAP
+
+
 def replayed_step(calls: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """A step's stored calls as the next request replays them once every
-    write commits: each at its longest stand-in (``LONGEST_NUMBER``)."""
+    write commits: each at its longest stand-in (``LONGEST_NUMBER``) — what
+    the request falls back to when the raw replay of the reply's writes
+    doesn't fit (``replays_raw``), so a write is never judged by more room
+    than its stand-in takes."""
     return [replayed_call(call, number=LONGEST_NUMBER) for call in calls]
 
 

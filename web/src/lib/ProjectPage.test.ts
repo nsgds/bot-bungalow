@@ -13,6 +13,7 @@ import type { Conversation, FeedEvent, Project } from "./api";
 import { applyEvent, clearActivity } from "./projectFeed.svelte";
 import ProjectPage from "./ProjectPage.svelte";
 import source from "./ProjectPage.svelte?raw";
+import { clearLeaveGuard, setLeaveGuard } from "./leaveGuard";
 import ProjectPageHost from "./ProjectPageHost.test.svelte";
 
 const scoped = vi.hoisted(() => ({
@@ -984,5 +985,97 @@ describe("the Chats list, live", () => {
     expect(source).toMatch(/\.chat-busy \{[^}]*width: 0\.7rem;/);
     expect(source).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*\.chat-busy \{\s*animation: none;/);
     expect(source).not.toMatch(/\sstyle=/);
+  });
+});
+
+/* M19: the sidebar's one-shot ask (the waiting line, All files), taken as
+ * a click on its tab would be. */
+describe("the sidebar's page request", () => {
+  type Host = { ask: (request: unknown) => void; done: number[] };
+  const host = () => component as unknown as Host;
+  const waitingBody = (questions: unknown[]) => ({
+    body: { view: "waiting", questions, answers: [], answering: [] },
+  });
+  const question = {
+    id: "q1",
+    number: 7,
+    kind: "request",
+    state: "queued",
+    hold: null,
+    from: { id: "c1", number: 1, title: "Beds" },
+    to: { id: "c2", number: 2, title: "Soil" },
+    request_number: null,
+    text: "Which soil?",
+    text_chars: 11,
+    created_at: "2026-09-30T10:00:00Z",
+    queued_at: "2026-09-30T10:00:00Z",
+  };
+
+  it("waiting: Chats is shown and saved as a choice, and the Waiting list's heading takes focus", async () => {
+    on("GET", "/api/projects/p1/mail?view=waiting", () => waitingBody([question]));
+    await mountPage();
+    expect(tab("files").getAttribute("aria-selected")).toBe("true");
+    host().ask({ projectId: "p1", tab: "chats", waiting: true, seq: 1 });
+    flushSync();
+    await vi.waitFor(() => expect(host().done).toEqual([1]));
+    expect(tab("chats").getAttribute("aria-selected")).toBe("true");
+    expect(scoped.writes).toContainEqual(["bungalow.projectTab.project.p1", "chats"]);
+    expect(document.activeElement?.id).toBe("questions-waiting-title");
+  });
+
+  it("waiting, asked as the page mounts (the shell's navigation): the heading still takes focus", async () => {
+    scoped.values["bungalow.projectTab.project.p1"] = "chats";
+    on("GET", "/api/projects/p1/mail?view=waiting", () => waitingBody([question]));
+    await mountPage({ initialRequest: { projectId: "p1", tab: "chats", waiting: true, seq: 9 } });
+    await vi.waitFor(() => expect(host().done).toEqual([9]));
+    expect(document.activeElement?.id).toBe("questions-waiting-title");
+  });
+
+  it("waiting with nothing left by the time the list lands: the Chats tab takes focus", async () => {
+    await mountPage();
+    host().ask({ projectId: "p1", tab: "chats", waiting: true, seq: 2 });
+    flushSync();
+    await vi.waitFor(() => expect(host().done).toEqual([2]));
+    expect(document.activeElement).toBe(tab("chats"));
+  });
+
+  it("All files: the Files tab, from Chats; honoured while already on the page", async () => {
+    scoped.values["bungalow.projectTab.project.p1"] = "chats";
+    await mountPage();
+    await vi.waitFor(() => expect(tab("chats").getAttribute("aria-selected")).toBe("true"));
+    host().ask({ projectId: "p1", tab: "files", waiting: false, seq: 3 });
+    flushSync();
+    await vi.waitFor(() => expect(host().done).toEqual([3]));
+    expect(tab("files").getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("another project's request is ignored and never reported done", async () => {
+    await mountPage();
+    host().ask({ projectId: "p2", tab: "chats", waiting: false, seq: 4 });
+    flushSync();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(host().done).toEqual([]);
+    expect(tab("files").getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("with a file open and unsaved work, a declined leave keeps the file and the tab", async () => {
+    await mountPage();
+    await vi.waitFor(() => expect(document.querySelector('[data-entry="f1"] a')).not.toBeNull());
+    document.querySelector<HTMLAnchorElement>('[data-entry="f1"] a')!.click();
+    flushSync();
+    await vi.waitFor(() => expect(document.querySelector(".file-viewer")).not.toBeNull());
+    const guard = { dirty: () => true, message: () => "Leave?", state: () => "x" };
+    setLeaveGuard(guard);
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      host().ask({ projectId: "p1", tab: "chats", waiting: true, seq: 5 });
+      flushSync();
+      await vi.waitFor(() => expect(host().done).toEqual([5]));
+      expect(confirmSpy).toHaveBeenCalled();
+      expect(document.querySelector(".file-viewer")).not.toBeNull();
+      expect(tab("files").getAttribute("aria-selected")).toBe("true");
+    } finally {
+      clearLeaveGuard(guard);
+    }
   });
 });

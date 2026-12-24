@@ -293,6 +293,8 @@ function madeParts(version: FileVersion, short = false): LinePart[] {
       return [{ text: "uploaded" }];
     case "replaced":
       return [{ text: "uploaded with Replace" }];
+    case "hand_edited":
+      return [{ text: "edited by you" }];
     case "restored":
       return [{ text: from !== null ? `restored from v${from}` : "restored" }];
     case "reverted":
@@ -333,6 +335,15 @@ export function writtenByParts(version: FileVersion): LinePart[] | null {
 export function newerVersionParts(latest: FileVersion): LinePart[] {
   return joined([
     { text: `A newer version exists (version ${num(latest.number)}, ` },
+    ...madeParts(latest, true),
+    { text: ")." },
+  ]);
+}
+
+/* The editor's banner when Save found a newer version than the one edited. */
+export function changedSinceParts(latest: FileVersion): LinePart[] {
+  return joined([
+    { text: `This file changed since you started editing (version ${num(latest.number)}, ` },
     ...madeParts(latest, true),
     { text: ")." },
   ]);

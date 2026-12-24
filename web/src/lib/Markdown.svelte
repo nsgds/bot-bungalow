@@ -1,6 +1,7 @@
 <script lang="ts">
   import { attachCodeCopyButtons } from "./copy";
-  import { plainHtml, renderMarkdown } from "./markdown";
+  import { plainHtml, renderMarkdown, renderUserMarkdown } from "./markdown";
+  import type { MentionChat } from "./mentions";
   import { ensureMath } from "./math";
   import { mathEngine } from "./mathEngine.svelte";
   import { morph } from "./morph";
@@ -15,7 +16,23 @@
    * not a second component. live=false is the unchanged {@html} render,
    * plus a copy button appended inside each rendered <pre>; the live
    * tail gets none — it is re-rendered on done as a static block anyway. */
-  let { source, live = false }: { source: string; live?: boolean } = $props();
+  /* `user` (M15): text the signed-in user typed, through renderUserMarkdown
+   * (raw HTML as text, single newlines kept, no math; with `mentions`, the
+   * mention links from `chats`). Static only. Plain props, so an unchanged
+   * value re-renders nothing. */
+  let {
+    source,
+    live = false,
+    user = false,
+    chats = null,
+    mentions = false,
+  }: {
+    source: string;
+    live?: boolean;
+    user?: boolean;
+    chats?: readonly MentionChat[] | null;
+    mentions?: boolean;
+  } = $props();
 
   const LIVE_RENDER_MAX_CHARS = 16_000;
   /* A live render slower than this marks the tail: it is shown as text
@@ -29,7 +46,7 @@
   /* The first source with a math opener (a dollar counts) starts the lazy
    * chunk; the render reads the engine reactively, so nothing waits. */
   $effect(() => {
-    ensureMath(source);
+    if (!user) ensureMath(source);
   });
 
   $effect(() => {
@@ -64,7 +81,7 @@
 {#if live}
   <div class="md" bind:this={el}></div>
 {:else}
-  <div class="md" bind:this={el}>{@html renderMarkdown(source)}</div>
+  <div class="md" bind:this={el}>{@html user ? renderUserMarkdown(source, chats, mentions) : renderMarkdown(source)}</div>
 {/if}
 
 <style>

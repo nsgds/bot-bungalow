@@ -7,6 +7,7 @@
     startedAt = null,
     open: openProp = undefined,
     ontoggle = undefined,
+    plain = false,
   }: {
     text: string;
     /* True while reasoning tokens are still arriving: shimmer + elapsed timer. */
@@ -20,6 +21,8 @@
      * mid-stream. */
     open?: boolean;
     ontoggle?: (open: boolean) => void;
+    /* The chat's "Show plain text": the text as written, unformatted. */
+    plain?: boolean;
   } = $props();
 
   /* Controlled iff `ontoggle` is given; `open` alone is only the initial
@@ -61,7 +64,7 @@
     <div class="body">
       <!-- live: patched in place (morph), so a code block's node — and the
            horizontal scroll bound to it — survives each chunk, as in the reply. -->
-      <Markdown source={text} {live} />
+      {#if plain}<div class="plain-view">{text}</div>{:else}<Markdown source={text} {live} />{/if}
     </div>
   {/if}
 </div>
@@ -120,6 +123,11 @@
   .timer {
     font-variant-numeric: tabular-nums;
     font-size: 0.8rem;
+  }
+
+  .plain-view {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
   }
 
   .body {

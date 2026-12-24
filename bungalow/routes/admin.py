@@ -33,13 +33,24 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     field_validator,
     model_validator,
 )
 
-from bungalow import attachments, filestore, limits, memory, modes, reasoning, upstream
+from bungalow import (
+    attachments,
+    availability,
+    diskfull,
+    filestore,
+    limits,
+    memory,
+    modes,
+    reasoning,
+    upstream,
+)
 from bungalow.contextprobe import PROGRESS_KEY_SUFFIX, measure_context
 from bungalow.db import DbConnection, connect, db_path
 from bungalow.identity import AdminUser
@@ -48,6 +59,7 @@ from bungalow.log import PASSWORD_MASK, logger, mask_userinfo
 # One definition of the prompt write shape and its bounds — the user routes,
 # the conversation snapshot and the preset routes here must agree on them.
 from bungalow.routes.prompts import PROMPTS_PER_OWNER_MAX, PromptIn, prompt_out
+from bungalow.streamhub import hub
 from bungalow.upstream import UpstreamRejected, UpstreamUnreachable, list_models
 from bungalow.wizard import run_wizard
 
@@ -72,6 +84,16 @@ class EndpointCreate(BaseModel):
             httpx.URL(value)
         except httpx.InvalidURL as exc:
             raise ValueError(f"unparseable base_url: {exc}") from exc
+        return value
+
+    @field_validator("api_key")
+    @classmethod
+    def _api_key_sendable(cls, value: str | None) -> str | None:
+        value = value.strip() if value is not None else None
+        if value and upstream.bad_key(value):
+            raise ValueError(
+                "an API key holds plain characters only: check for a pasted … or a curly quote"
+            )
         return value
 
 
@@ -138,9 +160,18 @@ class ModelSettingsUpsert(BaseModel):
     reasoning_fragments: dict[str, Any] = Field(default_factory=lambda: {"on": {}})
     resend_reasoning: bool = False
 
+    # M16: the cap was left blank, so it is the computed default and is
+    # recomputed on every save (stored as ``max_output_is_default``).
+    _cap_default: bool = PrivateAttr(default=False)
+
+    @property
+    def cap_is_default(self) -> bool:
+        return self._cap_default
+
     @model_validator(mode="after")
     def _cap_leaves_room(self) -> "ModelSettingsUpsert":
         if self.max_output_tokens is None:
+            self._cap_default = True
             self.max_output_tokens = default_output_cap(self.context_length)
         elif self.max_output_tokens < upstream.CLAMP_FLOOR_TOKENS:
             # The clamp floors the wire cap at CLAMP_FLOOR_TOKENS: a row cap
@@ -212,6 +243,7 @@ def _settings_dict(row: aiosqlite.Row, run: aiosqlite.Row | None) -> dict[str, A
         "tool_pictures": bool(row["tool_pictures"]),
         "picture_tokens": row["picture_tokens"],
         "max_output_tokens": row["max_output_tokens"],
+        "max_output_is_default": bool(row["max_output_is_default"]),
         "display_name": row["display_name"],
         **config.values(),
         "verified": reasoning.derive_verified(row, run),
@@ -219,7 +251,10 @@ def _settings_dict(row: aiosqlite.Row, run: aiosqlite.Row | None) -> dict[str, A
 
 
 async def _endpoint_row(db: aiosqlite.Connection, endpoint_id: str) -> aiosqlite.Row:
-    cursor = await db.execute("SELECT * FROM endpoints WHERE id = ?", (endpoint_id,))
+    """A live endpoint; a removed one is 404 like an unknown id."""
+    cursor = await db.execute(
+        "SELECT * FROM endpoints WHERE id = ? AND removed_at IS NULL", (endpoint_id,)
+    )
     row = await cursor.fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="no such endpoint")
@@ -257,9 +292,13 @@ async def list_endpoints(
     identity: AdminUser,
     db: DbConnection,
 ) -> list[dict[str, Any]]:
-    """All endpoints, creation order, api_key masked."""
-    cursor = await db.execute("SELECT * FROM endpoints ORDER BY created_at, rowid")
-    return [scrub_endpoint(row) for row in await cursor.fetchall()]
+    """All endpoints, creation order, api_key masked; ``chats`` as in the
+    detail, without its upstream listing (the removal confirm reads it)."""
+    cursor = await db.execute(
+        "SELECT e.*, (SELECT COUNT(*) FROM conversations c WHERE c.endpoint_id = e.id) AS chats"
+        " FROM endpoints e WHERE e.removed_at IS NULL ORDER BY e.created_at, e.rowid"
+    )
+    return [{**scrub_endpoint(row), "chats": row["chats"]} for row in await cursor.fetchall()]
 
 
 @router.post("/endpoints", status_code=201)
@@ -299,14 +338,16 @@ async def get_endpoint(
     """Endpoint plus discovery merge: union of models listed live by the
     endpoint and models with existing settings rows.
 
-    Response: scrubbed endpoint fields plus ``reachable`` and ``models:
+    Response: scrubbed endpoint fields plus ``reachable``, ``key_unusable``
+    (the stored key holds a character no header carries) and ``models:
     [{model, status, enabled, settings, runs}]`` sorted by model id — ``new`` =
     listed without a settings row (disabled until configured), ``ok`` = listed
     with a row, ``not_listed`` = row whose model is absent from the live
     listing. ``settings`` carries the struct and the derived ``verified``
     badge. Unreachable endpoint → ``reachable=False``, listed treated as
     empty, still 200: settings rows are NEVER auto-deleted, disappearance is
-    often temporary.
+    often temporary. ``chats``: how many conversations use it (a count,
+    for the removal confirm).
     """
     row = await _endpoint_row(db, endpoint_id)
     try:
@@ -365,7 +406,17 @@ async def get_endpoint(
                 },
             }
         )
-    return {**scrub_endpoint(row), "reachable": reachable, "models": models}
+    cursor = await db.execute(
+        "SELECT COUNT(*) FROM conversations WHERE endpoint_id = ?", (endpoint_id,)
+    )
+    chats = int((await cursor.fetchone())[0])
+    return {
+        **scrub_endpoint(row),
+        "reachable": reachable,
+        "key_unusable": upstream.bad_key(row["api_key"] or ""),
+        "models": models,
+        "chats": chats,
+    }
 
 
 @router.put("/endpoints/{endpoint_id}")
@@ -389,7 +440,7 @@ async def update_endpoint(
     await db.execute(
         """UPDATE endpoints
            SET name = ?, base_url = ?, api_key = ?, output_cap_param = ?, send_include_usage = ?
-           WHERE id = ?""",
+           WHERE id = ? AND removed_at IS NULL""",
         (
             body.name,
             base_url,
@@ -410,22 +461,71 @@ async def delete_endpoint(
     identity: AdminUser,
     db: DbConnection,
 ) -> None:
-    """Delete an endpoint; its model_settings rows, wizard runs and context
-    probes cascade, and a context probe running against it is stopped (its
-    request closed, nothing stored — the row it would land in is gone).
-    409 while conversations still reference it (their pin must keep
-    resolving)."""
+    """Delete an endpoint. Unused, the row goes and its model_settings
+    rows, wizard runs and context probes cascade. Used by conversations
+    (the hard delete fails on their foreign key — tried first, so a chat
+    created meanwhile still lands here), it is removed instead (M16): the
+    row stays so those chats resolve, read-only (availability
+    ``endpoint_removed``), with its address and key erased and its model
+    rows, runs and probes deleted; it goes once no chat uses it
+    (``deletion.sweep_removed_endpoints``). Either way, after the commit,
+    a context probe or wizard run against it is stopped, and for a removal
+    every generation and pre-flight of its chats is stopped as a Stop
+    would. 204 both ways."""
     await _endpoint_row(db, endpoint_id)
+    removed = False
     try:
-        await db.execute("DELETE FROM endpoints WHERE id = ?", (endpoint_id,))
+        await db.execute(
+            "DELETE FROM endpoints WHERE id = ? AND removed_at IS NULL", (endpoint_id,)
+        )
         await db.commit()
     except aiosqlite.IntegrityError:
-        raise HTTPException(
-            status_code=409, detail="conversations still reference this endpoint"
-        ) from None
+        await db.rollback()
+        await _remove_endpoint(db, endpoint_id)
+        removed = True
     for key, run in list(request.app.state.probe_runs.items()):
         if key[0] == endpoint_id:
             run["cancel"].set()
+    for key, task in list(request.app.state.wizard_tasks.items()):
+        if key[0] == endpoint_id:
+            task.cancel()
+    if removed:
+        await _stop_endpoint_turns(db, endpoint_id)
+
+
+async def _remove_endpoint(db: aiosqlite.Connection, endpoint_id: str) -> None:
+    """The soft delete, one transaction: from its commit on, availability
+    refuses every chat on it."""
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        await db.execute(
+            "UPDATE endpoints SET removed_at = ?, base_url = '', api_key = NULL"
+            " WHERE id = ? AND removed_at IS NULL",
+            (_now(), endpoint_id),
+        )
+        for table in ("model_settings", "wizard_runs", "context_probes"):
+            await db.execute(f"DELETE FROM {table} WHERE endpoint_id = ?", (endpoint_id,))
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
+    logger.info("endpoint removed with chats still on it: %s", endpoint_id)
+
+
+async def _stop_endpoint_turns(db: aiosqlite.Connection, endpoint_id: str) -> None:
+    """Every turn already past its availability check on a removed endpoint
+    is registered (a pre-flight before the check, a generation after), so
+    stopping both after the commit leaves none; a reply already being
+    stored lands whole (cancel-after-persist is a no-op)."""
+    cursor = await db.execute(
+        "SELECT id FROM conversations WHERE endpoint_id = ?", (endpoint_id,)
+    )
+    chats = {row["id"] for row in await cursor.fetchall()}
+    for generation in hub.generations():
+        if generation.endpoint_id == endpoint_id or generation.conversation_id in chats:
+            hub.cancel(generation.conversation_id, reason="stop")
+    for chat in chats:
+        hub.stop_preflights(chat, reason="stop")
 
 
 # ``{model:path}`` on the per-model routes: engines list HF-style ids
@@ -462,14 +562,16 @@ async def upsert_model_settings(
     await db.execute(
         """INSERT INTO model_settings
                (id, endpoint_id, model, enabled, context_length, vision, tools,
-                tool_pictures, picture_tokens, max_output_tokens, display_name,
-                reasoning_shape, reasoning_levels, reasoning_default, reasoning_fragments,
-                resend_reasoning)
-           VALUES (:id, :endpoint_id, :model, :enabled, :context_length, :vision,
-                   COALESCE(:tools, 0), COALESCE(:tool_pictures, 0), :picture_tokens,
-                   :max_output_tokens, :display_name,
-                   :reasoning_shape, :reasoning_levels, :reasoning_default,
-                   :reasoning_fragments, :resend_reasoning)
+                tool_pictures, picture_tokens, max_output_tokens, max_output_is_default,
+                display_name, reasoning_shape, reasoning_levels, reasoning_default,
+                reasoning_fragments, resend_reasoning)
+           SELECT :id, :endpoint_id, :model, :enabled, :context_length, :vision,
+                  COALESCE(:tools, 0), COALESCE(:tool_pictures, 0), :picture_tokens,
+                  :max_output_tokens, :max_output_is_default, :display_name,
+                  :reasoning_shape, :reasoning_levels, :reasoning_default,
+                  :reasoning_fragments, :resend_reasoning
+            WHERE EXISTS (SELECT 1 FROM endpoints
+                           WHERE id = :endpoint_id AND removed_at IS NULL)
            ON CONFLICT(endpoint_id, model) DO UPDATE SET
                enabled = excluded.enabled,
                context_length = excluded.context_length,
@@ -480,6 +582,7 @@ async def upsert_model_settings(
                                     ELSE excluded.tool_pictures END,
                picture_tokens = COALESCE(:picture_tokens, model_settings.picture_tokens),
                max_output_tokens = excluded.max_output_tokens,
+               max_output_is_default = excluded.max_output_is_default,
                display_name = excluded.display_name,
                reasoning_shape = excluded.reasoning_shape,
                reasoning_levels = excluded.reasoning_levels,
@@ -497,11 +600,17 @@ async def upsert_model_settings(
             "tool_pictures": None if body.tool_pictures is None else int(body.tool_pictures),
             "picture_tokens": body.picture_tokens,
             "max_output_tokens": body.max_output_tokens,
+            "max_output_is_default": int(body.cap_is_default),
             "display_name": body.display_name,
             **columns,
         },
     )
     await db.commit()
+    cursor = await db.execute(
+        "SELECT 1 FROM model_settings WHERE endpoint_id = ? AND model = ?", (endpoint_id, model)
+    )
+    if await cursor.fetchone() is None:
+        raise HTTPException(status_code=404, detail="no such endpoint")
     return await _settings_out(db, endpoint_id, model)
 
 
@@ -661,18 +770,36 @@ async def run_model_wizard(
     progress: dict[tuple[str, ...], Any] = request.app.state.wizard_progress
     started_at: dict[tuple[str, ...], str] = request.app.state.run_started_at
     key = _claim_in_flight(progress, started_at, endpoint_id, model, None)
+    wizard_tasks: dict[tuple[str, ...], asyncio.Task[Any]] = request.app.state.wizard_tasks
     try:
-        result = await run_wizard(
-            dict(endpoint),
-            model,
-            dict(row) if row else None,
-            client=request.app.state.http,
-            on_step=lambda steps: progress.__setitem__(key, steps),
-            max_image_dim=request.app.state.settings.max_image_dim,
+        run = asyncio.create_task(
+            run_wizard(
+                dict(endpoint),
+                model,
+                dict(row) if row else None,
+                client=request.app.state.http,
+                on_step=lambda steps: progress.__setitem__(key, steps),
+                max_image_dim=request.app.state.settings.max_image_dim,
+            )
         )
+        wizard_tasks[key] = run
+        try:
+            result = await run
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            # Stopped by the endpoint's removal, not by this request going away.
+            raise HTTPException(
+                status_code=409, detail={"error": "endpoint_removed"}
+            ) from None
+        finally:
+            wizard_tasks.pop(key, None)
         # The endpoint may have been deleted while the wizard ran; its runs
         # cascade away with it, and a row for a gone endpoint must not appear.
-        cursor = await db.execute("SELECT 1 FROM endpoints WHERE id = ?", (endpoint_id,))
+        cursor = await db.execute(
+            "SELECT 1 FROM endpoints WHERE id = ? AND removed_at IS NULL", (endpoint_id,)
+        )
         if await cursor.fetchone() is not None:
             await store_wizard_run(db, endpoint_id, model, result)
             await db.commit()
@@ -683,6 +810,7 @@ async def run_model_wizard(
         # stored report the moment ``running`` turns false, and must never
         # find the PREVIOUS run's report there instead.
         _release_in_flight(progress, started_at, key)
+        availability.activity.ended(endpoint_id)
     return result
 
 
@@ -801,7 +929,9 @@ async def _run_context_probe(
         result = {"ran_at": _now(), **result}
         conn = await connect(db_path(app.state.settings.data_dir))
         try:
-            cursor = await conn.execute("SELECT 1 FROM endpoints WHERE id = ?", (endpoint_id,))
+            cursor = await conn.execute(
+                "SELECT 1 FROM endpoints WHERE id = ? AND removed_at IS NULL", (endpoint_id,)
+            )
             if await cursor.fetchone() is not None:
                 try:
                     await store_context_probe(conn, endpoint_id, model, result["ran_at"], result)
@@ -820,6 +950,7 @@ async def _run_context_probe(
         # Released after the store, like the wizard's (see there).
         _release_in_flight(progress, started_at, key)
         app.state.probe_runs.pop(key, None)
+        availability.activity.ended(endpoint_id)
 
 
 @router.post("/endpoints/{endpoint_id}/models/{model:path}/measure-context/cancel", status_code=202)
@@ -946,6 +1077,9 @@ async def _with_storage(
             if getattr(state, "integrity", None) is not None
             else {}
         ),
+        "outside_volume": getattr(state, "outside_volume", False),
+        "disk_full": getattr(state, "start_unfinished", False)
+        or diskfull.nothing_left(state.settings.data_dir),
     }
 
 
@@ -958,7 +1092,10 @@ async def get_limits(request: Request, identity: AdminUser, db: DbConnection) ->
     memory: {limit_bytes,
     source, send_budget_bytes, max_image_bytes}, storage: {store_bytes,
     cache_bytes, cache_swept_at, data_free_bytes, low_disk, janitor_brake},
-    integrity: {ok, problems, checked_at}}``
+    integrity: {ok, problems, checked_at}, outside_volume, disk_full}``
+    (``outside_volume``: the data goes with the container,
+    ``config.outside_volume``; ``disk_full``: nothing is left on the data disk, or
+    the start couldn't be finished for that)
     — the caps in force, what was saved, the env defaults, the ceilings
     (the container's memory for the first two, the hard cap for the disk
     keys), that memory, and the file store's app-wide figures."""

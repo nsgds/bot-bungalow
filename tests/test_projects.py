@@ -105,6 +105,8 @@ async def test_project_crud_and_list_order(app: FastAPI, client: httpx.AsyncClie
         "last_active",
         "chat_count",
         "files_changed_unseen",
+        "encrypted",
+        "locked",
     }
 
     for bad in ("", "   ", "x" * 81):
@@ -296,7 +298,7 @@ async def test_a_project_chat_sends_exactly_its_own_prompt(
     assert (await send(client, bare["id"], "hi")).status_code == 201
     assert fake_openai.last_body()["messages"][0]["role"] == "user"
     out = await detail(client, prompted["id"])
-    assert out["project"] == {"id": project_id, "name": "Garden", "number": 1}
+    assert out["project"] == {"id": project_id, "name": "Garden", "number": 1, "encrypted": False}
     assert out["system_prompt"] == PROMPT["body"]
     assert "system" not in out and "prefix_changed" not in out
     assert set(out["messages"][-1]) >= {"prompt_tokens"}
@@ -458,7 +460,7 @@ async def test_migrations_014_015_leave_existing_rows_simple(tmp_path: Path) -> 
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         cursor = await db.execute("SELECT project_id, project_number FROM conversations")
         assert tuple(await cursor.fetchone()) == (None, None)
         cursor = await db.execute("SELECT content FROM messages")
@@ -516,7 +518,7 @@ async def test_migration_015_drops_the_instructions_keeping_projects_and_chats(
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         cursor = await db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         tables = {row[0] for row in await cursor.fetchall()}
         assert "projects" in tables

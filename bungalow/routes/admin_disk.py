@@ -35,7 +35,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
 from starlette.datastructures import State
 
-from bungalow import attachments, deletion, disk, filestore, limits
+from bungalow import attachments, deletion, disk, encryption, filestore, limits
 from bungalow.db import DbConnection, connect, db_path
 from bungalow.feed import feed
 from bungalow.identity import AdminUser
@@ -447,6 +447,7 @@ async def _delete_projects(
         if _project_busy(state, project_id, chat_ids):
             return deletion.Deleted(), 1
         owner = still[0][1]
+        gone.append(functools.partial(encryption.forget_project, project_id))
         gone.append(functools.partial(feed.project_gone, owner, project_id, chat_ids))
         return await deletion.delete_project_rows(conn, owner, project_id), 0
 

@@ -10,6 +10,7 @@ the automatic reply controls' refusals; and what the activity feed says of
 an automatic turn."""
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -566,13 +567,21 @@ async def test_nothing_starts_in_a_chat_in_the_grace_after_a_turn_there_ends(
     monkeypatch.setattr(scheduler_module, "USER_FIRST_GRACE_S", 0.4)
     fake_openai.route("my own", ["Mine."])
     assert (await send(client, researcher, "my own")).status_code == 201
-    dispatched = dispatches(monkeypatch)
+    grace_ends = app.state.scheduler.grace_until[researcher]
+    dispatched: list[float] = []
+    real = hub.begin_preflight
+
+    def timed(conversation_id: str, **kwargs: Any) -> Any:
+        if conversation_id == researcher and kwargs.get("automatic"):
+            dispatched.append(time.monotonic())
+        return real(conversation_id, **kwargs)
+
+    monkeypatch.setattr(hub, "begin_preflight", timed)
     fake_openai.route(ASKED, ["Now."])
     fake_openai.route(ANSWERED, ["Ok."])
     await client.post(f"/api/projects/{project_id}/automatic/resume", headers=ALICE)
-    await asyncio.sleep(0.15)
-    assert researcher not in dispatched  # the person may send again first
-    await wait_until(lambda: researcher in dispatched, timeout=2.0)  # the grace's end wakes
+    await wait_until(lambda: bool(dispatched))  # the grace's end wakes
+    assert dispatched[0] >= grace_ends  # the person may send again first
     await quiet(app)
 
 

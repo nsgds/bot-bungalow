@@ -76,8 +76,14 @@
 
   /* Asked again by the page (its Chats tab opening); a list already shown
    * stays until the answer lands. */
-  export async function load(): Promise<void> {
-    if (loading) return;
+  let inflight: Promise<void> | null = null;
+  /* A load already running answers with that one. */
+  export function load(): Promise<void> {
+    inflight ??= fetchWaiting().finally(() => (inflight = null));
+    return inflight;
+  }
+
+  async function fetchWaiting(): Promise<void> {
     loading = true;
     try {
       const found = await api.projects.waiting(projectId);

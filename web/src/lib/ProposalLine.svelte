@@ -12,7 +12,7 @@
   import type { ProposalRef, ToolChange } from "./api";
   import type { ProposalBoard } from "./proposalBoard.svelte";
   import ProposalDialog from "./ProposalDialog.svelte";
-  import { isFinal, proposalVerb, whyNotText } from "./proposals";
+  import { COPIED_TEXT, isFinal, proposalVerb, whyNotText } from "./proposals";
   import { build, plainLeftClick, type Route } from "./router";
   import RevealedText from "./RevealedText.svelte";
   import { slashParts } from "./turns";
@@ -52,7 +52,11 @@
   );
   /* Said under it: why it can't apply, the reply still running, or a refusal. */
   const said = $derived(
-    applied !== null ? null : (note?.text ?? (running ? whyNotText("turn_running", proposal.path) : null)),
+    applied !== null
+      ? null
+      : proposal.copied === true
+        ? COPIED_TEXT
+        : (note?.text ?? (running ? whyNotText("turn_running", proposal.path) : null)),
   );
 
   function focusFirst(): void {
@@ -101,7 +105,7 @@
         onclick={(event) => follow(event, route)}>Open<span class="sr-only">{` ${proposal.path}`}</span></a
       >{/if}{:else}{" · "}<button type="button" class="line-link" onclick={() => (showing = true)}
       >Show change<span class="sr-only">{` to ${proposal.path}`}</span></button
-    >{#if !final}{" · "}<button
+    >{#if !final && proposal.copied !== true}{" · "}<button
         type="button"
         class="proposal-apply"
         aria-disabled={blocked ? "true" : undefined}

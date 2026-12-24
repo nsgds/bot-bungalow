@@ -17,6 +17,7 @@
    * listing of the visit (another folder, a refresh) is marked against the
    * stamp that replaced, so the marks last the visit and the next one
    * clears them. */
+  import { mayLeave } from "./leaveGuard";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import {
     api,
@@ -59,6 +60,7 @@
     navigate,
     heading = null,
     shown = true,
+    holdEdits = false,
   }: {
     projectId: string;
     /* The open file's id (from the URL), or null. */
@@ -68,6 +70,8 @@
     heading?: HTMLElement | null;
     /* The panel is on screen (the page's Files tab is shown). */
     shown?: boolean;
+    /* As the viewer's. */
+    holdEdits?: boolean;
   } = $props();
 
   const loadViewer = () => import("./FileViewer.svelte");
@@ -328,6 +332,7 @@
   function openFile(event: MouseEvent, entry: FileEntry): void {
     if (!plainLeftClick(event)) return;
     event.preventDefault();
+    if (!mayLeave()) return;
     menuFor = null;
     savedScroll = scroller()?.scrollTop ?? null;
     localFile = entry.id;
@@ -354,9 +359,11 @@
   /* Close: Back when this page pushed the entry and the URL still shows
    * it, else the page's own URL in its place. Resolves once the URL is the
    * page's again (the project delete waits on it). */
-  export function closeViewer(options: { focus?: boolean } = {}): Promise<void> {
+  /* `force`: the project is gone, so unsaved edits go with it. */
+  export function closeViewer(options: { focus?: boolean; force?: boolean } = {}): Promise<void> {
     const closed = localFile;
     if (closed === null || destroyed) return Promise.resolve();
+    if (options.force !== true && !mayLeave()) return Promise.resolve();
     localFile = null;
     syncedFile = null;
     const shown = build({ kind: "project", id: projectId, file: closed });
@@ -374,6 +381,7 @@
 
   /* The viewer's breadcrumb: back to the list, in that folder. */
   async function leaveFor(id: string | null): Promise<void> {
+    if (!mayLeave()) return;
     await closeViewer({ focus: false });
     await openFolder(id);
     await tick();
@@ -905,6 +913,7 @@
           fileId={localFile}
           focusOnMount={focusViewer}
           revision={uploadRevision(projectId)}
+          {holdEdits}
           onclose={() => void closeViewer()}
           onopenfolder={(id: string | null) => void leaveFor(id)}
           onchanged={refreshAll}

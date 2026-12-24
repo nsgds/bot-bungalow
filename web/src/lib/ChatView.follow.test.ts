@@ -13,7 +13,7 @@
  * followed automatic reply's error never writes the draft. Seen: the open,
  * visible chat reports it on open, after each landing, when
  * messages arrive (the waiting line read again) and on a return to the
- * tab — never while hidden. */
+ * tab, once what it missed is on screen — never while hidden. */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { mount, unmount } from "svelte";
 import {
@@ -34,6 +34,10 @@ interface Gate {
 const state = vi.hoisted(() => ({
   details: [] as ConversationDetail[],
   getCalls: 0,
+  looks: 0,
+  lookFailure: null as Error | null,
+  /* How many details further the server already is. */
+  ahead: 0,
   getGates: [] as Array<Promise<void> | null>,
   script: [] as Array<StreamEvent | { promise: Promise<void>; release: () => void }>,
   sendScript: [] as Array<StreamEvent | { promise: Promise<void>; release: () => void }>,
@@ -71,6 +75,12 @@ vi.mock("./api", async (importOriginal) => {
           return answer;
         },
         meta: async () => ({ id: "c1" }),
+        draft: async () => {
+          state.looks += 1;
+          if (state.lookFailure !== null) throw state.lookFailure;
+          const now = state.details[Math.min(Math.max(state.getCalls - 1 + state.ahead, 0), state.details.length - 1)];
+          return { draft: now.draft, latest: now.messages.at(-1)?.id ?? null };
+        },
         availability: async (): Promise<Availability> => structuredClone(state.availability),
         cancel: async (_id: string, generationId: string | null = null, sendId: string | null = null) => {
           state.cancels.push(generationId);
@@ -268,6 +278,9 @@ beforeEach(() => {
   state.cancelSends = [];
   state.cancelFailure = null;
   state.seen = [];
+  state.looks = 0;
+  state.lookFailure = null;
+  state.ahead = 0;
   state.availability = { available: true, reason: null };
   updates = 0;
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
@@ -765,6 +778,11 @@ describe("another tab's longer draft when a send it followed is stopped or fails
   });
 });
 
+function idleSnapshot(marks: Record<string, unknown>): FeedEvent {
+  const idle = { project: "p1", busy: null, for: null, unread: false, waiting_requests: 0, waiting_answers: 0 };
+  return { type: "snapshot", projects: {}, chats: { c1: { ...idle, ...marks } } } as unknown as FeedEvent;
+}
+
 describe("seen", () => {
   it("reported on open, for a project chat and a Simple one alike", async () => {
     state.details = [detail()];
@@ -788,7 +806,7 @@ describe("seen", () => {
     const reads = state.getCalls;
     deliverFeedEvent({ type: "chat", project: "p1", chat: "c1", unread: true, waiting_requests: 0, waiting_answers: 1 });
     await until(() => state.getCalls === reads + 1, "what waits read again");
-    expect(state.seen).toEqual(["c1", "c1"]);
+    await until(() => state.seen.length === 2, "then the report");
     /* The server's echo of the seen mark: nothing moved, nothing read. */
     deliverFeedEvent({ type: "chat", project: "p1", chat: "c1", unread: false, waiting_requests: 0, waiting_answers: 1 });
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -804,7 +822,59 @@ describe("seen", () => {
     await loaded();
     expect(state.seen).toEqual([]);
     setVisibility("visible");
+    await until(() => state.seen.length === 1, "the report");
+  });
+
+  it("a reply that landed while the feed was away is shown before it counts as seen", async () => {
+    state.details = [detail(), answered()];
+    mountView();
+    await loaded();
+    state.ahead = 1;
+    /* The feed is back: idle, and the server counts the chat unseen. */
+    deliverFeedEvent(idleSnapshot({ unread: true }));
+    await until(() => document.body.textContent?.includes("The plumber is Tuesday.") === true, "the reply");
+    await until(() => state.seen.length === 2, "the report");
+    expect(state.getCalls).toBe(2);
+  });
+
+  it("back on the tab, the same, whatever the feed says", async () => {
+    state.details = [detail(), answered()];
+    mountView();
+    await loaded();
+    setVisibility("hidden");
+    state.ahead = 1;
+    setVisibility("visible");
+    await until(() => document.body.textContent?.includes("The plumber is Tuesday.") === true, "the reply");
+    await until(() => state.seen.length === 2, "the report");
+  });
+
+  it("what can't be read isn't reported; nothing new costs one small read", async () => {
+    state.details = [detail()];
+    mountView();
+    await loaded();
+    state.lookFailure = new TypeError("network error");
+    setVisibility("hidden");
+    setVisibility("visible");
+    await until(() => state.looks === 1, "the look");
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(state.seen).toEqual(["c1"]);
+    state.lookFailure = null;
+    deliverFeedEvent(idleSnapshot({ unread: true }));
+    await until(() => state.seen.length === 2, "the report");
+    expect(state.getCalls).toBe(1);
+  });
+
+  it("a question that arrived while the feed was away is read, and one gone too; an unchanged snapshot reads nothing", async () => {
+    state.details = [detail()];
+    mountView();
+    await loaded();
+    deliverFeedEvent(idleSnapshot({ waiting_requests: 1 }));
+    await until(() => state.getCalls === 2, "the waiting line read");
+    deliverFeedEvent(idleSnapshot({ waiting_requests: 1 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(state.getCalls).toBe(2);
+    deliverFeedEvent({ type: "snapshot", projects: {}, chats: {} } as unknown as FeedEvent);
+    await until(() => state.getCalls === 3, "read again");
   });
 
   it("messages arriving here: reported, and what waits is read again", async () => {
@@ -832,7 +902,7 @@ describe("seen", () => {
     await loaded();
     deliverFeedEvent({ type: "chat", project: "p1", chat: "c1", unread: true, waiting_requests: 0, waiting_answers: 1 });
     await until(() => document.querySelector(".waiting-mail") !== null, "the waiting line");
-    expect(state.seen).toEqual(["c1", "c1"]);
+    await until(() => state.seen.length === 2, "the report");
     expect(activity.chats.c1?.unread ?? false).toBe(false);
     /* Another chat's messages: nothing here. */
     deliverFeedEvent({ type: "chat", project: "p1", chat: "c9", unread: true, waiting_requests: 1, waiting_answers: 0 });

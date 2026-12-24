@@ -400,8 +400,8 @@ const MEASURE_URL = "/api/admin/endpoints/e1/models/beta/measure-context";
 let component: Record<string, unknown> | null = null;
 let navigate = vi.fn<(path: string) => void>();
 
-async function until(cond: () => boolean, what: string): Promise<void> {
-  for (let i = 0; i < 400; i++) {
+async function until(cond: () => boolean, what: string, timeoutMs = 2000): Promise<void> {
+  for (let i = 0; i < timeoutMs / 5; i++) {
     if (cond()) return;
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -922,13 +922,20 @@ describe("configuration wizard", () => {
     (tr as HTMLTableRowElement & { scrollIntoView: unknown }).scrollIntoView = scroll;
     const proposalPanel = () => document.querySelector(".wizard .proposal")!;
 
-    /* Use proposal (M5.8: it closes the report), then edit ANOTHER model:
-     * the mark drops, and saving gamma leaves beta's report in place and
-     * scrolls nothing. */
+    /* Use proposal (M5.8: it closes the report); the applied form is dirty,
+     * so Edit on ANOTHER model keeps it and says so (M16). Cancel, then
+     * gamma: the mark drops, and saving gamma leaves beta's report in place
+     * and scrolls nothing. */
     buttonByText("Use proposal", proposalPanel()).click();
     flushSync();
     expect(document.querySelector(".wizard")).toBeNull();
     expect(modelForm().querySelector("h3")?.textContent).toBe("beta");
+    buttonByText("Edit", modelRow("gamma")).click();
+    flushSync();
+    expect(modelForm().querySelector("h3")?.textContent).toBe("beta");
+    expect(document.querySelector(".unsaved")).not.toBeNull();
+    buttonByText("Cancel", modelForm()).click();
+    flushSync();
     buttonByText("Edit", modelRow("gamma")).click();
     flushSync();
     expect(modelForm().querySelector("h3")?.textContent).toBe("gamma");
@@ -1165,6 +1172,31 @@ describe("configuration wizard", () => {
     flushSync();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(callsTo("POST", "/api/admin/endpoints/e1/models/alpha/wizard")).toHaveLength(0);
+  });
+
+  it("a run whose request was dropped is followed to its report", async () => {
+    await mountWithDetail();
+    let running = true;
+    on("POST", /^\/api\/admin\/endpoints\/e1\/models\/gamma\/wizard$/, () => ({ status: 504, body: null }));
+    on("GET", /^\/api\/admin\/endpoints\/e1\/models\/gamma\/wizard$/, () => ({
+      body: running ? { running: true, steps: [] } : { running: false, steps: [], run: GPT_OSS_RUN },
+    }));
+    buttonByText("Run wizard", modelRow("gamma")).click();
+    await until(() => callsTo("GET", "/api/admin/endpoints/e1/models/gamma/wizard").length >= 2, "asked");
+    expect(text()).not.toContain("The wizard could not run");
+    running = false;
+    await until(() => text().includes("proposal ready"), "the report", 6000);
+    expect(text()).not.toContain("The wizard could not run");
+  });
+
+  it("one that never began says so, dropped or not", async () => {
+    await mountWithDetail();
+    on("POST", /^\/api\/admin\/endpoints\/e1\/models\/gamma\/wizard$/, () => ({ status: 504, body: null }));
+    on("GET", /^\/api\/admin\/endpoints\/e1\/models\/gamma\/wizard$/, () => ({
+      body: { running: false, steps: [], run: null },
+    }));
+    buttonByText("Run wizard", modelRow("gamma")).click();
+    await until(() => text().includes("The wizard could not run"), "the error");
   });
 
   it("a 409 reads as the shared refusal, not as a bare server detail (a probe holds the model)", async () => {
@@ -2406,8 +2438,8 @@ describe("the Tools capability", () => {
       ],
     });
     const headers = [...document.querySelectorAll(".models thead th")].map((th) => th.textContent?.trim());
-    expect(headers).toEqual(["Model", "Status", "Enabled", "Context", "Vision", "Tools", "Reasoning", "Actions"]);
-    const toolsCell = (model: string) => modelRow(model).querySelector('td[data-label="Tools"]')?.textContent?.trim();
+    expect(headers).toEqual(["Model", "Context", "Reasoning", "Actions"]);
+    const toolsCell = (model: string) => (chips(model).includes("tools") ? "yes" : "no");
     expect([toolsCell("beta"), toolsCell("gamma")]).toEqual(["yes", "no"]);
     on("PUT", /^\/api\/admin\/endpoints\/e1\/models\/beta$/, (call) => ({ body: { ...row("beta"), ...(call.body as object) } }));
 
@@ -2794,5 +2826,193 @@ describe("the Tools capability", () => {
     expect(buttonByText("Run wizard", modelRow("beta")).title).toBe(
       "Measure this model's reasoning shape, replay behaviour, vision, tool calls and tool pictures, and propose its settings (about 70 requests)",
     );
+  });
+});
+
+function chips(model: string): string[] {
+  return [...modelRow(model).querySelectorAll(".chips .badge")].map((b) => b.textContent?.trim() ?? "");
+}
+
+describe("M16 A2: the compact model list", () => {
+  it("four columns; name, id when they differ, and chips for state", async () => {
+    await mountWithDetail({
+      ...detailA(),
+      models: [
+        { model: "beta", status: "ok", enabled: true, settings: row("beta", { enabled: true, vision: true, tools: true, display_name: "Beta" }), runs: noRuns() },
+        { model: "gamma", status: "ok", enabled: false, settings: row("gamma", { enabled: false }), runs: noRuns() },
+        { model: "delta", status: "not_listed", enabled: true, settings: row("delta", { enabled: true, display_name: "delta" }), runs: noRuns() },
+        { model: "fresh", status: "new", enabled: false, settings: null, runs: noRuns() },
+      ],
+    });
+    expect([...document.querySelectorAll(".models thead th")].map((th) => th.textContent?.trim())).toEqual([
+      "Model",
+      "Context",
+      "Reasoning",
+      "Actions",
+    ]);
+    expect(modelRow("beta").querySelector(".name")?.textContent).toBe("Beta");
+    expect(modelRow("beta").querySelector(".id")?.textContent).toBe("beta");
+    expect(modelRow("delta").querySelector(".name")).toBeNull();
+    expect(chips("beta")).toEqual(["vision", "tools"]);
+    expect(chips("gamma")).toEqual(["off"]);
+    expect(chips("delta")).toEqual(["not listed"]);
+    expect(chips("fresh")).toEqual(["new"]);
+    expect(modelRow("beta").querySelectorAll("td")).toHaveLength(4);
+    expect(modelRow("beta").textContent).not.toContain("Delete row");
+  });
+
+  it("Delete row lives in the edit form, behind its confirm", async () => {
+    await mountWithDetail({
+      ...detailA(),
+      models: [{ model: "beta", status: "ok", enabled: true, settings: row("beta", { enabled: true }), runs: noRuns() }],
+    });
+    on("DELETE", /^\/api\/admin\/endpoints\/e1\/models\/beta$/, () => ({ status: 204 }));
+    const confirmSpy = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirmSpy);
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    buttonByText("Delete row", modelForm()).click();
+    expect(confirmSpy).toHaveBeenCalledWith(
+      "Delete settings for beta? It disappears from the model picker; chats on it become read-only.",
+    );
+    expect(callsTo("DELETE", "/api/admin/endpoints/e1/models/beta")).toHaveLength(0);
+    confirmSpy.mockReturnValue(true);
+    buttonByText("Delete row", modelForm()).click();
+    await until(() => callsTo("DELETE", "/api/admin/endpoints/e1/models/beta").length === 1, "the DELETE");
+    await until(() => document.querySelector(".model-form") === null, "the form closes");
+  });
+
+  it("a configure form for a row with no settings has no Delete row", async () => {
+    await mountWithDetail({
+      ...detailA(),
+      models: [{ model: "fresh", status: "new", enabled: false, settings: null, runs: noRuns() }],
+    });
+    buttonByText("Configure", modelRow("fresh")).click();
+    flushSync();
+    expect(modelForm().textContent).not.toContain("Delete row");
+  });
+});
+
+describe("M16 A4: endpoint page items", () => {
+  const two = () => ({
+    ...detailA(),
+    models: [
+      { model: "beta", status: "ok" as const, enabled: true, settings: row("beta", { enabled: true }), runs: noRuns() },
+      { model: "gamma", status: "ok" as const, enabled: true, settings: row("gamma", { enabled: true }), runs: noRuns() },
+    ],
+  });
+  const notice = () => document.querySelector(".unsaved")?.textContent?.trim() ?? null;
+
+  it("the Models hint is one line, with the rest behind More", async () => {
+    await mountWithDetail(two());
+    const hint = document.querySelector<HTMLDetailsElement>("details.more-hint")!;
+    expect(hint.open).toBe(false);
+    expect(hint.querySelector("summary")?.textContent).toContain("More");
+    expect(hint.querySelector("p")?.textContent).toContain("Run wizard");
+  });
+
+  it("a pristine form toggles closed and another row opens; no notice", async () => {
+    await mountWithDetail(two());
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    buttonByText("Edit", modelRow("gamma")).click();
+    flushSync();
+    expect(modelForm().querySelector("h3")?.textContent).toBe("gamma");
+    buttonByText("Edit", modelRow("gamma")).click();
+    flushSync();
+    expect(document.querySelector(".model-form")).toBeNull();
+    expect(notice()).toBeNull();
+  });
+
+  it("a dirty form is neither closed nor replaced by Edit: it says so, until reverted or cancelled", async () => {
+    await mountWithDetail(two());
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    const input = field<HTMLInputElement>("context_length", modelForm());
+    const before = input.value;
+    input.value = "4096";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    buttonByText("Edit", modelRow("gamma")).click();
+    flushSync();
+    expect(modelForm().querySelector("h3")?.textContent).toBe("beta");
+    expect(field<HTMLInputElement>("context_length", modelForm()).value).toBe("4096");
+    expect(notice()).toBe("This form has unsaved changes. Save or Cancel them first.");
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    expect(document.querySelector(".model-form")).not.toBeNull();
+    input.value = before;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(notice()).toBeNull();
+    buttonByText("Cancel", modelForm()).click();
+    flushSync();
+    buttonByText("Edit", modelRow("gamma")).click();
+    flushSync();
+    expect(notice()).toBeNull();
+  });
+});
+
+describe("M16 A3: a default output cap stays blank and follows the context", () => {
+  const beta = (extra: Partial<ModelSettings>): AdminEndpointDetail => ({
+    ...detailA(),
+    models: [
+      { model: "beta", status: "ok", enabled: true, settings: row("beta", { enabled: true, max_output_tokens: 8192, ...extra }), runs: noRuns() },
+    ],
+  });
+  const hint = () => document.querySelector(".model-form .cap-default")?.textContent?.trim();
+
+  function openForm(): HTMLFormElement {
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    return modelForm();
+  }
+
+  async function measureAndUse(form: HTMLFormElement): Promise<void> {
+    probeRun(PROBE_40K);
+    buttonByText("Measure context length", form).click();
+    flushSync();
+    buttonByText("Measure now", form.querySelector<HTMLElement>(".probe")!).click();
+    await until(() => text().includes("Engine accepted"), "the result");
+    buttonByText(`Use ${(36866).toLocaleString()}`, document.querySelector<HTMLElement>("dialog.panel")!).click();
+    flushSync();
+  }
+
+  async function saved(form: HTMLFormElement): Promise<Record<string, unknown>> {
+    on("PUT", /^\/api\/admin\/endpoints\/e1\/models\/beta$/, (call) => ({ body: { ...row("beta"), ...(call.body as object) } }));
+    buttonByText("Save model", form).click();
+    await until(() => callsTo("PUT", "/api/admin/endpoints/e1/models/beta").length === 1, "the PUT");
+    return callsTo("PUT", "/api/admin/endpoints/e1/models/beta")[0].body as Record<string, unknown>;
+  }
+
+  it("a default row opens blank with the computed default named, and the hint follows the context field", async () => {
+    await mountWithDetail(beta({ max_output_is_default: true }));
+    const form = openForm();
+    expect(field<HTMLInputElement>("max_output_tokens", form).value).toBe("");
+    expect(hint()).toBe("Default: 8,192 — a quarter of the window, 1,024–16,384; follows the context length.");
+    setValue("context_length", "131072", form);
+    expect(hint()).toBe("Default: 16,384 — a quarter of the window, 1,024–16,384; follows the context length.");
+    setValue("context_length", "", form);
+    expect(hint()).toBe("Default: — a quarter of the window, 1,024–16,384; follows the context length.");
+  });
+
+  it("applying a measured context to a default row sends no cap, so the server recomputes it", async () => {
+    await mountWithDetail(beta({ max_output_is_default: true }));
+    const form = openForm();
+    await measureAndUse(form);
+    expect(hint()).toContain("Default: 9,216");
+    const body = await saved(form);
+    expect(body.context_length).toBe(36866);
+    expect("max_output_tokens" in body).toBe(false);
+  });
+
+  it("applying a measured context to a typed row keeps its number", async () => {
+    await mountWithDetail(beta({ max_output_is_default: false }));
+    const form = openForm();
+    expect(field<HTMLInputElement>("max_output_tokens", form).value).toBe("8192");
+    await measureAndUse(form);
+    const body = await saved(form);
+    expect(body.context_length).toBe(36866);
+    expect(body.max_output_tokens).toBe(8192);
   });
 });

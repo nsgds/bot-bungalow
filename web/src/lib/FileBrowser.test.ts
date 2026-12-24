@@ -9,6 +9,7 @@
  * close — one Back, the scroll and focus restored — and its refresh when
  * an upload lands; the marks on rows a chat changed since the owner last
  * looked, and the visit that marks them seen. */
+import { clearLeaveGuard, leaveGuarded, setLeaveGuard } from "./leaveGuard";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import type { EntryDeleteSummary, FileEntry, FolderEntry, FolderListing } from "./api";
@@ -630,6 +631,37 @@ describe("FileBrowser", () => {
     expect(history.length).toBe(depth + 1);
     expect(log).toHaveLength(1);
     expect(history.state).toEqual({ from: "/p", folder: null });
+  });
+
+  it("M17: with unsaved edits, Close and the breadcrumb ask once; declined, the viewer stays", async () => {
+    await mountBrowser();
+    document.querySelector<HTMLAnchorElement>('[data-entry="f1"] a.name-link')!.click();
+    flushSync();
+    await vi.waitFor(() => expect(document.querySelectorAll(".file-viewer .crumb")).toHaveLength(1));
+    const asked: string[] = [];
+    let reply = false;
+    vi.stubGlobal("confirm", (question: string) => {
+      asked.push(question);
+      return reply;
+    });
+    const guard = { dirty: () => true, message: () => "Discard your changes to a.md?", state: () => "a" };
+    setLeaveGuard(guard);
+    document.querySelector<HTMLButtonElement>(".file-viewer .close")!.click();
+    flushSync();
+    document.querySelector<HTMLButtonElement>(".file-viewer .crumb")!.click();
+    flushSync();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(asked).toHaveLength(2);
+    expect(document.querySelector(".file-viewer")).not.toBeNull();
+    expect(location.pathname).toBe("/p/p1/files/f1");
+    reply = true;
+    document.querySelector<HTMLButtonElement>(".file-viewer .close")!.click();
+    flushSync();
+    await vi.waitFor(() => expect(location.pathname).toBe("/p/p1"));
+    expect(document.querySelector(".file-viewer")).toBeNull();
+    expect(asked).toHaveLength(3);
+    expect(leaveGuarded()).toBe(true);
+    clearLeaveGuard(guard);
   });
 
   it("Back closes the viewer; a deep-linked file closes by replace into its own folder", async () => {

@@ -68,3 +68,27 @@ export async function loadCollapsed(): Promise<boolean | null> {
 export async function saveCollapsed(collapsed: boolean): Promise<void> {
   await writeScopedItem(SIDEBAR_KEY, collapsed ? "1" : null);
 }
+
+/* Which of a drilled project's sidebar sections are folded: per device and
+ * user, like the collapse above, with no first-paint hint (the drilled view
+ * waits on a project load anyway). Both open by default. */
+const SECTIONS_KEY = "bungalow.projectSidebar";
+
+export type DrilledSections = { chats: boolean; files: boolean };
+
+export const OPEN_SECTIONS: DrilledSections = { chats: false, files: false };
+
+export async function loadFolded(): Promise<DrilledSections> {
+  try {
+    const raw = JSON.parse((await readScopedItem(SECTIONS_KEY)) ?? "null") as unknown;
+    if (typeof raw !== "object" || raw === null) return { ...OPEN_SECTIONS };
+    const stored = raw as Record<string, unknown>;
+    return { chats: stored.chats === true, files: stored.files === true };
+  } catch {
+    return { ...OPEN_SECTIONS };
+  }
+}
+
+export async function saveFolded(folded: DrilledSections): Promise<void> {
+  await writeScopedItem(SECTIONS_KEY, folded.chats || folded.files ? JSON.stringify(folded) : null);
+}

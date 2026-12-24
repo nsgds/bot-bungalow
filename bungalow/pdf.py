@@ -87,6 +87,26 @@ class PdfWorkerFailed(Exception):
 def _limit_child(cpu_seconds: int) -> None:
     resource.setrlimit(resource.RLIMIT_AS, (RENDER_MEMORY_BYTES, RENDER_MEMORY_BYTES))
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def sealed_job(source: Path, project_id: str | None, pages: int) -> bytes:
+    """The child's stdin: empty for a plain file; for a sealed one the
+    source's file key and one fresh (salt, key) per page it may write —
+    never the project key."""
+    if project_id is None:
+        return b""
+    from bungalow import blobcrypt, keyring
+
+    project_key = keyring.key_for(project_id)
+    page_keys = [blobcrypt.new_file_key(project_id, project_key) for _ in range(pages)]
+    return json.dumps(
+        {
+            "project": project_id,
+            "source": blobcrypt.key_of(source, project_id, project_key).hex(),
+            "pages": [[salt.hex(), key.hex()] for salt, key in page_keys],
+        }
+    ).encode()
 
 
 def worker_argv(
@@ -126,19 +146,22 @@ async def run_worker(
     wall_s: float,
     max_bytes: int | None = None,
     pages: Sequence[int] | None = None,
+    project_id: str | None = None,
 ) -> dict[str, object]:
     """Run the worker over ``source`` into ``out_dir`` and return its
-    verdict. Raises ``PdfRefused`` for the worker's own refusals and
+    verdict; with ``project_id`` the source is sealed for it and so is every
+    page written. Raises ``PdfRefused`` for the worker's own refusals and
     ``PdfWorkerFailed`` for everything else; a cancel kills the child."""
+    job = sealed_job(source, project_id, max_pages)
     process = await asyncio.create_subprocess_exec(
         *worker_argv(source, out_dir, max_dim, max_pages, mode, max_bytes, pages),
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
         preexec_fn=functools.partial(_limit_child, cpu_s),
     )
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(), wall_s)
+        stdout, _ = await asyncio.wait_for(process.communicate(job), wall_s)
     except TimeoutError:
         process.kill()
         await process.wait()
@@ -217,6 +240,40 @@ async def render_pages(
         ]
 
 
+async def render_sealed(
+    source: Path,
+    out_dir: Path,
+    *,
+    max_dim: int,
+    max_pages: int,
+    project_id: str,
+    timeout_s: float | None = None,
+) -> list[tuple[Path, int]]:
+    """``render_pages`` for a file sealed for ``project_id``: the worker
+    reads it in place and seals every page into ``out_dir``; ``[(page,
+    plaintext bytes)]`` in order. The same refusals."""
+    from bungalow import blobcrypt
+
+    try:
+        verdict = await run_worker(
+            source,
+            out_dir,
+            max_dim=max_dim,
+            max_pages=max_pages,
+            mode="strict",
+            cpu_s=cpu_budget(max_pages),
+            wall_s=timeout_s if timeout_s is not None else wall_budget(max_pages),
+            project_id=project_id,
+        )
+        pages = _count(verdict.get("pages"))
+    except PdfWorkerFailed:
+        raise PdfRefused("unreadable") from None
+    files = sorted(out_dir.glob("page-*.*"))
+    if len(files) != pages or pages == 0:
+        raise PdfRefused("unreadable")
+    return [(path, blobcrypt.file_size(path, project_id)) for path in files]
+
+
 async def render_file_first(
     source: Path,
     out_dir: Path,
@@ -226,6 +283,7 @@ async def render_file_first(
     max_bytes: int | None = None,
     cpu_s: int | None = None,
     wall_s: float | None = None,
+    project_id: str | None = None,
 ) -> tuple[int, int]:
     """Render the first ``max_pages`` pages of the PDF at ``source`` into
     ``out_dir`` as ``page-NNNN.png``/``.jpg`` — stopping after the page that
@@ -242,6 +300,7 @@ async def render_file_first(
         cpu_s=cpu_s if cpu_s is not None else cpu_budget(max_pages),
         wall_s=wall_s if wall_s is not None else wall_budget(max_pages),
         max_bytes=max_bytes,
+        project_id=project_id,
     )
     rendered, total = _count(verdict.get("pages")), _count(verdict.get("total"))
     if rendered == 0 or total < rendered or len(list(out_dir.glob("page-*.*"))) != rendered:
@@ -257,6 +316,7 @@ async def render_file_pages(
     numbers: Sequence[int],
     cpu_s: int,
     wall_s: float,
+    project_id: str | None = None,
 ) -> tuple[list[int], int]:
     """Render pages ``numbers`` (1-based, ascending, distinct) of the PDF at
     ``source`` into ``out_dir``, each as ``page-NNNN`` under its own number,
@@ -275,6 +335,7 @@ async def render_file_pages(
         cpu_s=cpu_s,
         wall_s=wall_s,
         pages=wanted,
+        project_id=project_id,
     )
     written, total = verdict.get("pages"), _count(verdict.get("total"))
     if not isinstance(written, list) or any(

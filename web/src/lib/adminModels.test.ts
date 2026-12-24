@@ -30,6 +30,9 @@ import {
   badgeFor,
   canEnable,
   CAP_PARAM_NAMES,
+  defaultOutputCap,
+  endpointDeleteText,
+  outputCapHint,
   cellText,
   elapsedLabel,
   emptyEndpointForm,
@@ -1412,5 +1415,74 @@ describe("context-length probe", () => {
     expect(modelRowId("Qwen/Qwen3-8B")).toBe("model-row-Qwen-Qwen3-8B");
     expect(modelRowId("some:model 30b.q4")).toBe("model-row-some-model-30b-q4");
     expect(CAP_PARAM_NAMES).toEqual(["max_tokens", "max_completion_tokens"]);
+  });
+});
+
+describe("M16 A3: the default output cap", () => {
+  const settings = (extra: Partial<ModelSettings>): ModelSettings => ({
+    id: "s",
+    endpoint_id: "e1",
+    model: "m",
+    enabled: true,
+    context_length: 32768,
+    vision: false,
+    tools: false,
+    max_output_tokens: 8192,
+    display_name: null,
+    ...ALWAYS_ON,
+    verified: { status: "unverified", unmeasured: [], ran_at: null },
+    ...extra,
+  });
+
+  it("mirrors the server's default_output_cap", () => {
+    /* Values computed by bungalow.routes.admin.default_output_cap. */
+    const server: Array<[number, number]> = [
+      [1, 1], [1000, 500], [2048, 1024], [4096, 1024], [8192, 2048], [32768, 8192],
+      [62629, 15657], [65536, 16384], [801616, 16384],
+    ];
+    expect(server.map(([context]) => [context, defaultOutputCap(context)])).toEqual(server);
+  });
+
+  it("a default row's form is blank and a typed row's carries its number", () => {
+    expect(modelFormFrom(settings({ max_output_is_default: true })).max_output_tokens).toBe("");
+    expect(modelFormFrom(settings({ max_output_is_default: false })).max_output_tokens).toBe("8192");
+    expect(modelFormFrom(settings({})).max_output_tokens).toBe("8192");
+  });
+
+  it("the wizard's Use proposal keeps default as default and typed as typed", () => {
+    const proposal = { ...preset("switch_enable_thinking"), vision: true };
+    const fromDefault = applyProposal(modelFormFrom(settings({ max_output_is_default: true })), proposal);
+    const fromTyped = applyProposal(modelFormFrom(settings({ max_output_is_default: false })), proposal);
+    expect("max_output_tokens" in modelPayload(fromDefault)).toBe(false);
+    expect(modelPayload(fromTyped).max_output_tokens).toBe(8192);
+  });
+
+  it("the hint names the default for a parsable context only", () => {
+    expect(outputCapHint("36866")).toBe(
+      "Default: 9,216 — a quarter of the window, 1,024–16,384; follows the context length.",
+    );
+    expect(outputCapHint("")).toBe("Default: — a quarter of the window, 1,024–16,384; follows the context length.");
+  });
+
+  it("upsertModel has exactly one call site, so every path to the PUT goes through the form", () => {
+    const sources = import.meta.glob(["../**/*.svelte", "../**/*.ts", "!../**/*.test.ts"], {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+    const callers = Object.entries(sources).flatMap(([path, text]) =>
+      [...text.matchAll(/\.upsertModel\(/g)].map(() => path.split("/").pop()),
+    );
+    expect(callers).toEqual(["AdminEndpoint.svelte"]);
+  });
+});
+
+describe("M16 A1: the endpoint delete confirm", () => {
+  it("is today's sentence when unused, and says what is erased when chats use it", () => {
+    expect(endpointDeleteText("Box", 0)).toBe('Delete the endpoint "Box" and its model settings?');
+    expect(endpointDeleteText("Box", 1)).toBe(
+      '1 chat uses the endpoint "Box". Removing it erases its address, key, and every model\'s settings and measurements. There is no undo. The chats stay readable and can continue on another model.',
+    );
+    expect(endpointDeleteText("Box", 1200)).toContain("1,200 chats use");
   });
 });

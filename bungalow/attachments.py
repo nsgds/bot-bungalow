@@ -16,24 +16,27 @@ filename or file content: logs carry ids, kinds, sizes and counts.
 import asyncio
 import base64
 import contextlib
+import errno
 import io
 import math
 import os
 import re
+import shutil
 import stat
 import time
 import unicodedata
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 import aiosqlite
 from PIL import Image, ImageOps
 
+from bungalow import blobcrypt
 from bungalow.db import connect, db_path
 from bungalow.log import logger
 
@@ -223,7 +226,7 @@ def inline_text_block(
 # version (entry_id NULL) finds none.
 ATTACHMENT_ROW = (
     "a.id, a.message_id, a.kind, a.filename, a.mime, a.size, a.stored_path,"
-    " a.token_estimate, a.source_id, a.page, a.version_id, a.copy_dim, a.origin,"
+    " a.token_estimate, a.source_id, a.page, a.version_id, a.copy_dim, a.origin, a.sealed_for,"
     " v.project_id AS v_project, v.entry_id AS v_entry, v.number AS v_number,"
     " v.blob_id AS v_blob, v.text_encoding AS v_encoding, v.pdf_pages AS v_pages"
 )
@@ -293,6 +296,35 @@ def rows_out(rows: Iterable[Mapping[str, Any] | aiosqlite.Row]) -> list[dict[str
                 item["page_total"] = _row_get(row, "v_pages")
         out.append(item)
     return out
+
+
+def returned_out(kept: Sequence[Mapping[str, Any]], context_length: int) -> dict[str, Any]:
+    """The uploads a take-back returned, as the composer's chips: the
+    top-level ids a re-send names (a page rides with its document, M8.6)
+    and each in the upload's shape, accounting included."""
+    top_level = [a for a in kept if a["source_id"] is None]
+    return {
+        "attachment_ids": [a["id"] for a in top_level],
+        "attachments": [
+            {
+                **rows_out([a])[0],
+                "token_estimate": a["token_estimate"],
+                "context_length": context_length,
+                **(
+                    {
+                        "pages": [
+                            {"id": p["id"], "page": p["page"]}
+                            for p in kept
+                            if p["source_id"] == a["id"]
+                        ]
+                    }
+                    if a["kind"] == "document"
+                    else {}
+                ),
+            }
+            for a in top_level
+        ],
+    }
 
 
 def _row_get(row: Mapping[str, Any] | aiosqlite.Row, key: str) -> Any:
@@ -372,9 +404,79 @@ def _check_pixel_cap(image: Image.Image) -> None:
         )
 
 
+# Each scan of a progressive JPEG is a pass over the whole picture, and a file
+# can repeat them by the thousand: encoders write about ten.
+MAX_JPEG_SCANS = 50
+UNSAFE_IMAGE = (
+    "this image is stored in an unusual way that would take too much work to open"
+    " — save it again as a normal JPEG or PNG and attach that"
+)
+_JPEG_SCAN, _JPEG_END = 0xDA, 0xD9
+# Not a marker with a segment behind it: 0xFF escaped (0x00) or repeated, a
+# restart, or TEM.
+_JPEG_MARKER = re.compile(rb"\xff[^\x00\x01\xd0-\xd7\xff]")
+_JPEG_SEGMENTS = 5_000
+_TIFF_TILE = (322, 323)  # TileWidth, TileLength
+
+
+def _next_marker(handle: IO[bytes]) -> int | None:
+    """The next marker's code, the handle left after it: whatever stands
+    before it is stepped over, as the decoder does — a scan's data, fill
+    bytes, stray ones."""
+    tail, size = b"", 1 << 10
+    while chunk := handle.read(size):
+        block = tail + chunk
+        if (found := _JPEG_MARKER.search(block)) is not None:
+            handle.seek(found.end() - len(block), io.SEEK_CUR)
+            return block[found.end() - 1]
+        tail, size = block[-1:], 1 << 18
+    return None
+
+
+def _jpeg_scans(handle: IO[bytes], limit: int) -> int:
+    """The first picture's scans, counted no further than past ``limit`` (and
+    past it for a file of nothing but markers): segments skipped by their
+    length, and nothing read after the picture's end — a phone's motion photo
+    is a JPEG with a video behind it, and any bytes there look like markers
+    now and then."""
+    handle.seek(2)
+    scans = 0
+    for _ in range(_JPEG_SEGMENTS):
+        code = _next_marker(handle)
+        if code is None or code == _JPEG_END:
+            return scans
+        length = int.from_bytes(handle.read(2), "big")
+        if length < 2:
+            return scans  # the decoder gives up here
+        handle.seek(length - 2, io.SEEK_CUR)
+        if code == _JPEG_SCAN:
+            scans += 1
+            if scans > limit:
+                return scans
+    return limit + 1
+
+
+def _check_work(image: Image.Image) -> None:
+    """What the declared size doesn't bound, read from the file before any
+    decode: a JPEG's scans, and the tile a TIFF decodes whole however small
+    the picture is."""
+    if image.format in ("JPEG", "MPO"):
+        handle = image.fp
+        at = handle.tell()
+        scans = _jpeg_scans(handle, MAX_JPEG_SCANS)
+        handle.seek(at)
+        if scans > MAX_JPEG_SCANS:
+            raise ImageTooLarge(UNSAFE_IMAGE)
+    elif image.format == "TIFF":
+        width, length = (image.tag_v2.get(tag, 0) for tag in _TIFF_TILE)  # type: ignore[attr-defined]
+        if width * length > MAX_IMAGE_PIXELS:
+            raise ImageTooLarge(UNSAFE_IMAGE)
+
+
 def _process_image(image: Image.Image, max_dim: int) -> Processed:
     source_format = image.format
     _check_pixel_cap(image)  # ``sniff`` checked already; a direct caller gets the same bound
+    _check_work(image)
     try:
         # JPEG only (a no-op for the other formats): libjpeg decodes at 1/2,
         # 1/4 or 1/8 scale while staying at or above max_dim, so a 48 MP
@@ -427,11 +529,10 @@ def sniff(data: bytes) -> Image.Image | Processed | PendingPdf:
     ``decode_image``, after the pixel cap is applied — a bomb-sized header is
     refused before any decode is scheduled; text comes back finished. Raises
     ``ImageTooLarge`` (→ 413) and ``UnsupportedType`` (→ 415, with a message
-    naming a recognised HEIC/HEIF, PDF, Office, ZIP or UTF-16 file and the way
-    out — ``_unsupported_message``). The accepted set is unchanged by those
-    messages, with one exception — a ``%PDF-`` header is refused even when the
-    file is ASCII throughout: valid UTF-8 without a NUL is text whatever its
-    first bytes say."""
+    naming a recognised HEIC/HEIF, Office, ZIP or UTF-16 file and the way out
+    — ``_unsupported_message``). A ``%PDF-`` header comes back as
+    ``PendingPdf`` even when the file is ASCII throughout; otherwise valid
+    UTF-8 without a NUL is text whatever its first bytes say."""
     image = _open_image(data)
     if image is not None:
         try:
@@ -483,10 +584,11 @@ def sniff_and_process(data: bytes, *, max_dim: int) -> Processed | PendingPdf:
     (quality 90), anything else becomes PNG; ``token_estimate`` is the fixed
     ``IMAGE_TOKEN_ESTIMATE``. Otherwise strict UTF-8 text (no NUL bytes —
     UTF-16 and most binaries decode 'validly' through NULs) is stored
-    verbatim as text/plain with a character-count estimate. Raises
+    verbatim as text/plain with a character-count estimate.
+    A PDF comes back as ``PendingPdf`` for the route to render. Raises
     ``ImageTooLarge`` for a bomb-sized header, ``UnsupportedType`` for
-    everything else, its message naming a recognised HEIC/HEIF, PDF, Office,
-    ZIP or UTF-16 file and what to attach instead.
+    everything else, its message naming a recognised HEIC/HEIF, Office, ZIP
+    or UTF-16 file and what to attach instead.
     """
     sniffed = sniff(data)
     if isinstance(sniffed, Processed | PendingPdf):
@@ -522,18 +624,26 @@ def stored_file(data_dir: Path, stored_path: str | None) -> Path:
     return candidate
 
 
-def write_file(data_dir: Path, stored_path: str, data: bytes) -> Path:
+def write_file(
+    data_dir: Path, stored_path: str, data: bytes, sealed_for: str | None = None
+) -> Path:
     """Durable write: temp file beside the target, fsync, atomic rename. The
     DB row is inserted only after this returns, so a row never points at a
-    partial file. Synchronous — callers use ``asyncio.to_thread``."""
+    partial file. ``sealed_for``: sealed for that project. Synchronous —
+    callers use ``asyncio.to_thread``."""
     target = stored_file(data_dir, stored_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.part")
     try:
-        with tmp.open("wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        if sealed_for is not None:
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
+            blobcrypt.write_bytes(tmp, sealed_for, data)
+        else:
+            with tmp.open("wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
         os.replace(tmp, target)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -542,20 +652,39 @@ def write_file(data_dir: Path, stored_path: str, data: bytes) -> Path:
     return target
 
 
-async def read_data_url(path: Path, mime: str) -> str:
+def link_file(data_dir: Path, source: str, target_path: str) -> Path:
+    """A second name for a stored file (a fork's copy of its row): a hard
+    link, so deleting either row's name leaves the other's bytes; a copy
+    (temp, fsync, rename) where the filesystem refuses links. Stored files
+    are never changed in place. Synchronous."""
+    origin = stored_file(data_dir, source)
+    target = stored_file(data_dir, target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(origin, target)
+    except OSError as err:
+        if err.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EMLINK):
+            raise
+        write_file(data_dir, target_path, origin.read_bytes())
+    return target
+
+
+async def read_data_url(path: Path, mime: str, sealed_for: str | None = None) -> str:
     """``data:<mime>;base64,…`` of the stored bytes — the image_url content
     part. Read and encoded off the event loop."""
 
     def _read() -> str:
-        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        encoded = base64.b64encode(blobcrypt.read_bytes(path, sealed_for)).decode("ascii")
         return f"data:{mime};base64,{encoded}"
 
     return await asyncio.to_thread(_read)
 
 
-async def read_text(path: Path) -> str:
+async def read_text(path: Path, sealed_for: str | None = None) -> str:
     """Stored text-attachment bytes as str (a leading BOM dropped), off-thread."""
-    return await asyncio.to_thread(lambda: path.read_bytes().decode("utf-8-sig"))
+    return await asyncio.to_thread(
+        lambda: blobcrypt.read_bytes(path, sealed_for).decode("utf-8-sig")
+    )
 
 
 def delete_files(data_dir: Path, stored_paths: Iterable[str | None]) -> int:
@@ -683,9 +812,10 @@ async def drop_tool_orphans(conn: aiosqlite.Connection, data_dir: Path) -> int:
 
 
 def sweep_partials(data_dir: Path, older_than_s: float) -> dict[str, int]:
-    """Remove ``write_file``'s temp files (``.<name>.part``) a crash left
-    mid-write, once older than ``older_than_s`` — nothing else reclaims
-    them. Synchronous, for a thread. Returns ``removed(files, bytes)``."""
+    """Remove ``write_file``'s temp files (``.<name>.part``) and a sealed PDF
+    render's scratch folders (``.tmp-*``) a crash left, once older than
+    ``older_than_s`` — nothing else reclaims them. Synchronous, for a
+    thread. Returns ``removed(files, bytes)``."""
     cutoff = time.time() - older_than_s
     count = size = 0
     for path in attachments_root(data_dir).glob("*/.*.part"):
@@ -699,6 +829,21 @@ def sweep_partials(data_dir: Path, older_than_s: float) -> dict[str, int]:
             continue
         except OSError:
             logger.warning("attachment janitor: a partial file could not be removed")
+    for folder in attachments_root(data_dir).glob("*/.tmp-*"):
+        try:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_mtime >= cutoff:
+                continue
+            for item in folder.rglob("*"):
+                found = item.lstat()
+                if stat.S_ISREG(found.st_mode):
+                    count += 1
+                    size += found.st_size
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning("attachment janitor: a scratch folder could not be removed")
     if count:
         logger.info("attachment janitor removed %d partial file(s)", count)
     return removed(count, size)

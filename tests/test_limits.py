@@ -99,7 +99,7 @@ async def test_defaults_come_from_the_environment_until_an_admin_overrides(
                 "ceiling": 10485760, "source": "env", "clamped": False,
             },
             "min_free_disk_mb": {
-                "value": 4096, "saved": None, "default": 4096, "floor": 4096, "ceiling": 1048576,
+                "value": 4096, "saved": None, "default": 4096, "floor": 512, "ceiling": 1048576,
                 "source": "env", "clamped": False,
             },
             "max_tool_steps": {
@@ -126,10 +126,11 @@ async def test_defaults_come_from_the_environment_until_an_admin_overrides(
         "memory": {
             "limit_bytes": 2 * GIB,
             "source": "cgroup",
-            # 2048 MiB less idle 100, two decodes 800, two renders 320 and
-            # four 2× reads at the 20 MB default: 668 MiB for sends.
-            "send_budget_bytes": 668 * 1024**2,
-            "max_image_bytes": 668 * 1024**2 // limits.WEIGHT_FACTOR,
+            # 2048 MiB less idle 100, two decodes 800, two renders 320, one
+            # password derivation 256 and four 2× reads at the 20 MB default:
+            # 412 MiB for sends.
+            "send_budget_bytes": 412 * 1024**2,
+            "max_image_bytes": 412 * 1024**2 // limits.WEIGHT_FACTOR,
         },
         "storage": {
             "store_bytes": 0,
@@ -145,6 +146,8 @@ async def test_defaults_come_from_the_environment_until_an_admin_overrides(
             "problems": 0,
             "checked_at": app.state.integrity.checked_at,
         },
+        "disk_full": False,
+        "outside_volume": app.state.outside_volume,  # true when the suite runs in a container
     }
     response = await put_limits(client, {"pdf_max_pages": 5})
     assert response.status_code == 200, response.text
@@ -249,9 +252,9 @@ async def test_a_small_container_is_warned_about_at_startup(
     # M8.10: the numbers — the floored budget, the envelope at the 20 MB default.
     assert warnings == [
         (
-            "memory limit 512 MiB (cgroup) leaves sends 64 MiB after the ~1380 MiB the image"
-            " decodes, PDF renders and 20 MB upload reads can need at once; expect kills"
-            " under load — 2 GiB is the minimum"
+            "memory limit 512 MiB (cgroup) leaves sends 64 MiB after the ~1636 MiB the image"
+            " decodes, PDF renders, a password derivation and 20 MB upload reads can need"
+            " at once; expect kills under load — 2 GiB is the minimum"
         )
     ]
     caplog.clear()
@@ -262,7 +265,7 @@ async def test_a_small_container_is_warned_about_at_startup(
         async with application.router.lifespan_context(application):
             pass
     assert not any("minimum" in r.getMessage() for r in caplog.records)
-    budget_line = "memory limit 2048 MiB (cgroup): send budget 668 MiB at a 20 MB upload cap"
+    budget_line = "memory limit 2048 MiB (cgroup): send budget 412 MiB at a 20 MB upload cap"
     assert any(r.getMessage() == budget_line for r in caplog.records)
     # Startup primed the cap the send gate reckons with: no database read per send.
     assert limits._upload_mb_in_force == 20
@@ -294,13 +297,13 @@ async def test_an_env_default_out_of_bounds_is_held_to_its_floor_or_hard_cap(
         finally:
             await db.close()
     floor = report["min_free_disk_mb"]
-    assert (floor["value"], floor["default"], floor["clamped"]) == (4096, 0, True)
+    assert (floor["value"], floor["default"], floor["clamped"]) == (512, 0, True)
     top = report["project_file_max_mb"]
     assert (top["value"], top["default"], top["clamped"]) == (102400, 200000, True)
-    assert (in_force["min_free_disk_mb"], in_force["project_file_max_mb"]) == (4096, 102400)
+    assert (in_force["min_free_disk_mb"], in_force["project_file_max_mb"]) == (512, 102400)
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("limit ")]
     assert sorted(lines) == [
-        "limit min_free_disk_mb: 0 raised to its floor 4096",
+        "limit min_free_disk_mb: 0 raised to its floor 512",
         "limit project_file_max_mb: 200000 clamped to its most allowed 102400",
     ]
 
@@ -440,9 +443,9 @@ async def test_the_caps_apply_to_the_next_upload_without_a_restart(
 
 def test_the_send_budget_is_the_container_less_the_envelope() -> None:
     mib = 1024**2
-    assert limits.fixed_envelope(20) == (100 + 800 + 320 + 4 * 2 * 20) * mib
-    assert limits.send_budget(4 * GIB, 20) == 2716 * mib
-    assert limits.send_budget(4 * GIB, 256) == (4096 - 1220 - 2048) * mib
+    assert limits.fixed_envelope(20) == (100 + 800 + 320 + 256 + 4 * 2 * 20) * mib
+    assert limits.send_budget(4 * GIB, 20) == 2460 * mib
+    assert limits.send_budget(4 * GIB, 256) == (4096 - 1476 - 2048) * mib
     # The floor says "the envelope does not fit" rather than going negative.
     assert limits.send_budget(GIB, 20) == limits.SEND_BUDGET_FLOOR_BYTES
     assert not limits.envelope_fits(GIB, 20)
@@ -627,7 +630,7 @@ async def test_the_disk_keys_are_never_clamped_and_a_one_key_put_leaves_the_rest
         {"project_file_max_mb": 0},
         {"project_file_max_mb": 102401},
         {"project_quota_mb": 10485761},
-        {"min_free_disk_mb": 4095},
+        {"min_free_disk_mb": 511},
         {"min_free_disk_mb": "4096"},
     ):
         assert (await put_limits(client, body)).status_code == 422, body

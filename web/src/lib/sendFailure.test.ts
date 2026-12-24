@@ -230,6 +230,7 @@ describe("describeSendError", () => {
       return describeSendError(new ApiError(409, detail, { detail }));
     };
     expect(of("model_disabled")).toBe("Send failed — this model was disabled by an admin.");
+    expect(of("endpoint_removed")).toBe("Send failed — this model's endpoint was removed.");
     expect(of("model_not_listed")).toBe(
       "Send failed — the model is no longer listed on its endpoint.",
     );
@@ -419,6 +420,21 @@ describe("a tool turn's early ends", () => {
     expect(turnEndOf(new ApiError(422, body.detail, body))).toMatchObject({ pictures_viewed: true });
     const plain = { error: "out_of_room", steps: 2, detail: "x", draft: "d" };
     expect(turnEndOf(new ApiError(422, plain.detail, plain))).not.toHaveProperty("pictures_viewed");
+  });
+
+  it("a full disk, refused at once or in the stream, reads the same", () => {
+    const said = "Send failed: the server's disk is full, so nothing was saved. Your message is back in the composer. Tell the admin.";
+    const detail = { error: "disk_full", message: "x" };
+    expect(describeSendError(new ApiError(507, detail, { detail }))).toBe(said);
+    expect(describeStreamError({ error: "disk_full", status: null, code: null, detail: "x" } as never)).toBe(said);
+  });
+
+  it("a reply that only wrote is said to have run out of room for that", () => {
+    const body = { error: "out_of_room", steps: 3, detail: "x", draft: "d", only_wrote: true };
+    const end = turnEndOf(new ApiError(422, body.detail, body))!;
+    expect(describeTurnEnd(end)).toBe(
+      `Ran out of room after 3 steps: what it wrote didn't fit in this chat. ${BACK} Ask for less at once.`,
+    );
   });
 
   it("the room notice suggests Compact only when it can run", () => {

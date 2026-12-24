@@ -5,15 +5,17 @@ pool; the one-task-per-key registry previews and attachment copies render
 through; and the bounded body reader both upload routes stream through."""
 
 import asyncio
+import contextvars
 import functools
-from collections.abc import AsyncIterator, Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
+import time
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
+from concurrent.futures import Executor, ThreadPoolExecutor
 from typing import Any
 
 from fastapi import FastAPI, Request
 from starlette.datastructures import State
 
-from bungalow import pdf
+from bungalow import keyring, pdf
 
 # How many Pillow DECODES may run at once. Each can peak at a few hundred MB
 # under ``attachments.MAX_IMAGE_PIXELS`` (compose.yml's memory limit is sized
@@ -60,15 +62,29 @@ def render_gate(app: FastAPI) -> asyncio.Semaphore:
     return gate
 
 
-async def shared(state: State, key: tuple[Any, ...], make: Callable[[], Awaitable[Any]]) -> Any:
+async def in_pool(pool: Executor, fn: Callable[..., Any], *args: Any) -> Any:
+    """``fn(*args)`` on ``pool`` in a copy of the caller's context, so the
+    request's project keys reach the thread (``run_in_executor`` alone drops them)."""
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(pool, context.run, fn, *args)
+
+
+async def shared(
+    state: State,
+    key: tuple[Any, ...],
+    make: Callable[[], Coroutine[Any, Any, Any]],
+    *,
+    projects: Iterable[str | None] = (),
+) -> Any:
     """One task per ``key`` on ``state.renditions``: the first caller starts
     ``make()``, every caller awaits it shielded, so one that leaves never
     kills work another waits on (and shutdown cancels the registry). Keys
-    carry the blob id at index 1."""
+    carry the blob id at index 1. The task keeps the starter's keys for
+    ``projects`` to its end (``keyring.spawn``)."""
     renditions: dict[tuple[Any, ...], asyncio.Task[Any]] = state.renditions
     task = renditions.get(key)
     if task is None:
-        task = asyncio.ensure_future(make())
+        task = keyring.spawn(make(), projects)
         renditions[key] = task
         task.add_done_callback(functools.partial(_shared_done, renditions, key))
     return await asyncio.shield(task)
@@ -93,12 +109,21 @@ class BodyOverLimit(Exception):
     """More bytes arrived than the caller's limit."""
 
 
-async def bounded_stream(request: Request, limit: int, idle_s: float) -> AsyncIterator[bytes]:
+# How long a body may arrive below its floor before the floor counts.
+FLOOR_GRACE_S = 60.0
+
+
+async def bounded_stream(
+    request: Request, limit: int, idle_s: float, *, floor_bps: int = 0
+) -> AsyncIterator[bytes]:
     """The request body's non-empty chunks, counted as they arrive: past
     ``limit`` bytes raises ``BodyOverLimit`` (Content-Length is never trusted
     to accept), and a wait of more than ``idle_s`` for one chunk raises
-    ``BodyStalled``. ``ClientDisconnect`` passes through."""
+    ``BodyStalled``; so does, past ``FLOOR_GRACE_S``, an average below
+    ``floor_bps`` bytes a second (a byte now and then would hold the caller's
+    place for good). ``ClientDisconnect`` passes through."""
     total = 0
+    since = time.monotonic() + FLOOR_GRACE_S
     chunks = request.stream().__aiter__()
     while True:
         try:
@@ -112,4 +137,6 @@ async def bounded_stream(request: Request, limit: int, idle_s: float) -> AsyncIt
         total += len(chunk)
         if total > limit:
             raise BodyOverLimit
+        if total < floor_bps * (time.monotonic() - since):
+            raise BodyStalled
         yield chunk

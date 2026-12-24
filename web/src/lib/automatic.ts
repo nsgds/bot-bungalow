@@ -183,6 +183,8 @@ export function automaticStoppedText(
     case "mode_off":
     case "project_mode_off":
       return "Stopped: Project Mode was turned off.";
+    case "key":
+      return "Stopped: the project's key left the server. Automatic replies wait until you resume them.";
   }
   switch (outcome) {
     case "requeued": {

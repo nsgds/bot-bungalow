@@ -1,7 +1,9 @@
 /* Typed client for the API. Shapes mirror the route docstrings in
  * bungalow/routes/ — change either side only together. */
 
-import { EVENT_TYPES, FEED_EVENT_TYPES, parseSSE } from "./sse";
+import { ANSWER_MS, Patience, SLOW_ANSWER_MS } from "./silence";
+import { EVENT_TYPES, FEED_EVENT_TYPES, parseSSE, type Heard } from "./sse";
+import { edited, filesEdited } from "./fileEdits.svelte";
 import { noteServerDate } from "./time";
 
 export interface Me {
@@ -12,6 +14,9 @@ export interface Me {
    * always reads, chats in and deletes their own projects. Creating one
    * also needs `modes.project`. */
   may_create_projects: boolean;
+  /* Creating an encrypted project is allowed too; absent from an older
+   * server, read as false. */
+  may_encrypt?: boolean;
   modes: Modes;
 }
 
@@ -192,6 +197,8 @@ export interface ToolChange {
   gone: boolean;
   version_gone: boolean;
   undone: boolean;
+  /* On a fork's copied row: its source's version, shown, never undone. */
+  copied?: boolean;
 }
 
 /* A write a reply wasn't allowed to make (it carried another chat's
@@ -219,6 +226,8 @@ export interface ProposalRef {
   new_file: boolean;
   applied: ProposalApplied | null;
   reason?: ProposalReason | null;
+  /* A fork's copy: history only, it applies in the chat it came from. */
+  copied?: boolean;
 }
 
 /* Why a proposal can't be applied now: `bad_arguments` its stored call
@@ -472,6 +481,10 @@ export interface Message {
   role: "user" | "assistant" | "tool";
   content: string;
   turn_id?: string | null;
+  /* Copied from another chat by a fork; absent from an older server. */
+  copied?: boolean;
+  /* On a copied reply: the model that wrote it. */
+  copied_model?: string;
   /* On a step row: the calls it made, in order. */
   tool_calls?: ToolCall[] | null;
   /* On a tool row: the call it answers, the tool's name as called, the
@@ -597,6 +610,7 @@ export interface ConversationDetail extends Conversation {
   /* Server-synced composer draft (null = none). The new-chat composer has no
    * conversation row and keeps its draft in localStorage instead. */
   draft: string | null;
+  draft_max_chars?: number;
   /* Saved composer toggle state for THIS conversation; null = never saved
    * (the client then seeds from its localStorage defaults). */
   composer_prefs: ComposerPrefs | null;
@@ -617,6 +631,8 @@ export interface ConversationDetail extends Conversation {
    * it is for — whose question it answers, or whose answer it reads; absent
    * or null otherwise. */
   generating_for?: AutoFor | null;
+  /* A person's send or Compact here hasn't started its reply yet. */
+  sending?: boolean;
   /* The running generation's id, while generating: Stop names it, so a
    * Stop can't reach a generation that started after (409 `stale`). */
   generation_id?: string | null;
@@ -684,6 +700,40 @@ export interface ConversationDetail extends Conversation {
    * history or summary holds another chat's words. Absent from an older
    * server, read as false. */
   relayed_context?: boolean;
+  /* A fork's source as it was copied (`id` null once that chat is
+   * deleted); null or absent for a chat that isn't a fork. */
+  forked_from?: ForkedFrom | null;
+}
+
+export interface ForkedFrom {
+  id: string | null;
+  number: number | null;
+  title: string;
+  at: string;
+}
+
+/* POST /api/conversations/{id}/fork?check=1: whether the fork could send
+ * its first turn on the chosen model, and what the dialog should say. */
+export interface ForkCheck {
+  fits: boolean;
+  estimate: number;
+  room: number;
+  context_length: number;
+  reserved: number;
+  /* When it doesn't fit: the newest turns that would, the oldest left out. */
+  leave_out: { left_out: number; kept: number; estimate: number } | null;
+  copied_turns: number;
+  draft_attachments: number;
+  other_endpoint: { id: string; name: string } | null;
+  replays_reasoning: boolean;
+}
+
+export interface ForkRequest {
+  at_message_id: string;
+  endpoint_id: string;
+  model: string;
+  title?: string | null;
+  leave_out_oldest?: boolean;
 }
 
 /* GET /api/projects/{id}/mail?view=recent: the project's latest notes,
@@ -761,8 +811,8 @@ export interface RunningReply {
 
 /* Why automatic replies wait: `budget` (the replies allowed are used),
  * `changes` (the file changes allowed are used), `stopped`, `restart`,
- * `mode_off`. */
-export type PauseReason = "budget" | "changes" | "stopped" | "restart" | "mode_off";
+ * `mode_off`, `key` (an encrypted project's key left the server). */
+export type PauseReason = "budget" | "changes" | "stopped" | "restart" | "mode_off" | "key";
 
 /* A paused run of automatic replies (one per message of the user's that
  * started them), as the feed's `paused` and the run's routes give it:
@@ -786,8 +836,9 @@ export interface PausedChain {
 /* A project's automatic work: the reply running, how many wait and why
  * (`project`: behind another in this project; `server`: behind the
  * server's limit; `held`: the limit is 0), paused runs, the project-wide
- * Stop (`auto_paused`), and the questions whose automatic answer failed or
- * came back (`needs_you`). */
+ * Stop (`auto_paused`), the questions whose automatic answer failed or
+ * came back (`needs_you`), and until when an encrypted project's key stays
+ * on the server for its automatic replies (`key_until`, ISO; null: not). */
 export interface ProjectActivity {
   running: RunningReply | null;
   queued: number;
@@ -795,6 +846,7 @@ export interface ProjectActivity {
   paused: PausedChain[];
   auto_paused: string | null;
   needs_you: number;
+  key_until: string | null;
 }
 
 /* A chat with something to show: a reply running (`busy`: whose — the
@@ -863,8 +915,17 @@ export type FeedEvent =
       waiting_answers: number;
     }
   | { type: "queue"; project: string; queued: number; cause: WaitCause | null }
-  | { type: "project"; project: string; auto_paused: string | null; paused: PausedChain[]; needs_you: number }
+  | {
+      type: "project";
+      project: string;
+      auto_paused: string | null;
+      paused: PausedChain[];
+      needs_you: number;
+      key_until?: string | null;
+    }
   | { type: "files"; project: string; files?: string[] }
+  /* Every browser's unlock of an encrypted project ended. */
+  | { type: "locked"; project: string }
   | { type: "resync" };
 
 export interface ToolDefinition {
@@ -880,11 +941,14 @@ export interface ProjectRef {
   id: string;
   name: string;
   number: number | null;
+  /* An encrypted project's chat: no files, attachments or tools yet. */
+  encrypted?: boolean;
 }
 
 export interface Project {
   id: string;
-  name: string;
+  /* null while the project is encrypted and locked in this browser. */
+  name: string | null;
   created_at: string;
   updated_at: string;
   /* The project's own update or its newest chat's, whichever is later. */
@@ -893,6 +957,19 @@ export interface Project {
   /* The files marked in its Files tab (see FileEntry.changed_unseen);
    * absent from an older server, read as 0. */
   files_changed_unseen?: number;
+  /* Encrypted with its own password; absent from an older server. */
+  encrypted?: boolean;
+  /* Encrypted and not unlocked in this browser: no name, no chats. */
+  locked?: boolean;
+  /* While unlocked here: when 2 h with no action in it would lock it, and
+   * the 12 h cap (ISO UTC). */
+  unlock_idle_at?: string | null;
+  unlock_ends_at?: string | null;
+}
+
+export interface UnlockTimes {
+  unlock_idle_at: string | null;
+  unlock_ends_at: string | null;
 }
 
 /* GET /api/projects/{id}/delete-summary: what a project delete removes.
@@ -917,7 +994,7 @@ export interface FileVersion {
   size: number;
   /* A write tool's (`WriteAction`), or `reverted`: Undo or Stop put the file
    * back to `restored_from`. */
-  action: "uploaded" | "replaced" | "restored" | WriteAction | "reverted";
+  action: "uploaded" | "replaced" | "restored" | "hand_edited" | WriteAction | "reverted";
   /* The number a Restore or a revert copied; null otherwise. */
   restored_from: number | null;
   /* The nearest older visible version, for its before/after view. */
@@ -969,6 +1046,11 @@ export interface FileEntry {
   version_count: number;
   latest: FileVersion;
   changed_unseen?: boolean;
+}
+
+/* GET …/files/recent: a file and its parent folders, `/`-joined ("" at the root). */
+export interface RecentFile extends FileEntry {
+  path: string;
 }
 
 export interface FolderEntry {
@@ -1266,6 +1348,9 @@ export interface AdminLimits {
   /* The database's integrity check at this start; absent from an older
    * server. */
   integrity?: { ok: boolean; problems: number; checked_at: string };
+  /* The data directory isn't on a volume: an upgrade would delete it. */
+  outside_volume?: boolean;
+  disk_full?: boolean;
 }
 
 /* GET /api/admin/disk: one row per person holding a stored file, a chat, a
@@ -1373,6 +1458,7 @@ export interface AdminEndpoint {
   output_cap_param: string;
   send_include_usage: boolean;
   created_at: string;
+  chats?: number;
 }
 
 /* POST/PUT body. On PUT, api_key null keeps the stored key, "" clears it
@@ -1445,6 +1531,9 @@ export interface ModelSettings extends ReasoningStruct {
    * below 1,024); null when not measured, counted as 1,024. */
   picture_tokens?: number | null;
   max_output_tokens: number;
+  /* The cap was left blank: it is the computed default and follows the
+   * context length on every save (M16). */
+  max_output_is_default?: boolean;
   display_name: string | null;
   verified: VerifiedBadge;
 }
@@ -1499,7 +1588,11 @@ export interface AdminModelEntry {
  * means the live listing failed and was treated as empty (still 200). */
 export interface AdminEndpointDetail extends AdminEndpoint {
   reachable: boolean;
+  /* The stored key holds a character no request can carry. */
+  key_unusable?: boolean;
   models: AdminModelEntry[];
+  /* How many conversations use it (M16: the removal confirm). */
+  chats?: number;
 }
 
 /* GET /api/admin/reasoning-presets — the shipped catalogue, server-side so
@@ -1696,14 +1789,22 @@ export interface ProbeStarted {
 export type AvailabilityReason =
   | "endpoint_unreachable"
   | "model_not_listed"
-  | "model_disabled";
+  | "model_disabled"
+  | "endpoint_removed";
 
 /* Why a probe was INCONCLUSIVE (available: null): Bungalow's own 5 s
- * /v1/models probe timed out, or the router answered 504 (connected, no
- * response in time) or 502 (an error after connecting). An established
+ * /v1/models probe timed out or broke after connecting, the router answered
+ * 504 (connected, no response in time) or 502 (an error after connecting),
+ * or the listing came back empty while Bungalow had its own request open on
+ * that endpoint (some servers list nothing while busy). An established
  * connection is proof the model is running, so none of these says "down" —
  * the client keeps its last known state and the next tick retries. */
-export type InconclusiveReason = "probe_timeout" | "upstream_timeout" | "upstream_error";
+export type InconclusiveReason =
+  | "probe_timeout"
+  | "probe_interrupted"
+  | "upstream_timeout"
+  | "upstream_error"
+  | "listed_nothing";
 
 /* GET /api/conversations/{id}/availability. `available` is tri-state since
  * True/false are observed facts (the banner follows them), null changes
@@ -1805,7 +1906,11 @@ export interface SendResult {
 export interface SendCancelled {
   cancelled: true;
   draft: string | null;
+  /* A Regenerate stopped before its take-back: the reply stays. */
+  kept?: boolean;
   steps?: number;
+  /* The turn's uploads, handed back whole. */
+  attachments?: UploadResult[];
   dropped_attachments?: DroppedAttachment[];
   /* What taking the reply back did to its files; absent when none. */
   files?: RevertReport;
@@ -1843,6 +1948,29 @@ export class ApiError extends Error {
   ) {
     super(`API error ${status}`);
   }
+}
+
+/* A repeat of a send the server has seen (its answer was lost). */
+export function isAlreadySent(cause: unknown): boolean {
+  return (
+    cause instanceof ApiError &&
+    cause.status === 409 &&
+    (cause.detail as { error?: unknown } | null)?.error === "already_sent"
+  );
+}
+
+/* The draft another device saved meanwhile ("" when it was cleared), from
+ * the refusal of a save that would have written over it; else null. */
+export function draftChangedTo(cause: unknown): string | null {
+  if (!(cause instanceof ApiError) || cause.status !== 409) return null;
+  const detail = cause.detail as { error?: unknown; draft?: unknown } | null;
+  if (detail?.error !== "draft_changed") return null;
+  return typeof detail.draft === "string" ? detail.draft : "";
+}
+
+/* The app's own words, which are JSON, and not a proxy's in front of it. */
+export function isOwnAnswer(cause: ApiError): boolean {
+  return [cause.body, cause.detail].some((said) => typeof said === "object" && said !== null);
 }
 
 /* True for the send route's context_overflow 422 (see ContextOverflowDetail)
@@ -1926,9 +2054,45 @@ export function onProjectModeOff(listener: () => void): () => void {
   };
 }
 
+/* The 423 every route about an encrypted project answers while it is
+ * locked in this browser; the project's id is beside the code. */
+export function lockedProjectOf(cause: unknown): string | null {
+  if (!(cause instanceof ApiError) || cause.status !== 423) return null;
+  const body = cause.body as { detail?: unknown; project_id?: unknown } | null;
+  return body?.detail === "project_locked" && typeof body.project_id === "string"
+    ? body.project_id
+    : null;
+}
+
+let projectLocked: ((projectId: string) => void) | null = null;
+
+/* The shell's listener, told of every 423 whichever page met it. Returns
+ * the unregister. */
+export function onProjectLocked(listener: (projectId: string) => void): () => void {
+  projectLocked = listener;
+  return () => {
+    if (projectLocked === listener) projectLocked = null;
+  };
+}
+
 function noteRefusal(error: ApiError): void {
   if (isProjectModeOff(error)) projectModeOff?.();
+  const locked = lockedProjectOf(error);
+  if (locked !== null) projectLocked?.(locked);
 }
+
+/* A refetch the feed caused, not a person: it does not keep an unlocked
+ * project unlocked (bungalow/keyscope.py). */
+/* Projects whose unlock or password change this tab is waiting on. */
+const keyRequests = new Set<string>();
+export const keyRequested = (projectId: string): boolean => keyRequests.has(projectId);
+
+function keyRequest<T>(projectId: string, answer: Promise<T>): Promise<T> {
+  keyRequests.add(projectId);
+  return answer.finally(() => keyRequests.delete(projectId));
+}
+
+export const BACKGROUND: RequestInit = { headers: { "X-Bungalow-Background": "1" } };
 
 /* The same report for a refusal that arrived as a stream's `error` event
  * rather than an HTTP status. */
@@ -1950,8 +2114,24 @@ async function throwApiError(response: Response): Promise<never> {
   throw error;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+/* A read is given up when its answer stops coming (`answerMs` to its start),
+ * as a network error. A write has no limit unless it names one: given up, it
+ * may have been done all the same. */
+async function request<T>(path: string, init: RequestInit = {}, answerMs?: number): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
+  const limit = answerMs ?? (method === "GET" ? ANSWER_MS : null);
+  if (limit === null) return exchange<T>(path, method, init, null);
+  const patience = new Patience(limit, init.signal);
+  try {
+    return await exchange<T>(path, method, { ...init, signal: patience.signal }, patience);
+  } catch (cause) {
+    throw patience.cause(cause);
+  } finally {
+    patience.done();
+  }
+}
+
+async function exchange<T>(path: string, method: string, init: RequestInit, patience: Patience | null): Promise<T> {
   const response = await fetch(path, {
     ...init,
     headers: {
@@ -1971,13 +2151,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (response.status === 204) {
     return undefined as T;
   }
-  return (await response.json()) as T;
+  if (patience === null || !response.body) return (await response.json()) as T;
+  return JSON.parse(await patience.text(response)) as T;
 }
 
 export const api = {
   me: (): Promise<Me> => request("/api/me"),
 
-  models: (): Promise<ModelOption[]> => request("/api/models"),
+  models: (): Promise<ModelOption[]> => request("/api/models", {}, SLOW_ANSWER_MS),
 
   conversations: {
     list: (): Promise<Conversation[]> => request("/api/conversations"),
@@ -1991,6 +2172,8 @@ export const api = {
       system_prompt: SystemPromptSnapshot | null = null,
       title: string | null = null,
       project_id: string | null = null,
+      /* The first message, kept as the chat's draft until its send takes it. */
+      draft: string | null = null,
     ): Promise<Conversation> =>
       request("/api/conversations", {
         method: "POST",
@@ -2000,7 +2183,22 @@ export const api = {
           system_prompt,
           title,
           ...(project_id !== null ? { project_id } : {}),
+          ...(draft !== null && draft !== "" ? { draft } : {}),
         }),
+      }),
+
+    /* M18: a new chat holding copies of this one's turns up to a message,
+     * on any model; `forkCheck` only reckons whether it fits, writing nothing. */
+    fork: (id: string, body: ForkRequest): Promise<Conversation> =>
+      request(`/api/conversations/${encodeURIComponent(id)}/fork`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+
+    forkCheck: (id: string, body: ForkRequest): Promise<ForkCheck> =>
+      request(`/api/conversations/${encodeURIComponent(id)}/fork?check=1`, {
+        method: "POST",
+        body: JSON.stringify(body),
       }),
 
     /* The list shape of one conversation, Simple or in a project. */
@@ -2009,8 +2207,13 @@ export const api = {
 
 
 
-    get: (id: string): Promise<ConversationDetail> =>
-      request(`/api/conversations/${encodeURIComponent(id)}`),
+    get: (id: string, init: RequestInit = {}): Promise<ConversationDetail> =>
+      request(`/api/conversations/${encodeURIComponent(id)}`, init),
+
+    /* What the server holds of the composer, and the last message's id;
+     * asked by a page coming back. */
+    draft: (id: string): Promise<{ draft: string | null; latest?: string | null }> =>
+      request(`/api/conversations/${encodeURIComponent(id)}/draft`, BACKGROUND),
 
     rename: (id: string, title: string): Promise<Conversation> =>
       request(`/api/conversations/${encodeURIComponent(id)}`, {
@@ -2050,8 +2253,19 @@ export const api = {
 
     /* PUT /api/conversations/{id}/seen — the open, visible chat was seen:
      * its activity stops reading as new. Never counts as interaction. */
+    /* What became of a send whose answer never came, by the id this page gave
+     * it: `back` = nothing of it is in the chat; `unknown` = the server
+     * restarted since, or it was too long ago. */
+    sendState: async (id: string, sendId: string): Promise<"running" | "landed" | "back" | "unknown"> =>
+      (
+        await request<{ state: "running" | "landed" | "back" | "unknown" }>(
+          `/api/conversations/${encodeURIComponent(id)}/sends/${encodeURIComponent(sendId)}`,
+          BACKGROUND,
+        )
+      ).state,
+
     seen: (id: string): Promise<void> =>
-      request(`/api/conversations/${encodeURIComponent(id)}/seen`, { method: "PUT", body: "{}" }),
+      request(`/api/conversations/${encodeURIComponent(id)}/seen`, { ...BACKGROUND, method: "PUT", body: "{}" }, ANSWER_MS),
 
     /* POST /api/conversations/{id}/compact (M4, owner only; the body names only an optional `send_id`) —
      * summarize the older turns on the pinned model. Answers {ok: true} as
@@ -2163,13 +2377,41 @@ export const api = {
   /* Project Mode. Every route is owner-scoped (another user's project is a
    * 404), and refused while the mode is off (isProjectModeOff). */
   projects: {
-    list: (): Promise<Project[]> => request("/api/projects"),
+    list: (init: RequestInit = {}): Promise<Project[]> => request("/api/projects", init),
 
-    create: (name: string): Promise<Project> =>
-      request("/api/projects", { method: "POST", body: JSON.stringify({ name }) }),
+    /* With `password`, an encrypted project, unlocked in this browser. */
+    create: (name: string, password?: string): Promise<Project> =>
+      request("/api/projects", {
+        method: "POST",
+        body: JSON.stringify(
+          password === undefined ? { name } : { name, encrypted: true, password },
+        ),
+      }),
 
-    get: (id: string): Promise<Project> =>
-      request(`/api/projects/${encodeURIComponent(id)}`),
+    unlock: (id: string, password: string): Promise<UnlockTimes> =>
+      keyRequest(
+        id,
+        request(`/api/projects/${encodeURIComponent(id)}/unlock`, {
+          method: "POST",
+          body: JSON.stringify({ password }),
+        }),
+      ),
+
+    /* Locks it on every device. */
+    lock: (id: string): Promise<void> =>
+      request(`/api/projects/${encodeURIComponent(id)}/lock`, { method: "POST" }),
+
+    changePassword: (id: string, old: string, next: string): Promise<UnlockTimes> =>
+      keyRequest(
+        id,
+        request(`/api/projects/${encodeURIComponent(id)}/password`, {
+          method: "PUT",
+          body: JSON.stringify({ old, new: next }),
+        }),
+      ),
+
+    get: (id: string, init: RequestInit = {}): Promise<Project> =>
+      request(`/api/projects/${encodeURIComponent(id)}`, init),
 
     rename: (id: string, name: string): Promise<Project> =>
       request(`/api/projects/${encodeURIComponent(id)}`, {
@@ -2180,11 +2422,11 @@ export const api = {
     remove: (id: string): Promise<void> =>
       request(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-    conversations: (id: string): Promise<Conversation[]> =>
-      request(`/api/projects/${encodeURIComponent(id)}/conversations`),
+    conversations: (id: string, init: RequestInit = {}): Promise<Conversation[]> =>
+      request(`/api/projects/${encodeURIComponent(id)}/conversations`, init),
 
     deleteSummary: (id: string): Promise<ProjectDeleteSummary> =>
-      request(`/api/projects/${encodeURIComponent(id)}/delete-summary`),
+      request(`/api/projects/${encodeURIComponent(id)}/delete-summary`, {}, SLOW_ANSWER_MS),
 
     /* The Files tab was shown: its marks clear, on every device (the
      * feed's `files` event), from the next listing on; up to the listing's
@@ -2195,9 +2437,16 @@ export const api = {
       id: string,
       seenUpto?: string | null,
     ): Promise<{ files_seen_at: string | null; previous?: string | null }> =>
-      request(`/api/projects/${encodeURIComponent(id)}/files-seen`, {
-        method: "PUT",
-        body: JSON.stringify(seenUpto === undefined ? {} : { seen_upto: seenUpto }),
+      request<{ files_seen_at: string | null; previous?: string | null }>(
+        `/api/projects/${encodeURIComponent(id)}/files-seen`,
+        {
+          ...BACKGROUND,
+          method: "PUT",
+          body: JSON.stringify(seenUpto === undefined ? {} : { seen_upto: seenUpto }),
+        },
+      ).then((seen) => {
+        if (!("previous" in seen) || seen.previous !== seen.files_seen_at) filesEdited(id);
+        return seen;
       }),
 
     /* The project's messages between its chats: `recent` = its latest notes. */
@@ -2216,8 +2465,9 @@ export const api = {
     /* The project's automatic replies, all at once: `stop` cancels the one
      * running (its question given up: the chat that asked is told, and the
      * question waits for the user) and holds the rest until `resume`. The
-     * user's own messages are untouched. 409 `not_paused` from `resume`
-     * once nothing is stopped. */
+     * user's own messages are untouched. `resume` also lifts what a restart,
+     * Project Mode off or an encrypted project's lock paused, and answers
+     * the same when nothing was. */
     automatic: {
       stop: (id: string): Promise<unknown> =>
         request(`/api/projects/${encodeURIComponent(id)}/automatic/stop`, { method: "POST" }),
@@ -2228,7 +2478,7 @@ export const api = {
     /* One paused run of automatic replies (those that followed one message
      * of the user's): `allow` lets it continue with more replies (a budget
      * pause) or file changes (a changes pause); `resume` lifts any other
-     * pause (a restart, Project Mode off); `hide` is Leave paused (it stays
+     * pause (a restart, Project Mode off, the project's key gone); `hide` is Leave paused (it stays
      * paused, its banner hidden on every device). 409 `not_paused` once it
      * is no longer paused. */
     chains: {
@@ -2295,22 +2545,26 @@ export const api = {
         body: JSON.stringify({ folder_id: plan.folderId, dirs: plan.dirs, files: plan.files }),
       }),
 
+    /* The files whose content changed most recently, newest first (M19). */
+    recent: async (projectId: string, limit = 6): Promise<RecentFile[]> =>
+      (await request<{ files: RecentFile[] }>(`${projectPath(projectId)}/files/recent?limit=${limit}`)).files,
+
     get: (projectId: string, fileId: string): Promise<{ entry: FileEntry; path: PathStep[] }> =>
       request(filePath(projectId, fileId)),
 
     rename: (projectId: string, entryId: string, name: string): Promise<Entry> =>
-      request(`${projectPath(projectId)}/entries/${encodeURIComponent(entryId)}`, {
+      edited(projectId, request(`${projectPath(projectId)}/entries/${encodeURIComponent(entryId)}`, {
         method: "PUT",
         body: JSON.stringify({ name }),
-      }),
+      })),
 
     remove: (projectId: string, entryId: string): Promise<void> =>
-      request(`${projectPath(projectId)}/entries/${encodeURIComponent(entryId)}`, {
+      edited(projectId, request(`${projectPath(projectId)}/entries/${encodeURIComponent(entryId)}`, {
         method: "DELETE",
-      }),
+      })),
 
     deleteSummary: (projectId: string, entryId: string): Promise<EntryDeleteSummary> =>
-      request(`${projectPath(projectId)}/entries/${encodeURIComponent(entryId)}/delete-summary`),
+      request(`${projectPath(projectId)}/entries/${encodeURIComponent(entryId)}/delete-summary`, {}, SLOW_ANSWER_MS),
 
     /* Ids travel in bodies: thousands don't belong in a logged URL. */
     deleteSummaryMany: (projectId: string, ids: string[]): Promise<EntriesDeleteSummary> =>
@@ -2320,18 +2574,18 @@ export const api = {
       }),
 
     removeMany: (projectId: string, ids: string[]): Promise<{ deleted: number; gone: number }> =>
-      request(`${projectPath(projectId)}/entries/delete`, {
+      edited(projectId, request(`${projectPath(projectId)}/entries/delete`, {
         method: "POST",
         body: JSON.stringify({ ids }),
-      }),
+      })),
 
     /* All or nothing: a clash nothing settles is a 409 (isMoveConflicts),
      * and the same request is sent again with the answers. */
     move: (projectId: string, body: MoveRequest): Promise<MoveResult> =>
-      request(`${projectPath(projectId)}/entries/move`, {
+      edited(projectId, request(`${projectPath(projectId)}/entries/move`, {
         method: "POST",
         body: JSON.stringify(body),
-      }),
+      })),
 
     /* Newest first, 50 at a time; `before` pages back by number. */
     versions: (projectId: string, fileId: string, before?: number): Promise<VersionPage> =>
@@ -2340,28 +2594,45 @@ export const api = {
       ),
 
     restore: (projectId: string, fileId: string, versionId: string): Promise<{ entry: FileEntry }> =>
-      request(`${versionPath(projectId, fileId, versionId)}/restore`, {
+      edited(projectId, request(`${versionPath(projectId, fileId, versionId)}/restore`, {
         method: "POST",
         body: "{}",
-      }),
+      })),
+
+    /* A hand edit of the current text version: 201 edited, 200 unchanged;
+     * 409 changed_since carries the entry as it is now. */
+    editText: (
+      projectId: string,
+      fileId: string,
+      text: string,
+      baseVersionId: string,
+    ): Promise<{ outcome: "edited" | "unchanged"; entry: FileEntry }> =>
+      edited(projectId, request(`${filePath(projectId, fileId)}/text`, {
+        method: "PUT",
+        body: JSON.stringify({ text, base_version_id: baseVersionId }),
+      })),
 
     removeVersion: (projectId: string, fileId: string, versionId: string): Promise<void> =>
-      request(versionPath(projectId, fileId, versionId), { method: "DELETE" }),
+      edited(projectId, request(versionPath(projectId, fileId, versionId), { method: "DELETE" })),
 
     /* The visible versions numbered below `olderThan`'s (the one shown as current). */
     olderVersionsSummary: (projectId: string, fileId: string, olderThan: string): Promise<OlderVersionsSummary> =>
-      request(`${filePath(projectId, fileId)}/versions/delete-summary?older_than=${encodeURIComponent(olderThan)}`),
+      request(
+        `${filePath(projectId, fileId)}/versions/delete-summary?older_than=${encodeURIComponent(olderThan)}`,
+        {},
+        SLOW_ANSWER_MS,
+      ),
 
     removeOlderVersions: (projectId: string, fileId: string, olderThan: string): Promise<{ removed: number }> =>
-      request(`${filePath(projectId, fileId)}/versions?older_than=${encodeURIComponent(olderThan)}`, {
+      edited(projectId, request(`${filePath(projectId, fileId)}/versions?older_than=${encodeURIComponent(olderThan)}`, {
         method: "DELETE",
-      }),
+      })),
 
     text: (projectId: string, fileId: string, versionId: string): Promise<TextPreview> =>
       request(`${versionPath(projectId, fileId, versionId)}/text`),
 
     pages: (projectId: string, fileId: string, versionId: string): Promise<PagesPreview> =>
-      request(`${versionPath(projectId, fileId, versionId)}/pages`),
+      request(`${versionPath(projectId, fileId, versionId)}/pages`, {}, SLOW_ANSWER_MS),
 
     /* A version attached to a message not sent yet: the upload shape plus
      * `project`. Refusals are structured 422s naming the numbers
@@ -2498,7 +2769,7 @@ export const api = {
 
       /* The row plus the discovery merge (a live /v1/models call). */
       get: (id: string): Promise<AdminEndpointDetail> =>
-        request(`/api/admin/endpoints/${encodeURIComponent(id)}`),
+        request(`/api/admin/endpoints/${encodeURIComponent(id)}`, {}, SLOW_ANSWER_MS),
 
       create: (input: AdminEndpointInput): Promise<AdminEndpoint> =>
         request("/api/admin/endpoints", { method: "POST", body: JSON.stringify(input) }),
@@ -2558,7 +2829,7 @@ export const api = {
      * by the confirm has grown; the stray removal also `not_paused` and
      * `all_strays`. A cleanup sends the cutoff and count its confirm showed. */
     disk: {
-      get: (): Promise<DiskFigures> => request("/api/admin/disk"),
+      get: (): Promise<DiskFigures> => request("/api/admin/disk", {}, SLOW_ANSWER_MS),
       preview: (mode: CleanupMode, uids: string[], days: number): Promise<CleanupPreview> =>
         request("/api/admin/disk/cleanup/preview", {
           method: "POST",
@@ -2577,7 +2848,7 @@ export const api = {
       janitor: (): Promise<JanitorRun> => request("/api/admin/disk/janitor", { method: "POST" }),
       clearCache: (): Promise<CacheCleared> =>
         request("/api/admin/disk/cache/clear", { method: "POST" }),
-      strays: (): Promise<StrayReview> => request("/api/admin/disk/strays"),
+      strays: (): Promise<StrayReview> => request("/api/admin/disk/strays", {}, SLOW_ANSWER_MS),
       removeStrays: (files: number, bytes: number): Promise<StraysRemoved> =>
         request("/api/admin/disk/strays/delete", {
           method: "POST",
@@ -2764,6 +3035,13 @@ export function uploadProjectFile(options: {
  * is the composer control's current level — null means "the row's
  * default", and an explicit level must be one of the row's levels (the
  * server 422s naming them; never a silent substitution). */
+export interface RegenerateTarget {
+  user_id: string;
+  reply_id: string;
+  files?: string;
+  mail?: string;
+}
+
 export interface SendOpts {
   reasoning_level: string | null;
   stream: boolean;
@@ -2787,6 +3065,14 @@ export interface SendOpts {
    * or a trimmed prefix of the sent text, so a newer draft another device
    * saved survives. Omitted = the key is left out (an older client). */
   draft_seen?: string | null;
+  /* Answer and Send now: the typed text stays in the composer, so the server
+   * leaves its stored draft alone. */
+  keep_draft?: boolean;
+  /* M20: send to `…/regenerate` instead — the latest turn named (both ids),
+   * with Undo's digests; the server takes its reply back and sends its
+   * message again, so `content`, `attachment_ids`, `carry` and
+   * `draft_seen` are not sent. */
+  regenerate?: RegenerateTarget;
 }
 
 /* The relay's event vocabulary — OUR events, never raw OpenAI chunks, so the
@@ -2892,15 +3178,19 @@ export type StreamEvent =
       code: string | null;
       detail: string;
       draft?: string;
+      /* No draft on the server holds it: its rollback failed. */
+      draft_unsaved?: boolean;
       steps?: number;
       limit?: number;
       image_bytes?: number;
       max_image_bytes?: number;
+      attachments?: UploadResult[];
       dropped_attachments?: DroppedAttachment[];
       pictures_exhausted?: "reply_limit" | "byte_room" | boolean;
       repeated?: "file_call" | "message" | "list_chats";
       relayed_refusals?: number;
       pictures_viewed?: boolean;
+      only_wrote?: boolean;
       files?: RevertReport;
       files_pending?: boolean;
       notices?: Notice[];
@@ -2908,6 +3198,7 @@ export type StreamEvent =
   | {
       type: "cancelled";
       draft?: string;
+      kept?: boolean;
       steps?: number;
       /* An automatic reply's: why it was cancelled (the generation's
        * cancel reason: `stop`, `project_stop`, `preempted`,
@@ -2916,6 +3207,7 @@ export type StreamEvent =
        * `requeued`, `paused`, `aborted`). Absent on the user's own. */
       reason?: string;
       outcome?: string;
+      attachments?: UploadResult[];
       dropped_attachments?: DroppedAttachment[];
       files?: RevertReport;
       files_pending?: boolean;
@@ -2953,6 +3245,7 @@ export function sendMessage(
   content: string,
   opts: SendOpts & { stream: true },
   signal?: AbortSignal,
+  onheard?: Heard,
 ): AsyncGenerator<StreamEvent, void, void>;
 export function sendMessage(
   conversationId: string,
@@ -2964,27 +3257,35 @@ export function sendMessage(
   content: string,
   opts: SendOpts,
   signal?: AbortSignal,
+  onheard?: Heard,
 ): Promise<SendResult | SendCancelled> | AsyncGenerator<StreamEvent, void, void> {
-  const path = `/api/conversations/${encodeURIComponent(conversationId)}/messages`;
+  const base = `/api/conversations/${encodeURIComponent(conversationId)}`;
+  const path = opts.regenerate !== undefined ? `${base}/regenerate` : `${base}/messages`;
+  const sendId = opts.send_id !== undefined ? { send_id: opts.send_id } : {};
   /* The wire body always carries reasoning_level (null = the row's default). */
-  const body = JSON.stringify({
-    content,
-    attachment_ids: opts.attachment_ids ?? [],
-    reasoning_level: opts.reasoning_level,
-    stream: opts.stream,
-    ...(opts.carry !== undefined && opts.carry.length > 0 ? { carry: opts.carry } : {}),
-    ...(opts.send_id !== undefined ? { send_id: opts.send_id } : {}),
-    ...(opts.draft_seen !== undefined ? { draft_seen: opts.draft_seen } : {}),
-  });
+  const body = JSON.stringify(
+    opts.regenerate !== undefined
+      ? { ...opts.regenerate, stream: opts.stream, ...sendId }
+      : {
+          content,
+          attachment_ids: opts.attachment_ids ?? [],
+          reasoning_level: opts.reasoning_level,
+          stream: opts.stream,
+          ...(opts.carry !== undefined && opts.carry.length > 0 ? { carry: opts.carry } : {}),
+          ...sendId,
+          ...(opts.draft_seen !== undefined ? { draft_seen: opts.draft_seen } : {}),
+          ...(opts.keep_draft === true ? { keep_draft: true } : {}),
+        },
+  );
   if (!opts.stream) {
     return request<SendResult | SendCancelled>(path, { method: "POST", body });
   }
-  return streamRequest(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body,
-    signal,
-  });
+  return streamRequest(
+    path,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body, signal },
+    EVENT_TYPES,
+    onheard,
+  );
 }
 
 /* Shared fetch → SSE bridge (EventSource cannot POST, so both directions ride
@@ -2997,6 +3298,7 @@ async function* streamRequest<T = StreamEvent>(
   path: string,
   init: RequestInit,
   types: ReadonlySet<string> = EVENT_TYPES,
+  onheard?: Heard,
 ): AsyncGenerator<T, void, void> {
   const response = await fetch(path, {
     ...init,
@@ -3006,12 +3308,14 @@ async function* streamRequest<T = StreamEvent>(
   if (response.body === null) {
     throw new ApiError(0, "response has no body");
   }
-  yield* parseSSE<T>(response.body, types);
+  yield* parseSSE<T>(response.body, types, onheard);
 }
 
 /* GET /api/conversations/{id}/stream (SSE) — attach to the in-flight
  * generation from any device: buffered events replay from the start, then
- * live ones follow until done/error. 404 (thrown as ApiError on first
+ * live ones follow until done/error. `after`: the frame id of the last event
+ * applied (sse.frameId) — the server resumes after it when it names the
+ * running generation, else starts over (the first frame's index is then 0). 404 (thrown as ApiError on first
  * iteration) when nothing is generating — treat as "already done" and
  * refetch the conversation. `signal`: see sendMessage — aborting is the only
  * prompt teardown for an idle stream (a non-streaming send's reattach emits
@@ -3020,11 +3324,16 @@ async function* streamRequest<T = StreamEvent>(
 export function reattachStream(
   conversationId: string,
   signal?: AbortSignal,
+  after: string | null = null,
+  onheard?: Heard,
 ): AsyncGenerator<StreamEvent, void, void> {
-  return streamRequest(`/api/conversations/${encodeURIComponent(conversationId)}/stream`, {
-    method: "GET",
-    signal,
-  });
+  const query = after === null ? "" : `?after=${encodeURIComponent(after)}`;
+  return streamRequest(
+    `/api/conversations/${encodeURIComponent(conversationId)}/stream${query}`,
+    { ...BACKGROUND, method: "GET", signal },
+    EVENT_TYPES,
+    onheard,
+  );
 }
 
 /* GET /api/projects/activity/stream (SSE) — the signed-in user's activity
@@ -3032,8 +3341,8 @@ export function reattachStream(
  * never a terminal (the stream ends when the server drops it; `resync`
  * says it did so on purpose). Refused (403 project_mode_off) while Project
  * Mode is off. `signal`: aborting is the only prompt teardown. */
-export function activityStream(signal?: AbortSignal): AsyncGenerator<FeedEvent, void, void> {
-  return streamRequest<FeedEvent>("/api/projects/activity/stream", { method: "GET", signal }, FEED_EVENT_TYPES);
+export function activityStream(signal?: AbortSignal, onheard?: Heard): AsyncGenerator<FeedEvent, void, void> {
+  return streamRequest<FeedEvent>("/api/projects/activity/stream", { method: "GET", signal }, FEED_EVENT_TYPES, onheard);
 }
 
 /* PUT /api/conversations/{id}/draft with {draft: text, composer_prefs?} —
@@ -3045,15 +3354,17 @@ export function activityStream(signal?: AbortSignal): AsyncGenerator<FeedEvent, 
 export async function saveDraft(
   conversationId: string,
   text: string,
-  opts: { keepalive?: boolean; prefs?: ComposerPrefs } = {},
+  opts: { keepalive?: boolean; prefs?: ComposerPrefs; seen?: string; signal?: AbortSignal } = {},
 ): Promise<void> {
-  const body: { draft: string; composer_prefs?: ComposerPrefs } = { draft: text };
+  const body: { draft: string; composer_prefs?: ComposerPrefs; seen?: string } = { draft: text };
   if (opts.prefs !== undefined) body.composer_prefs = opts.prefs;
+  if (opts.seen !== undefined) body.seen = opts.seen;
   const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/draft`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     keepalive: opts.keepalive ?? false,
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
   });
   if (!response.ok) await throwApiError(response);
   // Response body (if any) is irrelevant — the draft is fire-and-forget.

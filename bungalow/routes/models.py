@@ -1,11 +1,12 @@
 """Model picker source: enabled models across endpoints, with live status."""
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Request
 
 from bungalow import attachments, reasoning
-from bungalow.availability import Listing, probe_listing
+from bungalow.availability import Listing, activity, probe_listing
 from bungalow.db import DbConnection
 from bungalow.identity import CurrentUser
 
@@ -29,8 +30,11 @@ async def list_picker_models(
     model's id appears in the listing, ``false`` when it does not or the
     listing failed DEFINITIVELY (a connect failure, a 4xx, a 503), and —
     M4 — ``null`` for every model of an endpoint whose listing was
-    INCONCLUSIVE (the probe's own timeout, a 504, a 502): the client keeps
-    each such model's last known state instead of hiding it. Never an
+    INCONCLUSIVE (the probe's own timeout, a reset after connecting, a 504,
+    a 502, or an EMPTY listing while Bungalow has its own request open on
+    that endpoint or ended one within ``LISTED_NOTHING_TAIL_S`` —
+    ``availability.EndpointActivity``): the client keeps each such model's
+    last known state instead of hiding it. Never an
     error. ``reasoning`` is the row's config as the composer control
     needs it — the new-chat composer seeds its level from ``default``.
     ``tools``: a project chat on the model is offered the file tools (a
@@ -52,20 +56,26 @@ async def list_picker_models(
         " ms.reasoning_levels, ms.reasoning_default, ms.reasoning_fragments,"
         " ms.resend_reasoning"
         " FROM model_settings ms JOIN endpoints e ON e.id = ms.endpoint_id"
-        " WHERE ms.enabled = 1"
+        " WHERE ms.enabled = 1 AND e.removed_at IS NULL"
         " ORDER BY e.created_at, e.id, ms.model"
     )
     rows = await cursor.fetchall()
 
-    listings: dict[str, Listing] = {}
+    # Asked side by side: a host that answers nothing costs its own probe's
+    # time once, however many there are.
+    asked = {
+        row["endpoint_id"]: {"base_url": row["base_url"], "api_key": row["api_key"]} for row in rows
+    }
+    found = await asyncio.gather(
+        *(probe_listing(endpoint, client=request.app.state.http) for endpoint in asked.values())
+    )
+    listings: dict[str, Listing] = {
+        endpoint_id: activity.judge(request.app, endpoint_id, listing)
+        for endpoint_id, listing in zip(asked, found, strict=True)
+    }
     result: list[dict[str, Any]] = []
     for row in rows:
         endpoint_id = row["endpoint_id"]
-        if endpoint_id not in listings:
-            listings[endpoint_id] = await probe_listing(
-                {"base_url": row["base_url"], "api_key": row["api_key"]},
-                client=request.app.state.http,
-            )
         result.append(
             {
                 "endpoint_id": endpoint_id,

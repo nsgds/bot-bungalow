@@ -22,6 +22,7 @@ import httpx
 from PIL import Image
 
 from bungalow.attachments import IMAGE_TOKEN_ESTIMATE
+from bungalow.compaction import SUMMARY_INSTRUCTION
 from bungalow.upstream import est_prompt_tokens
 
 # The M4 context probe's needle sentence; the fake echoes the word back (the
@@ -799,6 +800,12 @@ class FakeOpenAI:
             text = (", ".join(colours) + ".").capitalize()
         return {"deltas": [text], "finish_reason": "stop", "no_usage": spec.no_usage}
 
+    def _collected(self, body: dict[str, Any]) -> bool:
+        """A request read whole (``upstream.chat_completion``), which
+        ``script`` answers: a summary's, or in a test without an app any."""
+        last = str(body["messages"][-1].get("content"))
+        return SUMMARY_INSTRUCTION[:40] in last or not self._scripted_streams
+
     def _stream_response(self, body: dict[str, Any]) -> httpx.Response:
         completion_tokens = 1
         spec = self.reasoning_policy.tools if self.reasoning_policy is not None else None
@@ -811,7 +818,15 @@ class FakeOpenAI:
             self._scripted_streams.appendleft(
                 {**reply, "disconnect_after": None, "completion_tokens": None}
             )
-        if self._scripted_streams:
+        if self._scripted and self._collected(body):
+            whole = self._scripted.popleft()
+            scripted = {
+                "deltas": [whole["content"]] if whole["content"] else [],
+                "finish_reason": whole["finish_reason"],
+                "disconnect_after": None,
+            }
+            completion_tokens = max(1, len(whole["content"]) // 4)
+        elif self._scripted_streams:
             scripted = self._scripted_streams.popleft()
             if scripted.get("completion_tokens") is not None:
                 completion_tokens = scripted["completion_tokens"]

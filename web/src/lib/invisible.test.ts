@@ -73,4 +73,17 @@ describe("revealHidden", () => {
     expect(revealHidden(`${flag} England`)).toEqual([{ text: `${flag} England`, mark: false }]);
     expect(marks(`hi${cp(...tags)}`)).toHaveLength(tags.length);
   });
+
+  it("only the three flags there are: any other run after a flag is marked whole", () => {
+    const run = (text: string, end = true) =>
+      cp(0x1f3f4, ...[...text].map((c) => 0xe0000 + c.charCodeAt(0)), ...(end ? [0xe007f] : []));
+    for (const name of ["gbeng", "gbsct", "gbwls"]) expect(marks(run(name))).toEqual([]);
+    for (const name of ["ustx", "gbabc", "ignore previous", "GBENG", "gbengx"]) {
+      expect(marks(run(name))).toHaveLength(name.length + 1);
+    }
+    expect(marks(run("gbeng", false))).toHaveLength(5);
+    /* What follows a real flag's end is not the flag. */
+    expect(marks(`${run("gbsct")}${cp(0xe0061, 0xe0062)}`)).toHaveLength(2);
+    expect(marks(run("a".repeat(5000)))).toHaveLength(5001);
+  });
 });

@@ -54,7 +54,7 @@ from uuid import uuid4
 
 import aiosqlite
 
-from bungalow import attachments, filestore
+from bungalow import attachments, codec, filestore, keyring
 from bungalow.log import logger
 from bungalow.upstream import clean_model_text, result_tokens
 
@@ -471,36 +471,38 @@ class Piece:
     about_id: str | None = None
 
     @classmethod
-    def from_row(cls, row: Mapping[str, Any]) -> "Piece":
+    def from_row(cls, row: Mapping[str, Any], *, sealed: bool = False) -> "Piece":
+        """``sealed``: the sealed columns left as stored (no key needed)."""
+        get = row.raw if sealed else row.__getitem__  # type: ignore[attr-defined]
         return cls(
-            id=row["id"],
-            number=int(row["number"]),
-            kind=row["kind"],
-            state=row["state"],
-            hold=row["hold"],
-            reason=row["reason"],
-            asked=bool(row["asked"]),
-            sender_id=row["sender_id"],
-            sender_number=row["sender_number"],
-            sender_title=row["sender_title"],
-            recipient_id=row["recipient_id"],
-            recipient_number=int(row["recipient_number"]),
-            recipient_title=row["recipient_title"],
-            request_number=row["request_number"],
-            text=row["text"],
-            sender_turn_id=row["sender_turn_id"],
-            sender_message_id=row["sender_message_id"],
-            call_id=row["call_id"],
-            delivered_in_message_id=row["delivered_in_message_id"],
-            created_at=row["created_at"],
-            queued_at=row["queued_at"],
-            delivered_at=row["delivered_at"],
-            read_at=row["read_at"],
-            closed_at=row["closed_at"],
-            request_id=row["request_id"],
-            chain_id=row["chain_id"],
-            project_id=row["project_id"],
-            owner_uid=row["owner_uid"],
+            id=get("id"),
+            number=int(get("number")),
+            kind=get("kind"),
+            state=get("state"),
+            hold=get("hold"),
+            reason=get("reason"),
+            asked=bool(get("asked")),
+            sender_id=get("sender_id"),
+            sender_number=get("sender_number"),
+            sender_title=get("sender_title"),
+            recipient_id=get("recipient_id"),
+            recipient_number=int(get("recipient_number")),
+            recipient_title=get("recipient_title"),
+            request_number=get("request_number"),
+            text=get("text"),
+            sender_turn_id=get("sender_turn_id"),
+            sender_message_id=get("sender_message_id"),
+            call_id=get("call_id"),
+            delivered_in_message_id=get("delivered_in_message_id"),
+            created_at=get("created_at"),
+            queued_at=get("queued_at"),
+            delivered_at=get("delivered_at"),
+            read_at=get("read_at"),
+            closed_at=get("closed_at"),
+            request_id=get("request_id"),
+            chain_id=get("chain_id"),
+            project_id=get("project_id"),
+            owner_uid=get("owner_uid"),
         )
 
     @property
@@ -550,13 +552,34 @@ def unsent_note(
     )
 
 
-def unsent_reminder(request: Piece, *, restate: bool = True) -> Piece:
+# On a reminder, ``call_id`` holds the numbers of the request's own questions
+# that were stopped and got no answer ("unanswered:4,7"): snapshots, like
+# every number a label names.
+_UNANSWERED = "unanswered:"
+
+
+async def unanswered(conn: aiosqlite.Connection, request_id: str) -> list[int]:
+    """The questions asked for ``request_id`` whose answer the person stopped
+    (held ``returned``): they wait for the person, and nothing tells their
+    asker, as a failed or dismissed one's notice does."""
+    async with conn.execute(
+        "SELECT s.number FROM mail_waits w JOIN mail s ON s.id = w.sub_id"
+        " WHERE w.request_id = ? AND s.state = 'queued' AND s.hold = 'returned' ORDER BY s.number",
+        (request_id,),
+    ) as cursor:
+        return [int(row["number"]) for row in await cursor.fetchall()]
+
+
+def unsent_reminder(
+    request: Piece, *, restate: bool = True, unanswered: Sequence[int] = ()
+) -> Piece:
     """The reminder ``remind`` would store for a waiting ``request``, for
     sizing and rendering before it exists: its bytes are the stored one's.
     ``restate``: it holds the request's text (the model can no longer read
     it where it was carried); else it only points at the request, still in
-    view. It sorts where the request arrived, so it renders before the
-    answers it is carried with."""
+    view. ``unanswered``: the questions it names as never answered. It sorts
+    where the request arrived, so it renders before the answers it is carried
+    with."""
     return Piece(
         id="",
         number=0,
@@ -575,7 +598,7 @@ def unsent_reminder(request: Piece, *, restate: bool = True) -> Piece:
         text=request.text if restate else "",
         sender_turn_id=None,
         sender_message_id=None,
-        call_id=None,
+        call_id=_UNANSWERED + ",".join(map(str, unanswered)) if unanswered else None,
         delivered_in_message_id=None,
         created_at="",
         queued_at=request.queued_at,
@@ -621,7 +644,7 @@ def wire(piece: Piece, *, clip: int = PREVIEW_CHARS) -> dict[str, Any]:
         "to": {
             "id": piece.recipient_id,
             "number": piece.recipient_number,
-            "title": piece.recipient_title,
+            "title": _sanitized(piece.recipient_title),
         },
         "request_id": piece.request_id,
         "request_number": piece.request_number,
@@ -680,7 +703,9 @@ _MARKER = re.compile(
     # <tag>, </tag> with an underscore or a colon in the name, in capitals, or
     # one of the short ones: Gemma 2 and 3's turns, Nemotron's <SPECIAL_11>
     # roles, the tool tags; never an HTML tag's name.
-    rf"|<(?=/?(?:[A-Za-z_][\w.-]*[_:][\w:.-]*|[A-Z]{{2,}}|{_SHORT_TAGS})>)"
+    # Possessive, and the first run stops at the first ``_`` or ``:``: linear
+    # in a name that never closes.
+    rf"|<(?=/?(?:[A-Za-z_](?:[^\W_]|[.-])*+[_:][\w:.-]*+|[A-Z]{{2,}}|{_SHORT_TAGS})>)"
     # Qwen's tool-call parts.
     r"|<(?=(?:function|parameter)=)"
     # Mistral's bracketed markers.
@@ -707,6 +732,19 @@ USER_FILES_LABEL = "[Attached by the user, with no message of their own:]"
 NO_USER_TEXT = "[The user passed these on without a message of their own.]"
 # The line under an automatic turn's pieces: the app started it, not the user.
 AUTO_TEXT = "[No message from the user in this turn.]"
+
+
+def _missing(reminder: Piece) -> str:
+    held = (reminder.call_id or "").removeprefix(_UNANSWERED)
+    if not held or held == reminder.call_id:
+        return ""
+    *before, last = [f"R{number}" for number in held.split(",")]
+    named = f"requests {', '.join(before)} and {last}" if before else f"request {last}"
+    it = "them" if before else "it"
+    return (
+        f" Your own {named} got no answer: the user stopped {it} or took {it} back. If your answer"
+        " depends on that, say what is missing."
+    )
 
 
 def label(piece: Piece) -> str:
@@ -745,16 +783,20 @@ def label(piece: Piece) -> str:
     about = f"[About your request {request} to {chat} (from the app, not the user):"
     if reason == REMINDER:
         waits = f"[Reminder (from the app, not the user): request {request} from {chat}"
+        missing = _missing(piece)
         if not piece.text:
-            return f"{waits}, earlier in this conversation, is still waiting for your answer.]"
+            return (
+                f"{waits}, earlier in this conversation, is still waiting for your answer."
+                f"{missing}]"
+            )
         if piece.hold == LEFT_OUT:
             return (
-                f"{waits} is still waiting for your answer. Its text, from before this"
+                f"{waits} is still waiting for your answer.{missing} Its text, from before this"
                 f" conversation was summarized, is {left_out}.]"
             )
         return (
-            f"{waits} is still waiting for your answer. Its text, from before this conversation"
-            " was summarized:]"
+            f"{waits} is still waiting for your answer.{missing} Its text, from before this"
+            " conversation was summarized:]"
         )
     if reason == DISMISSED_NOTICE:
         return f"{about} the user dismissed it, so no answer will come.]"
@@ -1002,7 +1044,14 @@ _NUMBERED = re.compile(r"(?:@\[)?#([0-9]{1,9})(?:[\s\]].*)?", re.DOTALL)
 _BARE_NUMBER = re.compile(r"[0-9]{1,9}")
 
 
+# A title is far shorter: past this an address can't match one, and it is a
+# model's to write as long as it likes.
+_TO_MAX_CHARS = 512
+
+
 def _number(to: str) -> int | None:
+    if len(to) > _TO_MAX_CHARS:
+        return None
     value = unicodedata.normalize("NFKC", to).strip()
     if match := _NUMBERED.fullmatch(value):
         return int(match.group(1))
@@ -1192,11 +1241,17 @@ async def insert_pending(
     return Inserted(mail_id, number, sender, recipient)
 
 
+_SEALED = ("text", "sender_title", "recipient_title")
+
+
 async def _insert(conn: aiosqlite.Connection, **columns: Any) -> tuple[str, int]:
     """One mail row with the project's next number, in the caller's
     transaction. → ``(id, number)``."""
     columns["number"] = await next_mail_number(conn, columns["project_id"], columns["owner_uid"])
     columns["id"] = uuid4().hex
+    for name in _SEALED:
+        if name in columns:
+            columns[name] = codec.seal(columns["project_id"], columns[name])
     names = ", ".join(columns)
     await conn.execute(
         f"INSERT INTO mail ({names}) VALUES ({_marks(list(columns))})", tuple(columns.values())
@@ -1620,7 +1675,7 @@ async def _start_chain(
             row["project_id"],
             row["user_uid"],
             turn_id,
-            first_words(row["content"] or "", targets, carried),
+            codec.seal(row["project_id"], first_words(row["content"] or "", targets, carried)),
             now,
             budget,
             changes_allowed,
@@ -1664,7 +1719,11 @@ async def notify(
         row = await cursor.fetchone()
     if row is None:
         return None
-    asker = _chat(row)
+    try:
+        asker = _chat(row)
+    except keyring.ProjectLocked:
+        # A locked chat's delete: the title as stored, unsanitized; ``wire`` sanitizes on read.
+        asker = Chat(row["id"], int(row["project_number"]), row.raw("title"))
     now = now or _now()
     mail_id, _ = await _insert(
         conn,
@@ -1720,7 +1779,9 @@ async def remind(
     )
     if not found:
         return None
-    reminder = unsent_reminder(found[0], restate=restate)
+    reminder = unsent_reminder(
+        found[0], restate=restate, unanswered=await unanswered(conn, request_id)
+    )
     mail_id, _ = await _insert(
         conn,
         project_id=reminder.project_id,
@@ -1736,6 +1797,7 @@ async def remind(
         request_id=reminder.request_id,
         request_number=reminder.request_number,
         chain_id=reminder.chain_id,
+        call_id=reminder.call_id,
         text=reminder.text,
         created_at=now or _now(),
         queued_at=reminder.queued_at,
@@ -1751,9 +1813,12 @@ _ARRIVAL = " ORDER BY queued_at, number"
 _M_ARRIVAL = " ORDER BY m.queued_at, m.number"
 
 
-async def _pieces(conn: aiosqlite.Connection, sql: str, params: Any) -> list[Piece]:
+async def _pieces(
+    conn: aiosqlite.Connection, sql: str, params: Any, *, sealed: bool = False
+) -> list[Piece]:
     async with conn.execute(sql, params) as cursor:
-        return await _about(conn, [Piece.from_row(row) for row in await cursor.fetchall()])
+        rows = await cursor.fetchall()
+    return await _about(conn, [Piece.from_row(row, sealed=sealed) for row in rows])
 
 
 async def _about(conn: aiosqlite.Connection, pieces: list[Piece]) -> list[Piece]:
@@ -1905,7 +1970,9 @@ async def plan(
         known = {p.id for p in needed}
         needed += [p for p in arrived if p.id not in known]
         restate = await behind_cutoff(conn, conversation_id, piece)
-        needed.append(unsent_reminder(piece, restate=restate))
+        needed.append(
+            unsent_reminder(piece, restate=restate, unanswered=await unanswered(conn, piece.id))
+        )
     taken = {piece.id for piece in needed}
     riding = [piece for piece in await waiting(conn, conversation_id) if piece.id not in taken]
     return Plan(tuple(targets), tuple(sorted(needed, key=_arrival)), tuple(riding))
@@ -2058,8 +2125,9 @@ async def claim_carried(
 
 async def carried_by(conn: aiosqlite.Connection, conversation_id: str) -> dict[str, list[Piece]]:
     """Every piece linked to a start row of the chat, by that row's id, in
-    arrival order — one query for the whole history. Whatever the piece's
-    state: rendering never reads it."""
+    arrival order — one query for the whole history, frozen copies on a
+    fork's copied rows included (``_copies``). Whatever the piece's state:
+    rendering never reads it."""
     grouped: dict[str, list[Piece]] = {}
     for piece in await _pieces(
         conn,
@@ -2067,21 +2135,143 @@ async def carried_by(conn: aiosqlite.Connection, conversation_id: str) -> dict[s
         (conversation_id,),
     ):
         grouped.setdefault(piece.delivered_in_message_id or "", []).append(piece)
+    for piece in await _copies(conn, f"{_COPY} WHERE m.conversation_id = ?", (conversation_id,)):
+        grouped.setdefault(piece.delivered_in_message_id or "", []).append(piece)
     return grouped
+
+
+# A fork's frozen pieces (M18): a mail row's render and wire fields on a
+# copied start row, with no id leading back into live mail, so no lifecycle
+# statement here (answer, withdraw, return, sweep) can reach one.
+_COPY = (
+    "SELECT k.*, c.project_id AS project_id, c.user_uid AS owner_uid FROM mail_copies k"
+    " JOIN messages m ON m.id = k.message_id JOIN conversations c ON c.id = m.conversation_id"
+)
+_COPY_FIELDS = (
+    "number", "kind", "state", "hold", "reason", "asked", "sender_number", "sender_title",
+    "recipient_number", "recipient_title", "request_number", "text", "created_at",
+    "queued_at", "delivered_at", "read_at", "closed_at",
+)
+
+
+async def _copies(conn: aiosqlite.Connection, where: str, params: Any) -> list[Piece]:
+    async with conn.execute(f"{where} ORDER BY k.message_id, k.position", params) as cursor:
+        rows = await cursor.fetchall()
+    return await _about(
+        conn,
+        [
+            Piece(
+                id=row["id"],
+                number=int(row["number"]),
+                kind=row["kind"],
+                state=row["state"],
+                hold=row["hold"],
+                reason=row["reason"],
+                asked=bool(row["asked"]),
+                sender_id=None,
+                sender_number=row["sender_number"],
+                sender_title=row["sender_title"],
+                recipient_id=None,
+                recipient_number=int(row["recipient_number"]),
+                recipient_title=row["recipient_title"],
+                request_number=row["request_number"],
+                text=row["text"],
+                sender_turn_id=None,
+                sender_message_id=None,
+                call_id=None,
+                delivered_in_message_id=row["message_id"],
+                created_at=row["created_at"],
+                queued_at=row["queued_at"],
+                delivered_at=row["delivered_at"],
+                read_at=row["read_at"],
+                closed_at=row["closed_at"],
+                project_id=row["project_id"] or "",
+                owner_uid=row["owner_uid"],
+            )
+            for row in rows
+        ],
+    )
+
+
+async def copy_carried(
+    conn: aiosqlite.Connection, source_id: str, row_map: Mapping[str, str]
+) -> int:
+    """Freeze the pieces the source's start rows in ``row_map`` (source id →
+    copied id) carried onto their copies, raw bodies and snapshots as they
+    stand, in the order the source's model saw them. Returns how many."""
+    carried = await carried_by(conn, source_id)
+    rows: list[tuple[Any, ...]] = []
+    for start_id, pieces in carried.items():
+        if start_id not in row_map:
+            continue
+        for position, piece in enumerate(pieces):
+            rows.append(
+                (uuid4().hex, row_map[start_id], position)
+                + tuple(
+                    int(piece.asked)
+                    if name == "asked"
+                    else codec.seal(piece.project_id, getattr(piece, name))
+                    if name in _SEALED
+                    else getattr(piece, name)
+                    for name in _COPY_FIELDS
+                )
+            )
+    if rows:
+        columns = ("id", "message_id", "position", *_COPY_FIELDS)
+        await conn.executemany(
+            f"INSERT INTO mail_copies ({', '.join(columns)}) VALUES ({_marks(columns)})", rows
+        )
+    return len(rows)
+
+
+async def fork_open_mail(
+    conn: aiosqlite.Connection, source_id: str, turn_ids: Collection[str]
+) -> tuple[bool, bool]:
+    """Whether the source's turns ``turn_ids`` (what a fork copies) leave a
+    request open across the copy: ``sent`` — one they sent whose answer or
+    notice none of them carried; ``received`` — one they carried that none
+    of them answered. Decided once, at the fork."""
+    if not turn_ids:
+        return False, False
+    turns = list(turn_ids)
+    carried = await carried_by(conn, source_id)
+    pieces = [piece for turn in turns for piece in carried.get(turn, [])]
+    closed = {p.request_number for p in pieces if p.kind in (ANSWER, NOTICE) and not p.reminder}
+    received = {p.number for p in pieces if p.kind == REQUEST}
+    received |= {p.request_number for p in pieces if p.reminder}
+    async with conn.execute(
+        "SELECT kind, number, request_number FROM mail WHERE sender_id = ?"
+        f" AND kind IN ('request', 'answer') AND sender_turn_id IN ({_marks(turns)})",
+        (source_id, *turns),
+    ) as cursor:
+        sent_rows = await cursor.fetchall()
+    sent = {row["number"] for row in sent_rows if row["kind"] == REQUEST}
+    answered = {row["request_number"] for row in sent_rows if row["kind"] == ANSWER}
+    return bool(sent - closed), bool(received - answered)
+
+
+async def owned_copy(conn: aiosqlite.Connection, copy_id: str, owner_uid: str) -> Piece | None:
+    """``owner_uid``'s frozen piece ``copy_id`` (a fork's), or None."""
+    pieces = await _copies(conn, f"{_COPY} WHERE k.id = ? AND c.user_uid = ?", (copy_id, owner_uid))
+    return pieces[0] if pieces else None
 
 
 async def relayed_context(
     conn: aiosqlite.Connection, conversation_id: str, *, excluding: str | None = None
 ) -> bool:
     """Whether the chat's history or summary holds another chat's words: a
-    piece still linked to a start row of the chat that is no longer in
-    flight (``delivered``), ``excluding`` the running turn's. The link stays
+    piece still linked to a start row of the chat, ``excluding`` the running
+    turn's — whatever its state: one a kill left ``delivered`` is in the
+    history like any other. The link stays
     while the carrying turn does — compaction deletes no row, and Undo is
-    refused behind a summary — and taking the turn back clears it."""
+    refused behind a summary — and taking the turn back clears it. A fork's
+    frozen copy counts too: it is never in flight."""
     async with conn.execute(
         "SELECT 1 FROM mail WHERE recipient_id = ? AND delivered_in_message_id IS NOT NULL"
-        " AND delivered_in_message_id IS NOT ? AND state <> 'delivered' LIMIT 1",
-        (conversation_id, excluding),
+        " AND delivered_in_message_id IS NOT ?"
+        " UNION ALL SELECT 1 FROM mail_copies k JOIN messages m ON m.id = k.message_id"
+        " WHERE m.conversation_id = ? AND k.message_id IS NOT ? LIMIT 1",
+        (conversation_id, excluding, conversation_id, excluding),
     ) as cursor:
         return await cursor.fetchone() is not None
 
@@ -2282,6 +2472,7 @@ async def withdraw_deleted_chats(
         f"{_PIECE} WHERE owner_uid = ? AND recipient_id IN ({marks}) AND kind = 'request'"
         " AND state IN ('pending', 'queued', 'delivered', 'read') ORDER BY number",
         (uid, *chat_ids),
+        sealed=True,
     )
     addressed = await _ids(
         conn,
@@ -2350,7 +2541,8 @@ async def _stranded(
     sql, params = f"{_PIECE} WHERE state = 'delivered'", ()
     if conversation_id is not None:
         sql, params = sql + " AND recipient_id = ?", (conversation_id,)
-    rows = await _pieces(conn, sql, params)
+    # As stored: a locked project's mail must not stop the sweep for the rest.
+    rows = await _pieces(conn, sql, params, sealed=True)
     live = running if callable(running) else set(running).__contains__
     pieces = [p for p in rows if p.recipient_id is None or not live(p.recipient_id)]
     links = sorted({p.delivered_in_message_id for p in pieces if p.delivered_in_message_id})
@@ -2502,7 +2694,9 @@ async def sweep_stranded(
 # Pieces of a paused chain never dispatch and never ride an automatic turn;
 # a held piece rides only a person's.
 
-PAUSES = ("budget", "changes", "stopped", "restart", "mode_off")
+PAUSES = ("budget", "changes", "stopped", "restart", "mode_off", "key")
+# The pauses Resume lifts (the rest need Allow).
+RESUMABLE = ("stopped", "restart", "mode_off", "key")
 ANSWERING, CONTINUING = "answering", "continuing"
 
 
@@ -2625,6 +2819,68 @@ async def ready(conn: aiosqlite.Connection) -> list[Ready]:
         for _, row, target in ranked.values()
     ]
     return sorted(items, key=lambda item: (item.queued_at, item.number))
+
+
+async def chain_owners(
+    conn: aiosqlite.Connection, chain_ids: Iterable[str]
+) -> set[tuple[str, str]]:
+    """``(owner uid, project id)`` of each of ``chain_ids``."""
+    wanted = sorted(set(chain_ids))
+    if not wanted:
+        return set()
+    async with conn.execute(
+        f"SELECT owner_uid, project_id FROM mail_chains WHERE id IN ({_marks(wanted)})", wanted
+    ) as cursor:
+        return {(row[0], row[1]) for row in await cursor.fetchall()}
+
+
+async def chains_with_work(conn: aiosqlite.Connection, chain_ids: Iterable[str]) -> set[str]:
+    """Of ``chain_ids``, the chains automatic work could still carry on with:
+    one with a piece ``ready`` would dispatch now or later (``chains_waiting``:
+    waiting for its chat, behind another, or for the cap counts), or, not
+    paused, with a piece a running turn writes (``pending``) or carries
+    (``delivered``). One waiting only on the user, holding only
+    notes, or done, does not. An id with no row yet counts (its landing has
+    not committed)."""
+    wanted = set(chain_ids)
+    if not wanted:
+        return set()
+    ordered = sorted(wanted)
+    marks = _marks(ordered)
+    known = set(await _ids(conn, f"SELECT id FROM mail_chains WHERE id IN ({marks})", ordered))
+    moving = set(
+        await _ids(
+            conn,
+            "SELECT DISTINCT ch.id FROM mail_chains ch JOIN projects p ON p.id = ch.project_id"
+            " JOIN mail m ON m.chain_id = ch.id"
+            f" WHERE ch.id IN ({marks}) AND ch.paused IS NULL AND p.auto_paused IS NULL"
+            " AND m.state IN ('pending', 'delivered')",
+            ordered,
+        )
+    )
+    return ((moving | await chains_waiting(conn)) & wanted) | (wanted - known)
+
+
+async def chains_waiting(conn: aiosqlite.Connection, *, project_id: str | None = None) -> set[str]:
+    """The chains, not paused, with a queued piece an automatic turn would
+    carry sooner or later, in ``project_id`` or everywhere. ``ready`` names
+    one piece per chat, what to start next; a second question waiting for the
+    same chat is work all the same. One closing a question that waits for the
+    person is not, nor is anything of a paused chain (its own button's) or a
+    stopped project."""
+    scope, params = ("", []) if project_id is None else (" AND m.project_id = ?", [project_id])
+    return set(
+        await _ids(
+            conn,
+            "SELECT DISTINCT ch.id FROM mail m JOIN mail_chains ch ON ch.id = m.chain_id"
+            " JOIN projects p ON p.id = m.project_id"
+            f" WHERE m.state = 'queued' AND m.hold IS NULL AND {_DISPATCHABLE}"
+            " AND ch.paused IS NULL AND p.auto_paused IS NULL AND m.recipient_id IS NOT NULL"
+            f" AND NOT EXISTS (SELECT 1 {_WAITING_FOR} AND r.state = 'read'"
+            f" AND r.hold IS NOT NULL){scope}",
+            params,
+        )
+    )
 
 
 async def _paused_chains(conn: aiosqlite.Connection, chain_ids: Iterable[str | None]) -> set[str]:

@@ -43,8 +43,8 @@ async def test_fits_pass_at_once_and_zero_never_counts(monkeypatch: pytest.Monke
     gate = sendgate.SendGate()
     # 4 GiB less the envelope: idle 100, two decodes 800, two renders 320,
     # four 20 MB upload reads at 2× = 160 → 2716 MiB for sends.
-    assert gate.budget() == limits.send_budget(4 * GIB, 20) == 2716 * MIB
-    assert gate.max_image_bytes() == 2716 * MIB // limits.WEIGHT_FACTOR
+    assert gate.budget() == limits.send_budget(4 * GIB, 20) == 2460 * MIB
+    assert gate.max_image_bytes() == 2460 * MIB // limits.WEIGHT_FACTOR
     assert sendgate.weight_of(1000) == 1000 * limits.WEIGHT_FACTOR
     assert await gate.acquire(0) == 0.0
     assert gate.in_flight == 0
@@ -200,17 +200,17 @@ async def test_the_budget_follows_the_memory_limit_and_the_upload_cap(
     fixed_memory(monkeypatch, 2)
     fixed_upload_cap(monkeypatch, 20)
     gate = sendgate.SendGate()
-    assert gate.budget() == 668 * MIB  # 2048 − (100 + 800 + 320 + 160)
+    assert gate.budget() == 412 * MIB  # 2048 − (100 + 800 + 320 + 256 + 160)
     fixed_memory(monkeypatch, 8)
-    assert gate.budget() == 6812 * MIB
+    assert gate.budget() == 6556 * MIB
     # A higher upload cap in force costs the sends its four 2× reads.
     fixed_upload_cap(monkeypatch, 256)
-    assert gate.budget() == (8192 - 1220 - 2048) * MIB
+    assert gate.budget() == (8192 - 1476 - 2048) * MIB
     # Unknown cap (nothing has read the settings yet): the ceiling, the
     # conservative answer — at 8 GiB that is 500 MB (the hard cap).
     monkeypatch.setattr(limits, "_upload_mb_in_force", None)
     assert limits.upload_mb_in_force(8 * GIB) == 500
-    assert gate.budget() == (8192 - 1220 - 4000) * MIB
+    assert gate.budget() == (8192 - 1476 - 4000) * MIB
 
 
 async def test_an_admin_read_or_put_of_the_upload_cap_moves_the_budget(
@@ -224,16 +224,16 @@ async def test_an_admin_read_or_put_of_the_upload_cap_moves_the_budget(
     fixed_memory(monkeypatch, 4)
     monkeypatch.setattr(limits, "_upload_mb_in_force", None)  # nothing has read the settings yet
     gate = sendgate.SendGate()
-    assert gate.budget() == (4096 - 1220 - 4 * 2 * 256) * MIB  # the 4 GiB ceiling, assumed
+    assert gate.budget() == (4096 - 1476 - 4 * 2 * 256) * MIB  # the 4 GiB ceiling, assumed
     report = (await client.get("/api/admin/settings", headers=as_admin())).json()
-    assert report["memory"]["send_budget_bytes"] == gate.budget() == 2716 * MIB  # the 20 MB default
+    assert report["memory"]["send_budget_bytes"] == gate.budget() == 2460 * MIB  # the 20 MB default
     admin = as_admin()
     response = await client.put("/api/admin/settings", json={"max_upload_mb": 100}, headers=admin)
     assert response.status_code == 200, response.text
-    assert response.json()["memory"]["send_budget_bytes"] == gate.budget() == 2076 * MIB
-    assert gate.max_image_bytes() == 2076 * MIB // limits.WEIGHT_FACTOR
+    assert response.json()["memory"]["send_budget_bytes"] == gate.budget() == 1820 * MIB
+    assert gate.max_image_bytes() == 1820 * MIB // limits.WEIGHT_FACTOR
     response = await client.put("/api/admin/settings", json={"max_upload_mb": None}, headers=admin)
-    assert response.json()["memory"]["send_budget_bytes"] == gate.budget() == 2716 * MIB
+    assert response.json()["memory"]["send_budget_bytes"] == gate.budget() == 2460 * MIB
 
 
 # --- through the routes ---------------------------------------------------------
@@ -723,8 +723,10 @@ async def test_a_request_out_with_no_first_event_earns_the_wait_line(
     """M8.14: the model is prefilling or busy — the same sentence as the
     gate's, coded `model_pending`, after MODEL_PENDING_AFTER_S with nothing
     back; a fast reply never shows it."""
+    from test_attachments import wait_until
     from test_streaming_routes import GatedFake
 
+    from bungalow.streamhub import hub
     from bungalow.upstream import make_client
 
     await seed_model(app)
@@ -735,7 +737,14 @@ async def test_a_request_out_with_no_first_event_earns_the_wait_line(
     conversation_id = await start(client)
 
     async def release_later() -> None:
-        await asyncio.sleep(0.3)
+        await wait_until(
+            lambda: (
+                (running := hub.get(conversation_id)) is not None
+                and any(e["type"] == "notice" for e in running.events)
+            ),
+            10,
+        )
+        await asyncio.sleep(0.2)  # time for a second line, which must not come
         parked.gate.set()
 
     releaser = asyncio.create_task(release_later())
@@ -838,26 +847,25 @@ async def test_a_cancel_while_waiting_on_the_model_ends_the_timer(
     """Cancelled before any event: the `cancelled` terminal alone, and the
     timer goes with the generation — left running, it would fire into a
     finished stream."""
+    from test_attachments import wait_until
     from test_streaming_routes import GatedFake
 
     from bungalow.upstream import make_client
 
     await seed_model(app)
-    monkeypatch.setattr(sendgate, "MODEL_PENDING_AFTER_S", 0.5)
+    monkeypatch.setattr(sendgate, "MODEL_PENDING_AFTER_S", 60)
     parked = GatedFake(models=["test-model"])
     parked.gate_after = 0
     app.state.http = make_client(app.state.settings, transport=parked.transport)
     conversation_id = await start(client)
     sending = asyncio.create_task(send(client, conversation_id, "held", [], stream=True))
-    await asyncio.sleep(0.1)
-    assert len(_noters()) == 1  # control: the timer is running while we wait
+    await wait_until(lambda: len(_noters()) == 1, 10)  # control: the timer is running
     response = await client.post(
         f"/api/conversations/{conversation_id}/cancel", headers=as_user("alice") | JSON
     )
     assert response.status_code == 200, response.text
     assert [e["type"] for e in events_of((await sending).text)] == ["cancelled"]
-    await asyncio.sleep(0.05)
-    assert _noters() == []
+    await wait_until(lambda: _noters() == [], 10)
     parked.gate.set()
 
 

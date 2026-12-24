@@ -1,7 +1,6 @@
 <script lang="ts">
   /* Project Mode's home ('/p'): the projects as cards, and New project.
    * Loaded as its own chunk; the list is the shell's. */
-  import { tick } from "svelte";
   import type { Project } from "./api";
   import { changedFilesLine } from "./fileWords";
   import Icon from "./Icon.svelte";
@@ -12,7 +11,7 @@
     projects,
     failed = false,
     canCreate,
-    oncreate,
+    onnew,
     onopen,
   }: {
     /* Null until the list (and who the user is) is known. */
@@ -20,51 +19,10 @@
     /* The list could not be loaded. */
     failed?: boolean;
     canCreate: boolean;
-    /* Resolves once the project exists (the shell opens it); a rejection's
-     * message is shown beside the field. */
-    oncreate: (name: string) => Promise<void>;
+    /* New project: its own page. */
+    onnew: () => void;
     onopen: (id: string) => void;
   } = $props();
-
-  /* The server's project NAME_MAX_CHARS. */
-  const NAME_MAX = 80;
-  let naming = $state(false);
-  let name = $state("");
-  let error = $state<string | null>(null);
-  let creating = $state(false);
-  let input = $state<HTMLInputElement | null>(null);
-  let newButton = $state<HTMLButtonElement | null>(null);
-
-  async function start(): Promise<void> {
-    naming = true;
-    name = "";
-    error = null;
-    await tick();
-    input?.focus();
-  }
-
-  async function cancel(): Promise<void> {
-    naming = false;
-    error = null;
-    await tick();
-    newButton?.focus();
-  }
-
-  async function create(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    const trimmed = name.trim();
-    if (trimmed === "" || creating) return;
-    creating = true;
-    error = null;
-    try {
-      await oncreate(trimmed);
-      naming = false;
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : "Could not create the project";
-    } finally {
-      creating = false;
-    }
-  }
 
   function open(event: MouseEvent, id: string): void {
     if (!plainLeftClick(event)) return;
@@ -80,39 +38,17 @@
     <div class="inner">
       <p class="hint intro">A project keeps related chats together.</p>
       {#if canCreate}
-        {#if naming}
-          <form class="create" onsubmit={create}>
-            <input
-              bind:this={input}
-              bind:value={name}
-              aria-label="Project name"
-              placeholder="Project name"
-              maxlength={NAME_MAX}
-              disabled={creating}
-              onkeydown={(event) => {
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  void cancel();
-                }
-              }}
-            />
-            <button type="submit" class="primary" disabled={creating || name.trim() === ""}
-              >Create</button
-            >
-            <button type="button" class="secondary" disabled={creating} onclick={() => void cancel()}
-              >Cancel</button
-            >
-          </form>
-          {#if error !== null}
-            <p class="error" role="alert">{error}</p>
-          {/if}
-        {:else}
-          <div>
-            <button type="button" class="primary" bind:this={newButton} onclick={() => void start()}
-              >New project</button
-            >
-          </div>
-        {/if}
+        <div>
+          <a
+            class="new-link primary"
+            href={build({ kind: "projects-new" })}
+            onclick={(event) => {
+              if (!plainLeftClick(event)) return;
+              event.preventDefault();
+              onnew();
+            }}>New project</a
+          >
+        </div>
       {/if}
       {#if failed}
         <p class="error">Your projects couldn't be loaded.</p>
@@ -134,7 +70,11 @@
                 href={build({ kind: "project", id: project.id })}
                 onclick={(event) => open(event, project.id)}
               >
-                <span class="card-name"><Icon name="folder" /><span class="name-text">{project.name}</span></span>
+                <span class="card-name"
+                  ><Icon name={project.encrypted ? "lock" : "folder"} /><span class="name-text"
+                    >{project.name ?? "Locked project"}</span
+                  ></span
+                >
                 <span class="card-meta"
                   >{project.chat_count === 1 ? "1 chat" : `${project.chat_count} chats`} · {relativeTime(
                     project.last_active,
@@ -181,15 +121,11 @@
     text-align: center;
   }
 
-  .create {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-  }
-
-  .create input {
-    flex: 1;
-    min-width: 12rem;
+  .new-link {
+    display: inline-block;
+    padding: 0.45rem 0.9rem;
+    border-radius: 8px;
+    text-decoration: none;
   }
 
   .cards {

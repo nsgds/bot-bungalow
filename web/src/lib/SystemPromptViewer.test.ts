@@ -70,7 +70,7 @@ function dialog(): HTMLDialogElement {
 function open(
   name: string | null,
   body: string | null = BODY,
-  extra: { tools?: ToolDefinition[] | null; project?: boolean; hadTools?: boolean } = {},
+  extra: { tools?: ToolDefinition[] | null; project?: boolean; hadTools?: boolean; encrypted?: boolean } = {},
 ): void {
   component = mount(SystemPromptViewer, {
     target: document.body,

@@ -1,4 +1,20 @@
+<script lang="ts" module>
+  import type { ModelOption as RememberedOption } from "./api";
+
+  /* The picker's latest list and per-model shown/hidden memory outlive the
+   * component: the page is remounted on every visit, and the shell's boot
+   * list is older than any refetch made since. A remount starts from the
+   * latest refetched list, so an inconclusive answer keeps what IT said. */
+  let remembered: { options: RememberedOption[]; shown: Record<string, boolean> } | null = null;
+
+  /** Forget the remembered list (test isolation). */
+  export function resetPickerMemory(): void {
+    remembered = null;
+  }
+</script>
+
 <script lang="ts">
+  import { endpointGroups as groupByEndpoint } from "./modelGroups";
   import { onMount, untrack } from "svelte";
   import {
     api,
@@ -29,18 +45,25 @@
     writeScopedItem,
     type Toggles,
   } from "./toggles";
+  import { holdUnsent, readUnsent } from "./unsentMemory";
 
   let {
     models,
+    modelsFailed = false,
+    onretrymodels = undefined,
     isAdmin,
     oncreated,
     navigate = undefined,
     projectId = null,
+    encrypted = false,
     chats = null,
     chatsFailed = false,
     onrefreshchats = undefined,
   }: {
     models: ModelOption[] | null;
+    /* The boot list didn't come; Try again asks the shell for it. */
+    modelsFailed?: boolean;
+    onretrymodels?: () => void;
     isAdmin: boolean;
     /* The conversation row now exists; the first send itself happens in
      * ChatView, carrying the message, the uploaded attachment ids and
@@ -57,6 +80,8 @@
     navigate?: ((path: string) => void) | undefined;
     /* A new chat in this project, with its own last model, draft and title. */
     projectId?: string | null;
+    /* That project is encrypted (its own-prompt save warns); null: not known yet. */
+    encrypted?: boolean | null;
     /* That project's chats, newest first (the shell's list), for the @
      * picker; null while unknown. */
     chats?: readonly Conversation[] | null;
@@ -71,7 +96,8 @@
    * last model to the next. */
   const LAST_MODEL_KEY = "bungalow.lastModel";
   /* No conversation row exists yet, so this draft is localStorage-only —
-   * server-synced drafts start once the conversation does (ChatView). */
+   * server-synced drafts start once the conversation does (ChatView). An
+   * encrypted project's stays in this tab's memory (`keep`). */
   const NEW_DRAFT_KEY = "bungalow.newChatDraft";
   /* The typed title rides beside the draft, same scoping and lifetime. */
   const NEW_TITLE_KEY = "bungalow.newChatTitle";
@@ -127,7 +153,8 @@
    * picker renders: the latest list plus a per-model shown/hidden memory.
    * A `live: null` (an inconclusive probe — a timeout, a router's 504/502)
    * keeps the model's PREVIOUS state, so a transient timeout cannot make a
-   * healthy model vanish; on first sight it counts as shown. */
+   * healthy model vanish; on first sight it counts as shown. The latest
+   * refetched list is kept across remounts (`remembered`). */
   let listing = $state<{ options: ModelOption[]; shown: Record<string, boolean> } | null>(null);
   let refetched = false;
 
@@ -147,8 +174,12 @@
    * must not win. */
   untrack(() => {
     /* Deliberately one-shot and untracked: the $effect below owns every
-     * later prop change (a bare read here warns, and rightly). */
-    if (models !== null) applyModels(models);
+     * later prop change (a bare read here warns, and rightly). A list
+     * refetched on an earlier visit is newer than the boot list. */
+    if (remembered !== null) {
+      listing = remembered;
+      refetched = true;
+    } else if (models !== null) applyModels(models);
   });
   $effect(() => {
     const boot = models;
@@ -167,6 +198,7 @@
     }
     refetched = true;
     applyModels(fresh);
+    remembered = listing;
   }
 
   function onVisibility(): void {
@@ -210,8 +242,10 @@
       modelKey === LAST_MODEL_KEY ? Promise.resolve(null) : readScopedItem(LAST_MODEL_KEY),
       loadStoredToggles(),
     ]);
-    if (storedDraft !== null && draft === "") draft = storedDraft;
-    if (storedTitle !== null && title === "") title = storedTitle;
+    const heldDraft = readUnsent(draftKey) ?? storedDraft;
+    const heldTitle = readUnsent(titleKey) ?? storedTitle;
+    if (heldDraft !== null && draft === "") draft = heldDraft;
+    if (heldTitle !== null && title === "") title = heldTitle;
     lastModel = storedModel;
     fallbackModel = userModel;
     toggles = storedToggles;
@@ -230,21 +264,30 @@
     promptsLoaded = true;
   }
 
+  /* Unsent text of an encrypted project, or of one not yet known to be
+   * plain, never reaches the browser's storage. */
+  function keep(key: string, value: string | null): void {
+    if (projectId === null || encrypted === false) {
+      holdUnsent(key, projectId ?? "", null);
+      void writeScopedItem(key, value);
+    } else {
+      holdUnsent(key, projectId, value);
+    }
+  }
+
   $effect(() => {
     const value = draft;
+    void encrypted;
     if (!storageLoaded) return;
-    const timer = setTimeout(() => {
-      void writeScopedItem(draftKey, value === "" ? null : value);
-    }, 300);
+    const timer = setTimeout(() => keep(draftKey, value === "" ? null : value), 300);
     return () => clearTimeout(timer);
   });
 
   $effect(() => {
     const value = title;
+    void encrypted;
     if (!storageLoaded) return;
-    const timer = setTimeout(() => {
-      void writeScopedItem(titleKey, value.trim() === "" ? null : value);
-    }, 300);
+    const timer = setTimeout(() => keep(titleKey, value.trim() === "" ? null : value), 300);
     return () => clearTimeout(timer);
   });
 
@@ -355,9 +398,11 @@
   const selectedModel = $derived(
     liveModels.find((option) => keyOf(option) === selected) ?? null,
   );
-  const multiEndpoint = $derived(
-    new Set(liveModels.map((option) => option.endpoint_id)).size > 1,
-  );
+  /* M15: with models from two or more endpoints, one group per endpoint in
+   * the order the list gives; only shown models count, so an endpoint whose
+   * models are all hidden has no group. */
+  const endpointGroups = $derived(groupByEndpoint(liveModels));
+  const multiEndpoint = $derived(endpointGroups.length > 1);
   const uploadTarget = $derived<UploadTarget | null>(
     selectedModel === null
       ? null
@@ -438,11 +483,6 @@
     });
   });
 
-  function label(option: ModelOption): string {
-    let text = option.display_name;
-    if (multiEndpoint) text += ` — ${option.endpoint_name}`;
-    return text;
-  }
 
   function adminLink(event: MouseEvent) {
     if (navigate === undefined || !plainLeftClick(event)) return;
@@ -473,6 +513,9 @@
     busy = true;
     error = null;
     notice = null;
+    /* Saved now, not after the debounce: a refusal (a lock) may route away first. */
+    keep(draftKey, content === "" ? null : content);
+    keep(titleKey, title.trim() === "" ? null : title);
     try {
       if (snapshot !== null && choice === "custom" && saveToMine) {
         let created: Prompt;
@@ -495,13 +538,14 @@
           snapshot,
           title.trim() === "" ? null : title.trim(),
           projectId,
+          content.trim(),
         );
       } catch (cause) {
         throw new Error(describeApiError(cause, "Could not start the conversation"));
       }
       void writeScopedItem(modelKey, keyOf(selectedModel));
-      void writeScopedItem(draftKey, null);
-      void writeScopedItem(titleKey, null);
+      keep(draftKey, null);
+      keep(titleKey, null);
       title = ""; // a debounced write still pending would put it back
       oncreated(conversation, content, attachmentIds, level);
     } catch (cause) {
@@ -513,7 +557,12 @@
 
 <div class="newchat">
   <div class="body">
-    {#if listing === null}
+    {#if listing === null && modelsFailed}
+      <p class="error" role="alert">
+        Could not load the models.
+        <button type="button" class="secondary" onclick={onretrymodels}>Try again</button>
+      </p>
+    {:else if listing === null}
       <p class="hint">Loading models…</p>
     {:else if listing.options.length === 0}
       <p class="hint">
@@ -533,9 +582,19 @@
           bind:value={selected}
           aria-describedby={toolsHint === null ? undefined : "model-tools-hint"}
         >
-          {#each liveModels as option (keyOf(option))}
-            <option value={keyOf(option)}>{label(option)}</option>
-          {/each}
+          {#if multiEndpoint}
+            {#each endpointGroups as group (group.id)}
+              <optgroup label={group.name}>
+                {#each group.options as option (keyOf(option))}
+                  <option value={keyOf(option)}>{option.display_name}</option>
+                {/each}
+              </optgroup>
+            {/each}
+          {:else}
+            {#each liveModels as option (keyOf(option))}
+              <option value={keyOf(option)}>{option.display_name}</option>
+            {/each}
+          {/if}
         </select>
         {#if liveModels.length === 0}
           <p class="hint">All models are currently unavailable.</p>
@@ -605,6 +664,12 @@
                 bind:value={customName}
               />
             </div>
+            {#if encrypted && saveToMine}
+              <p class="hint save-warning">
+                My prompts aren't encrypted: the prompt is saved there readable, outside this
+                project.
+              </p>
+            {/if}
           {/if}
         {/if}
 
@@ -620,7 +685,9 @@
       </div>
     {/if}
   </div>
-  {#if listing !== null && listing.options.length > 0}
+  <!-- There while the list is on its way: the message can be written, and
+       sent once a model is chosen. -->
+  {#if listing === null || listing.options.length > 0}
     <div class="bottom">
       {#if error}
         <div class="notice" role="alert">
@@ -647,7 +714,8 @@
         {vision}
         {pictureTokens}
         {mentions}
-        disabled={selectedModel === null}
+        disabled={listing !== null && selectedModel === null}
+        waiting={selectedModel === null}
         {busy}
         placeholder="Send a message to start"
         onsend={send}

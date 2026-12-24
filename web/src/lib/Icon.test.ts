@@ -21,6 +21,13 @@ const NAMES = [
   "pencil",
   "move",
   "mail",
+  "chevron-up",
+  "chevron-down",
+  "to-bottom",
+  "lock",
+  "key",
+  "eye",
+  "eye-off",
 ] as const;
 
 let component: Record<string, unknown> | null = null;
@@ -44,11 +51,11 @@ function paths(svg: SVGSVGElement): string[] {
 }
 
 describe("Icon", () => {
-  it("tests every name of the type, thirteen of them", () => {
+  it("tests every name of the type, twenty of them", () => {
     const start = source.indexOf("export type IconName");
     const union = source.slice(start, source.indexOf(";", start));
     expect([...union.matchAll(/"([a-z-]+)"/g)].map((match) => match[1])).toEqual([...NAMES]);
-    expect(NAMES).toHaveLength(13);
+    expect(NAMES).toHaveLength(20);
   });
 
   for (const name of NAMES) {

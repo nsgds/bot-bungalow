@@ -1,5 +1,7 @@
 import DOMPurify from "dompurify";
-import { marked } from "marked";
+import { Marked, marked, type TokenizerAndRendererExtension } from "marked";
+import { mentionLabel, mentionParts, type MentionChat } from "./mentions";
+import { build } from "./router";
 import "./math";
 
 /* Model output is untrusted HTML-wise: everything rendered via {@html} must
@@ -135,9 +137,19 @@ function ancestorScale(node: Element): { scale: number; level: number } {
   return { scale: scale * Math.pow(SCRIPT_GROWTH, Math.max(0, -level)), level };
 }
 
+/* True only inside renderUserMarkdown's sanitise call: the mention link's
+ * class and chat id are the user-text renderer's own, and model output can
+ * never carry them (a forged in-app link). */
+let userPass = false;
+
 DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
   const math = node.namespaceURI === MATHML_NS;
+  if (data.attrName === "data-chat-id") {
+    if (!userPass) data.keepAttr = false;
+    return;
+  }
   if (data.attrName === "class") {
+    if (userPass && data.attrValue === "mention" && node.nodeName === "A") return;
     if (!math && !OWN_CLASSES.test(data.attrValue)) data.keepAttr = false;
     return;
   }
@@ -180,8 +192,139 @@ export function tooManyDelimiters(source: string): boolean {
   return (outsideCode.match(DELIMITERS)?.length ?? 0) > MARKDOWN_MAX_DELIMITERS;
 }
 
+/* Quotes and lists nested on one line: the parser takes a second at a
+ * thousand levels and overflows the stack at a few thousand, and a model
+ * stuck on one character writes them. One pass; a rule ("- - - -") nests
+ * nothing. */
+export const MARKDOWN_MAX_NESTING = 100;
+
+export function nestedTooDeep(source: string): boolean {
+  let levels = 0;
+  let indent = 0;
+  let leading = true;
+  let rule = true;
+  let fence = ""; // a code block nests nothing
+  for (let at = 0; at <= source.length; at++) {
+    const char = source[at] ?? "\n";
+    if (leading && (char === "`" || char === "~") && source.startsWith(char.repeat(3), at)) {
+      if (fence === "") fence = char;
+      else if (fence === char) fence = "";
+      leading = false;
+    }
+    if (fence !== "" && char !== "\n") {
+      rule = true;
+      if (char !== " " && char !== "\t") leading = false;
+      continue;
+    }
+    if (char === "\n") {
+      if (!rule && levels > MARKDOWN_MAX_NESTING) return true;
+      levels = indent = 0;
+      leading = rule = true;
+    } else if (char === " " || char === "\t") {
+      if (leading && levels === 0) indent += char === "\t" ? 4 : 1;
+    } else if (char !== " " && char !== "\t" && char !== "\r") {
+      if (char !== "-" && char !== "*") rule = false;
+      if (!leading) continue;
+      const next = source[at + 1];
+      const spaced = next === " " || next === "\t";
+      const marker = char === ">" || ("-*+.)".includes(char) && spaced);
+      /* The first one counts what it is set in by: two columns a level. */
+      if (marker) levels += levels === 0 ? 1 + Math.floor(indent / 2) : 1;
+      else if (char < "0" || char > "9") leading = false;
+    }
+  }
+  return false;
+}
+
 export function renderMarkdown(source: string): string {
-  if (tooManyDelimiters(source)) return plainHtml(source);
-  const html = marked.parse(source, { async: false, gfm: true });
-  return DOMPurify.sanitize(html, { FORBID_TAGS, FORBID_ATTR });
+  if (tooManyDelimiters(source) || nestedTooDeep(source)) return plainHtml(source);
+  try {
+    const html = marked.parse(source, { async: false, gfm: true });
+    return plainPre(DOMPurify.sanitize(html, { FORBID_TAGS, FORBID_ATTR, RETURN_DOM_FRAGMENT: true }));
+  } catch {
+    return plainHtml(source); // one message the parser can't take never costs the chat
+  }
+}
+
+/* A <pre> keeps its text alone (in its <code>, when it has one). A fence
+ * never holds markup, so any inside is raw HTML from the model, and there is
+ * always one more element that keeps text off screen while the block's copy
+ * button takes it (a closed <dialog>, <datalist>, <rp>, a popover): as text,
+ * what is copied is what is drawn. */
+function plainPre(fragment: DocumentFragment): string {
+  for (const pre of fragment.querySelectorAll("pre")) {
+    if (pre.childElementCount === 0) continue;
+    const code = pre.querySelector("code");
+    if (code !== null && code.parentNode === pre && pre.childNodes.length === 1) {
+      if (code.childElementCount > 0) code.textContent = code.textContent;
+      continue;
+    }
+    const text = pre.textContent;
+    if (code === null) pre.textContent = text;
+    else {
+      const only = code.cloneNode(false) as Element;
+      only.textContent = text;
+      pre.replaceChildren(only);
+    }
+  }
+  const holder = document.createElement("div");
+  holder.append(fragment);
+  return holder.innerHTML;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/* What the signed-in user typed, formatted (M15). Its own Marked instance,
+ * so nothing here reaches model output and the math extension (registered
+ * on the global instance) does not reach user text: `$` is common in what
+ * people type. Raw HTML renders as the characters typed, single newlines
+ * are kept, and in a project chat a mention token is the same link
+ * MentionText draws. The result still passes the model-output profile. */
+let mentionChats: readonly MentionChat[] | null = null;
+
+const mention: TokenizerAndRendererExtension = {
+  name: "mention",
+  level: "inline",
+  start: (src) => src.indexOf("@[#"),
+  tokenizer(src) {
+    const match = /^@\[#(\d+)([^\]\n]*)\]/.exec(src);
+    return match ? { type: "mention", raw: match[0] } : undefined;
+  },
+  renderer(token) {
+    const part = mentionParts(token.raw, mentionChats)[0];
+    if (part === undefined || part.kind !== "mention") return escapeHtml(token.raw);
+    const label = `<bdi>${escapeHtml(mentionLabel(part))}</bdi>`;
+    if (part.id === null) return label;
+    const href = escapeHtml(build({ kind: "chat", id: part.id }));
+    return `<a class="mention" href="${href}" data-chat-id="${escapeHtml(part.id)}">${label}</a>`;
+  },
+};
+
+const plainMarked = new Marked({
+  gfm: true,
+  breaks: true,
+  renderer: { html: (token) => escapeHtml(token.text) },
+});
+const mentionMarked = new Marked({
+  gfm: true,
+  breaks: true,
+  renderer: { html: (token) => escapeHtml(token.text) },
+  extensions: [mention],
+});
+
+export function renderUserMarkdown(source: string, chats: readonly MentionChat[] | null = null, mentions = false): string {
+  if (tooManyDelimiters(source) || nestedTooDeep(source)) return plainHtml(source);
+  mentionChats = chats;
+  try {
+    const html = (mentions ? mentionMarked : plainMarked).parse(source, { async: false }) as string;
+    userPass = true;
+    return DOMPurify.sanitize(html, { FORBID_TAGS, FORBID_ATTR });
+  } catch {
+    return plainHtml(source);
+  } finally {
+    userPass = false;
+    mentionChats = null;
+  }
 }

@@ -66,7 +66,7 @@ function everything(): string[] {
     busyRefusal({ ...PLANNER, kind: "answering" }, null, "undo"),
     automaticStopQuestion(answering, { changed: 2, created: 1 }),
     automaticStopQuestion(reading, NO_FILES),
-    ...["stop", "preempted", "project_stop", "request_withdrawn", "drain", "mode_off"].map((reason) =>
+    ...["stop", "preempted", "project_stop", "request_withdrawn", "drain", "mode_off", "key"].map((reason) =>
       automaticStoppedText(answering, reason),
     ),
     ...["gave_up", "requeued", "paused"].flatMap((outcome) => [
@@ -81,7 +81,7 @@ function everything(): string[] {
     autoWaitLine(null, "server"),
     autoWaitLine("Planner's question", "held"),
     queueText(2, "held", false),
-    ...["budget", "changes", "restart", "mode_off", "stopped"].map((reason) => pauseBanner(chain({ reason, more: 10 })).text),
+    ...["budget", "changes", "restart", "mode_off", "stopped", "key"].map((reason) => pauseBanner(chain({ reason, more: 10 })).text),
     PROJECT_STOPPED_BANNER,
     projectStopQuestion("Garden", { self: "Researcher", for: { ...PLANNER, kind: "answering" }, forName: "Planner" }),
     AUTO_FINISHED_BEFORE_STOP,
@@ -198,6 +198,9 @@ describe("Stop gives up on the question", () => {
     expect(automaticStoppedText(answering, "drain")).toBe("Stopped by a restart. Automatic replies wait until you resume them.");
     expect(automaticStoppedText(answering, "mode_off")).toBe("Stopped: Project Mode was turned off.");
     expect(automaticStoppedText(answering, "project_mode_off")).toBe("Stopped: Project Mode was turned off.");
+    expect(automaticStoppedText(answering, "key")).toBe(
+      "Stopped: the project's key left the server. Automatic replies wait until you resume them.",
+    );
     /* The reason wins over the outcome: a Stop reads as one whatever became of the mail. */
     expect(automaticStoppedText(answering, "stop", "requeued")).toBe(automaticStoppedText(answering));
   });
@@ -329,6 +332,11 @@ describe("the activity bar", () => {
   it("a restart, Project Mode off, anything else: Resume", () => {
     expect(pauseBanner(chain({ reason: "restart" }))).toEqual({ text: "Automatic replies paused by a restart.", go: "Resume", action: "resume" });
     expect(pauseBanner(chain({ reason: "mode_off" })).text).toBe("Automatic replies paused while Project Mode was off.");
+    expect(pauseBanner(chain({ reason: "key", first_words: "" }))).toEqual({
+      text: "Automatic replies paused — the project's key is no longer on the server. Resume to continue (for up to 30 minutes).",
+      go: "Resume",
+      action: "resume",
+    });
     expect(pauseBanner(chain({ reason: "stopped" }))).toEqual({
       text: "Automatic replies paused — the replies that followed “Plan the garden” wait until you resume them.",
       go: "Resume",

@@ -200,9 +200,8 @@ async def test_cap_param_max_tokens(fake: FakeOpenAI, client: httpx.AsyncClient)
     assert "max_completion_tokens" not in body
     assert body["model"] == "test-model"
     assert body["messages"] == MESSAGES
-    assert body["stream"] is False
-    assert "stream_options" not in body  # a buffered completion carries usage unasked
-    # Prompt_tokens from the body's usage (the fake counts chars // 4).
+    assert body["stream"] is True  # read whole, streamed all the same
+    # Prompt_tokens from the usage chunk (the fake counts chars // 4).
     assert result == {
         "content": "ok",
         "reasoning": None,
@@ -307,38 +306,30 @@ async def test_timeout_maps_to_upstream_timeout() -> None:
     assert issubclass(UpstreamTimeout, UpstreamUnreachable)
 
 
-async def test_nonstream_wallclock_bound_is_gone() -> None:
-    """M1.5 removed chat_completion's asyncio wall-clock bound (the function
-    is probe/tool-only now; sends always stream). A body whose TOTAL time far
-    exceeds upstream_timeout_s, delivered in short trickles, must complete —
-    under the M1 code this raised UpstreamTimeout at ~the configured bound."""
-    payload = json.dumps(
-        {
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "slow ok"},
-                    "finish_reason": "stop",
-                }
-            ]
-        }
-    ).encode()
-    pieces = [payload[i : i + 10] for i in range(0, len(payload), 10)]
+async def test_a_reply_read_whole_is_bound_by_its_gaps_not_its_length() -> None:
+    """``upstream_timeout_s`` bounds each gap: a summary whose TOTAL time far
+    exceeds it, its pieces coming steadily, completes (Compact asked for it
+    unstreamed, one long gap, and failed at the bound every time)."""
 
-    class _TricklingBody(httpx.AsyncByteStream):
+    class _Trickling(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            for piece in pieces:  # each gap far below any per-read timeout
-                await asyncio.sleep(0.01)
-                yield piece
+            for word in ("slow", " ", "ok"):
+                await asyncio.sleep(0.03)  # each gap below the bound
+                yield b'data: {"choices": [{"delta": {"content": "%s"}}]}\n\n' % word.encode()
+            yield b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n'
+            yield b"data: [DONE]\n\n"
 
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=_TricklingBody()))
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.read())["stream"] is True
+        headers = {"content-type": "text/event-stream"}
+        return httpx.Response(200, headers=headers, stream=_Trickling())
+
     settings = make_settings(Path("/tmp/unused"), upstream_timeout_s=0.05)
     start = asyncio.get_running_loop().time()
-    async with make_client(settings, transport=transport) as client:
+    async with make_client(settings, transport=httpx.MockTransport(respond)) as client:
         result = await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
-    elapsed = asyncio.get_running_loop().time() - start
     assert result["content"] == "slow ok"
-    assert elapsed > 0.05  # provably longer than the old wall-clock bound
+    assert asyncio.get_running_loop().time() - start > 0.05
 
 
 async def test_http_error_maps_to_rejected(fake: FakeOpenAI, client: httpx.AsyncClient) -> None:

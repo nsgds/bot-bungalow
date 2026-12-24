@@ -995,7 +995,7 @@ async def test_a_cancelled_call_stops_its_pool_thread(
     monkeypatch.setattr(tools, "SEARCH_DEADLINE_S", 30.0)
     started, finished = threading.Event(), threading.Event()
 
-    def endless(path: Path, encoding: str) -> Iterator[bytes]:
+    def endless(path: Path, encoding: str, project_id: Any = None) -> Iterator[bytes]:
         started.set()
         while True:
             time.sleep(0.01)

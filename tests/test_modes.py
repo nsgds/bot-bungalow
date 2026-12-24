@@ -226,6 +226,7 @@ async def test_turning_it_off_and_on_again_changes_no_row_and_no_file(
 # --- default-deny: every route in exactly one class ---------------------------
 
 P = "/api/projects/{project_id}"
+VAULT = "a passphrase for the vault"
 V = P + "/files/{file_id}/versions"
 E = P + "/entries"
 
@@ -258,6 +259,11 @@ PROJECT_SCOPED: dict[Route, Callable[[Ids], dict[str, Any]]] = {
     ("GET", P): lambda i: req(),
     ("PUT", P): lambda i: req(json={"name": "Allotment"}),
     ("PUT", P + "/files-seen"): lambda i: req(json={}),
+    ("POST", P + "/unlock"): lambda i: req(json={"password": VAULT}, project_id=i["vault"]),
+    ("POST", P + "/lock"): lambda i: req(json={}, project_id=i["vault"]),
+    ("PUT", P + "/password"): lambda i: req(
+        json={"old": VAULT, "new": VAULT}, project_id=i["vault"]
+    ),
     ("GET", P + "/conversations"): lambda i: req(),
     ("GET", "/api/projects/activity"): lambda i: req(),
     ("GET", "/api/projects/activity/stream"): lambda i: req(stream=True),
@@ -274,7 +280,10 @@ PROJECT_SCOPED: dict[Route, Callable[[Ids], dict[str, Any]]] = {
     ("POST", P + "/folders"): lambda i: req(json={"name": "Seeds"}),
     ("GET", P + "/folders/{folder}"): lambda i: req(folder=i["folder"]),
     ("POST", P + "/files"): lambda i: req(upload=b"sown"),
+    # Only an encrypted project's chats upload here: a plain one is 409 (the control).
+    ("POST", P + "/attachments"): lambda i: req(upload=b"sown"),
     ("POST", P + "/files/check"): lambda i: req(json={"files": [{"dir": "", "name": "x.txt"}]}),
+    ("GET", P + "/files/recent"): lambda i: req(),
     ("GET", P + "/files/{file_id}"): lambda i: req(file_id=i["text"]),
     ("GET", V): lambda i: req(file_id=i["text"]),
     ("GET", V + "/delete-summary"): lambda i: req(
@@ -291,6 +300,9 @@ PROJECT_SCOPED: dict[Route, Callable[[Ids], dict[str, Any]]] = {
     ("GET", V + "/{version_id}/pages"): lambda i: req(file_id=i["pdf"], version_id=i["pdf_v"]),
     ("GET", V + "/{version_id}/pages/{page}"): lambda i: req(
         file_id=i["pdf"], version_id=i["pdf_v"], page="1"
+    ),
+    ("PUT", P + "/files/{file_id}/text"): lambda i: req(
+        json={"text": "edited\n", "base_version_id": i["text_v3"]}, file_id=i["text"]
     ),
     ("POST", V + "/{version_id}/restore"): lambda i: req(
         json={}, file_id=i["text"], version_id=i["text_v1"]
@@ -320,11 +332,18 @@ CONVERSATION_SCOPED: dict[Route, tuple[int, dict[str, Any]]] = {
     ("GET", C): (200, {}),
     ("PUT", C): (200, {"json": {"title": "Renamed"}}),
     ("PUT", C + "/draft"): (200, {"json": {"draft": "half a thought"}}),
+    ("GET", C + "/draft"): (200, {}),
     ("GET", C + "/availability"): (200, {}),
     ("GET", C + "/stream"): (404, {}),
     ("POST", C + "/cancel"): (409, {"json": {}}),
+    ("GET", C + "/sends/{send_id}"): (200, {}),
     ("POST", C + "/undo"): (422, {"json": {}}),
+    ("POST", C + "/regenerate"): (409, {"json": {"user_id": "none", "reply_id": "none"}}),
     ("POST", C + "/compact"): (422, {"json": {}}),
+    ("POST", C + "/fork"): (
+        404,
+        {"json": {"at_message_id": "none", "endpoint_id": "ep-1", "model": "test-model"}},
+    ),
     ("POST", C + "/messages"): (201, {"json": {"content": "hello"}}),
     ("GET", C + "/messages/{message_id}"): (404, {}),
     ("GET", C + "/file-changes"): (200, {}),
@@ -392,7 +411,7 @@ MODE_INDEPENDENT: frozenset[Route] = frozenset(
         *(
             (method, path)
             for method in ("GET", "HEAD")
-            for path in ("/openapi.json", "/docs")
+            for path in ("/openapi.json",)
         ),
         SPA,
     }
@@ -460,6 +479,22 @@ async def project_ids(app: FastAPI, client: httpx.AsyncClient) -> Ids:
     an image, a PDF, a web page, two chats and a note waiting between them —
     built while the mode is on."""
     ids: Ids = {"project": await new_project(client)}
+    db = await app_db(app)
+    try:
+        await db.execute(
+            "INSERT INTO app_settings (key, value, updated_at)"
+            " VALUES ('encrypted_projects', '{\"mode\": \"all\"}', 't')"
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    response = await client.post(
+        "/api/projects",
+        json={"name": "Vault", "encrypted": True, "password": VAULT},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 201, response.text
+    ids["vault"] = response.json()["id"]
     for key, name in (("folder", "Beds"), ("spare", "Spare")):
         response = await client.post(
             f"/api/projects/{ids['project']}/folders", json={"name": name}, headers=as_user("alice")
@@ -505,7 +540,11 @@ async def project_call(
     """``uid=None`` sends the same request with no identity."""
     method, template = route
     spec = PROJECT_SCOPED[route](ids)
-    url = template.format(project_id=ids["project"], **spec["path"])
+    url = template.format(**{"project_id": ids["project"], **spec["path"]})
+    if spec["upload"] is not None and template.endswith("/attachments"):
+        headers = STREAM | {"X-Bungalow-Filename": "new.txt"}
+        headers |= as_user(uid) if uid is not None else {}
+        return await client.post(url, content=spec["upload"], headers=headers)
     if spec["upload"] is not None:
         if uid is None:
             return await client.post(
@@ -537,6 +576,9 @@ async def test_every_project_scoped_route_refuses_while_off(
     await switch(client, True)
     for route in PROJECT_SCOPED:
         response = await project_call(client, route, ids)
+        if route == ("POST", P + "/attachments"):
+            assert response.json()["detail"] == {"error": "use_plain_upload"}
+            continue
         assert response.status_code < 400, (route, response.text)
 
 
@@ -548,7 +590,7 @@ async def conversation_call(
     headers = as_user(uid) | (JSON if method != "GET" else {})
     url = template.format(
         conversation_id=conversation_id,
-        message_id="0" * 32,
+        message_id="0", send_id="none" * 32,
         proposal_id="0" * 32,
         turn_id="0" * 32,
     )

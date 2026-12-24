@@ -970,7 +970,7 @@ describe("while the server holds automatic replies, everything moves on by hand"
     await until(() => document.querySelectorAll(".user-msg").length === 2, "the pending bubble");
     const pending = document.querySelectorAll(".user-msg")[1];
     expect(text(pending.querySelector(".mail-label"))).toBe("Answer from Critic");
-    expect(text(pending.querySelector(".user-text"))).toBe("Thanks, Critic.");
+    expect(text(pending.querySelector(".user-md"))).toBe("Thanks, Critic.");
     g.release();
   });
 });

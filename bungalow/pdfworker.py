@@ -20,7 +20,9 @@ n}`` in ``pages`` mode — and ``{"error": "encrypted" | "too_many_pages" |
 Exits non-zero on anything unexpected, which the parent reports as a worker
 failure (``pdf.PdfWorkerFailed``). Nothing here logs or prints file
 content. The parent applies the resource limits and the wall-clock timeout;
-this module only renders."""
+this module only renders. For a sealed source the parent writes, on stdin,
+the source's file key and a fresh (salt, key) for each page it may write;
+the child never holds a project key."""
 
 import io
 import json
@@ -30,7 +32,24 @@ from pathlib import Path
 JPEG_THRESHOLD = 300 * 1024
 
 
-def _write_page(document: object, index: int, out_dir: Path, max_dim: int) -> int:
+class _Sealer:
+    """Where pages go: plain files, or each sealed under its own key from the job."""
+
+    def __init__(self, job: dict[str, object] | None) -> None:
+        self.project = job["project"] if job else None
+        self.keys = [(bytes.fromhex(s), bytes.fromhex(k)) for s, k in job["pages"]] if job else []
+
+    def write(self, path: Path, data: bytes) -> None:
+        if self.project is None:
+            path.write_bytes(data)
+            return
+        from bungalow import blobcrypt
+
+        salt, key = self.keys.pop(0)
+        blobcrypt.write_bytes(path, self.project, data, salt=salt, file_key=key)
+
+
+def _write_page(document: object, index: int, out_dir: Path, max_dim: int, sealer: _Sealer) -> int:
     """Page ``index`` (0-based) as ``page-NNNN`` under its 1-based number;
     returns the bytes written."""
     page = document[index]  # type: ignore[index]
@@ -47,7 +66,7 @@ def _write_page(document: object, index: int, out_dir: Path, max_dim: int) -> in
     else:
         suffix = "png"
     data = buffer.getvalue()
-    (out_dir / f"page-{index + 1:04d}.{suffix}").write_bytes(data)
+    sealer.write(out_dir / f"page-{index + 1:04d}.{suffix}", data)
     image.close()
     page.close()
     return len(data)
@@ -75,10 +94,18 @@ def main(argv: list[str]) -> int:
         wanted = _page_list(extra or "", max_pages)
         if wanted is None:
             return 2
+    raw = sys.stdin.buffer.read()
+    job = json.loads(raw) if raw else None
+    sealer = _Sealer(job)
     import pypdfium2 as pdfium
 
+    opened: object = source
+    if job is not None:
+        from bungalow import blobcrypt
+
+        opened = blobcrypt.open_file(source, job["project"], file_key=bytes.fromhex(job["source"]))
     try:
-        document = pdfium.PdfDocument(source)
+        document = pdfium.PdfDocument(opened)
     except pdfium.PdfiumError as exc:
         code = "encrypted" if "password" in str(exc).lower() else "unreadable"
         print(json.dumps({"error": code, "pages": 0}))
@@ -94,13 +121,13 @@ def main(argv: list[str]) -> int:
     if wanted is not None:
         written_pages = [number for number in wanted if number <= pages]
         for number in written_pages:
-            _write_page(document, number - 1, out_dir, max_dim)
+            _write_page(document, number - 1, out_dir, max_dim, sealer)
         document.close()
         print(json.dumps({"pages": written_pages, "total": pages}))
         return 0
     rendered = written = 0
     for index in range(min(pages, max_pages)):
-        written += _write_page(document, index, out_dir, max_dim)
+        written += _write_page(document, index, out_dir, max_dim, sealer)
         rendered += 1
         if max_bytes is not None and written > max_bytes:
             break

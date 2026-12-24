@@ -430,6 +430,7 @@ async def test_migration_004_attachments_schema(tmp_path: Path) -> None:
             "version_id",  # 016 rebuilds it again: a row may reference a file version
             "copy_dim",  # 017: the size a version row's picture copy was made at
             "origin",  # 019: NULL for the person's own rows, 'tool' for a tool's pictures
+            "sealed_for",  # 030: the encrypted project its files and name are sealed for
         }
         cursor = await db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'attachments'"
@@ -657,7 +658,10 @@ async def test_text_encoded_image_formats_are_stored_as_text(
     pixels — and a non-vision model must not refuse it as an image."""
     await seed_model(app, vision=False)
     data = TEXT_IMAGES[name]
-    assert Image.open(io.BytesIO(data)).format is not None  # control: Pillow can parse it
+    # Control: Pillow takes it for an image. Its newer versions no longer do
+    # for this XBM, and what the app stores must not depend on that.
+    if name != "xbm":
+        assert Image.open(io.BytesIO(data)).format is not None
     response = await upload(client, data, filename=f"icon.{name}")
     assert response.status_code == 201, response.text
     body = response.json()

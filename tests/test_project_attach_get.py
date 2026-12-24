@@ -186,8 +186,8 @@ async def test_text_is_served_as_the_utf8_the_model_saw_and_streamed(
         handle = real_open(self, mode, *args, **kwargs)
         return BoundedReads(handle) if "b" in mode else handle
 
-    def counted(path: Path, encoding: str) -> Any:
-        chunks = real_iter(path, encoding)
+    def counted(path: Path, encoding: str, project_id: Any = None) -> Any:
+        chunks = real_iter(path, encoding, project_id)
         return (yielded.append(len(chunk)) or chunk for chunk in chunks)
 
     for name in ("read_text", "read_text_preview"):

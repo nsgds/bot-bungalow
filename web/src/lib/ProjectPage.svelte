@@ -10,10 +10,12 @@
    * above both. The Chats tab names the models its chats use, shows what
    * waits for the user between its chats (its label counts it) and each
    * chat's static waiting count. */
+  import { mayLeave } from "./leaveGuard";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import {
     api,
     ApiError,
+    BACKGROUND,
     type Conversation,
     type ModelOption,
     type Project,
@@ -21,17 +23,20 @@
   } from "./api";
   import { formatSize } from "./attachments";
   import FileBrowser from "./FileBrowser.svelte";
+  import Icon from "./Icon.svelte";
+  import PasswordInput from "./PasswordInput.svelte";
   import ProjectWaiting from "./ProjectWaiting.svelte";
   import RecentNotes from "./RecentNotes.svelte";
   import { describeApiError } from "./format";
   import { sharedTitles, titleShared } from "./mentions";
   import { rowWaiting } from "./chatMail";
-  import { chatMark, liveWaiting, markWords } from "./projectFeed.svelte";
-  import { build, plainLeftClick } from "./router";
-  import { relativeTime } from "./time";
+  import { chatMark, keyHeldUntil, liveWaiting, markWords, onFeedEvent } from "./projectFeed.svelte";
+  import { build, plainLeftClick, type PageRequest } from "./router";
+  import { parseTimestamp, relativeTime, serverNow } from "./time";
   import { readScopedItem, writeScopedItem } from "./toggles";
+  import { editHeld, lockPressed, unlockedAgain } from "./unsentMemory";
   import UploadQueue from "./UploadQueue.svelte";
-  import { cancelProject, pendingCount } from "./uploads.svelte";
+  import { cancelProject, droppedAtLock, pendingCount } from "./uploads.svelte";
 
   let {
     projectId,
@@ -40,9 +45,13 @@
     chatsFailed = false,
     navigate,
     onloaded = () => {},
+    onkeychanged = () => {},
+    lockNotice = 0,
     ondeleted = () => {},
     onanswer = () => {},
     onmailchanged = () => {},
+    request = null,
+    onrequestdone = () => {},
   }: {
     projectId: string;
     /* The open file's id (the URL's), or null. */
@@ -53,27 +62,36 @@
     navigate: (path: string, mode?: "push" | "replace") => void;
     /* The project as this page's own GET found it. */
     onloaded?: (project: Project) => void;
+    /* Unlocked or locked here (or found locked): the shell takes the row as
+     * it is now and reads the chats again. */
+    onkeychanged?: (project: Project) => void;
+    /* Bumped by the shell at every 423 about this project. */
+    lockNotice?: number;
     ondeleted?: (projectId: string) => void;
     /* Open and answer: open the chat and answer the question there. */
     onanswer?: (chatId: string, mailId: string) => void;
     /* A question dismissed here: the chats' waiting counts moved. */
     onmailchanged?: () => void;
+    /* The sidebar's ask: a tab, and for `waiting` the Waiting list. */
+    request?: PageRequest | null;
+    onrequestdone?: (seq: number) => void;
   } = $props();
 
   type Tab = "files" | "chats";
-  const TABS: Tab[] = ["files", "chats"];
+  const ALL_TABS: Tab[] = ["files", "chats"];
   const TAB_LABELS: Record<Tab, string> = { files: "Files", chats: "Chats" };
   const tabKey = untrack(() => `bungalow.projectTab.project.${projectId}`);
 
   let project = $state<Project | null>(null);
   let loadError = $state<string | null>(null);
+  let missing = $state(false);
   let error = $state<string | null>(null);
   let deleting = $state(false);
   let root = $state<HTMLElement | null>(null);
   let tabButtons = $state<Record<Tab, HTMLElement | null>>({ files: null, chats: null });
-  let browser = $state<{ closeViewer: (options?: { focus?: boolean }) => Promise<void> } | null>(
-    null,
-  );
+  let browser = $state<{
+    closeViewer: (options?: { focus?: boolean; force?: boolean }) => Promise<void>;
+  } | null>(null);
   let recentNotes = $state<{ load: () => Promise<void> } | null>(null);
   let waiting = $state<{ load: () => Promise<void> } | null>(null);
   /* The clicks waiting between the project's chats (the Chats tab's label). */
@@ -160,22 +178,52 @@
       });
   });
 
-  async function load(): Promise<void> {
+  async function load(init: RequestInit = {}): Promise<void> {
     try {
-      const found = await api.projects.get(projectId);
+      const found = await api.projects.get(projectId, init);
       if (destroyed) return;
+      const wasLocked = project?.locked;
+      /* Locked before its time: someone pressed Lock. */
+      if (found.locked && wasLocked === false && unlockLeft(project) > 0) lockPressed(projectId);
+      else if (found.locked === false) unlockedAgain(projectId);
+      if (found.locked === false) delete droppedAtLock[projectId];
       project = found;
+      loadError = null;
+      editKept = false;
+      /* Handed over by the viewer as it goes. */
+      if (found.locked) void tick().then(() => (editKept = editHeld(projectId)));
       onloaded(found);
+      if (wasLocked !== undefined && wasLocked !== found.locked) onkeychanged(found);
     } catch (cause) {
       if (destroyed) return;
       if (cause instanceof ApiError && cause.status === 404) {
         loadError = "This project doesn't exist, or isn't yours.";
+        missing = true;
         gone();
-      } else {
+      } else if (project === null) {
+        /* A refresh that fails leaves the page, and what is typed on it. */
         loadError = describeApiError(cause, "Could not load this project");
       }
     }
   }
+
+  let editKept = $state(false);
+  function unlockLeft(row: Project | null): number {
+    const ends = [row?.unlock_idle_at, row?.unlock_ends_at].flatMap((at) =>
+      at == null ? [] : [parseTimestamp(at).getTime()],
+    );
+    return ends.length === 0 ? 0 : Math.min(...ends) - serverNow();
+  }
+  const stopFeed = onFeedEvent((event) => {
+    if (event.type !== "locked" || event.project !== projectId) return;
+    lockPressed(projectId);
+    editKept = false;
+  });
+  onDestroy(() => {
+    stopFeed();
+    /* Left, however: nothing is held for it, by the viewer going after it either. */
+    lockPressed(projectId);
+  });
 
   /* Deleted elsewhere: its queue no longer shows, so nothing could answer a
    * conflict still waiting there, which would hold the unload guard. */
@@ -194,9 +242,54 @@
     navigate(path);
   }
 
+  /* A request is taken once, as a click on its tab would be (a file open
+   * asks to leave first; declined, nothing happens). With `waiting`, the
+   * list's first heading takes focus once it has loaded, or the Chats tab
+   * when nothing waits any more. */
+  let requestTaken = 0;
+  $effect(() => {
+    const asked = request;
+    if (asked === null || asked.projectId !== projectId || asked.seq === requestTaken) return;
+    requestTaken = asked.seq;
+    untrack(() => takeRequest(asked));
+  });
+
+  function takeRequest(asked: PageRequest): void {
+    select(asked.tab);
+    if (asked.waiting && tab === "chats") waitingAsk = asked;
+    else onrequestdone(asked.seq);
+  }
+
+  /* Asked as the page mounts, the list is bound only after the request's
+   * effect has run. */
+  let waitingAsk = $state<PageRequest | null>(null);
+  $effect(() => {
+    const asked = waitingAsk;
+    const list = waiting;
+    if (asked === null || list === null) return;
+    waitingAsk = null;
+    untrack(() => void focusWaiting(asked, list));
+  });
+
+  async function focusWaiting(asked: PageRequest, list: { load: () => Promise<void> }): Promise<void> {
+    await list.load();
+    await tick();
+    if (destroyed) return;
+    const heading = root?.querySelector<HTMLElement>(".project-waiting h3");
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.scrollIntoView?.({ block: "start" });
+      heading.focus({ preventScroll: true });
+    } else {
+      tabButtons.chats?.focus();
+    }
+    onrequestdone(asked.seq);
+  }
+
   /* Chats with a file open closes it: Back must not close a viewer that
    * cannot be seen. */
   function select(next: Tab, focus = false): void {
+    if (next === "chats" && file !== null && !mayLeave()) return;
     tabChosen = true;
     tabSettled = true;
     if (next === "chats" && file !== null) void browser?.closeViewer({ focus: false });
@@ -212,30 +305,143 @@
   }
 
   function onTabKey(event: KeyboardEvent): void {
-    const at = TABS.indexOf(tab);
+    const at = ALL_TABS.indexOf(tab);
     const target =
       event.key === "ArrowRight"
-        ? TABS[(at + 1) % TABS.length]
+        ? ALL_TABS[(at + 1) % ALL_TABS.length]
         : event.key === "ArrowLeft"
-          ? TABS[(at - 1 + TABS.length) % TABS.length]
+          ? ALL_TABS[(at - 1 + ALL_TABS.length) % ALL_TABS.length]
           : event.key === "Home"
-            ? TABS[0]
+            ? ALL_TABS[0]
             : event.key === "End"
-              ? TABS[TABS.length - 1]
+              ? ALL_TABS[ALL_TABS.length - 1]
               : null;
     if (target === null) return;
     event.preventDefault();
     select(target, true);
   }
 
+  /* Unlocked here: read again each minute (an unlock that ended elsewhere,
+   * or by time, shows), and at each 423 the shell saw. */
+  const KEY_REFRESH_MS = 60_000;
+  $effect(() => {
+    if (project?.encrypted !== true || project.locked) return;
+    const timer = setInterval(() => void load(BACKGROUND), KEY_REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+  let noticeSeen = untrack(() => lockNotice);
+  $effect(() => {
+    if (lockNotice === noticeSeen) return;
+    noticeSeen = lockNotice;
+    untrack(() => void load(BACKGROUND));
+  });
+
+  let password = $state("");
+  let unlocking = $state(false);
+  let keyError = $state<string | null>(null);
+
+  function keyRefusal(cause: unknown, fallback: string): string {
+    if (cause instanceof ApiError) {
+      const code = (cause.body as { detail?: { error?: unknown } } | null)?.detail?.error;
+      if (code === "wrong_password") return "That password isn't right.";
+      if (code === "too_many_attempts") return "Too many tries. Wait a minute, then try again.";
+    }
+    return describeApiError(cause, fallback);
+  }
+
+  async function unlock(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (unlocking || password === "") return;
+    unlocking = true;
+    keyError = null;
+    try {
+      await api.projects.unlock(projectId, password);
+      password = "";
+      await load();
+    } catch (cause) {
+      if (!destroyed) keyError = keyRefusal(cause, "Could not unlock the project");
+    } finally {
+      unlocking = false;
+    }
+  }
+
+  let locking = $state(false);
+  async function lockNow(): Promise<void> {
+    if (locking || !mayLeave()) return;
+    locking = true;
+    keyError = null;
+    try {
+      await api.projects.lock(projectId);
+      lockPressed(projectId);
+      await load();
+    } catch (cause) {
+      if (!destroyed) keyError = describeApiError(cause, "Could not lock the project");
+    } finally {
+      locking = false;
+    }
+  }
+
+  const PASSWORD_MIN = 12;
+  let changing = $state(false);
+  let oldPassword = $state("");
+  let newPassword = $state("");
+  let confirmNew = $state("");
+  let changeBusy = $state(false);
+  let changeError = $state<string | null>(null);
+  let changed = $state(false);
+  const changeProblem = $derived.by((): string | null => {
+    if (newPassword.length < PASSWORD_MIN) return `The new password needs at least ${PASSWORD_MIN} characters.`;
+    if (confirmNew !== newPassword) return "The new passwords don't match.";
+    return null;
+  });
+
+  function startChange(): void {
+    changing = true;
+    changed = false;
+    changeError = null;
+    oldPassword = newPassword = confirmNew = "";
+  }
+
+  async function changePassword(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (changeBusy || oldPassword === "" || changeProblem !== null) return;
+    changeBusy = true;
+    changeError = null;
+    try {
+      await api.projects.changePassword(projectId, oldPassword, newPassword);
+      oldPassword = newPassword = confirmNew = "";
+      changing = false;
+      changed = true;
+      await load();
+    } catch (cause) {
+      if (!destroyed) changeError = keyRefusal(cause, "Could not change the password");
+    } finally {
+      changeBusy = false;
+    }
+  }
+
+  /* The earlier of the two ends, as a local time (with the day when not today). */
+  function untilText(current: Project): string | null {
+    const ends = [current.unlock_idle_at, current.unlock_ends_at]
+      .filter((at): at is string => typeof at === "string")
+      .map((at) => new Date(at));
+    if (ends.length === 0) return null;
+    const at = new Date(Math.min(...ends.map((d) => d.getTime())));
+    const time = at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    return at.toDateString() === new Date().toDateString()
+      ? time
+      : `${at.toLocaleDateString([], { weekday: "short" })} ${time}`;
+  }
+
   const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
   function deleteQuestion(current: Project, summary: ProjectDeleteSummary, uploads: number): string {
     const chatWords = count(current.chat_count, "chat", "chats");
+    const label = current.name === null ? "this locked project" : `“${current.name}”`;
     let question =
       summary.files === 0
-        ? `Delete “${current.name}” and its ${chatWords}?`
-        : `Delete “${current.name}” with its ${chatWords} and ${count(summary.files, "file", "files")}` +
+        ? `Delete ${label} and its ${chatWords}?`
+        : `Delete ${label} with its ${chatWords} and ${count(summary.files, "file", "files")}` +
           `${summary.bytes_freed > 0 ? ` (${formatSize(summary.bytes_freed)})` : ""}?`;
     question += " This can't be undone.";
     if (uploads > 0) {
@@ -283,7 +489,7 @@
     }
     /* The viewer's entry goes first, so the shell's step back to the
      * Projects home starts from the page's own entry. */
-    if (file !== null && !destroyed) await browser?.closeViewer({ focus: false });
+    if (file !== null && !destroyed) await browser?.closeViewer({ focus: false, force: true });
     ondeleted(projectId);
   }
 </script>
@@ -291,14 +497,119 @@
 <div class="project forms" bind:this={root}>
   {#if loadError !== null}
     <p class="load-error error">{loadError}</p>
+    {#if !missing}
+      <p><button type="button" class="secondary" onclick={() => void load()}>Try again</button></p>
+    {/if}
   {:else if project === null}
     <p class="hint loading">Loading…</p>
   {:else}
     <div class="inner">
-      <UploadQueue {projectId} after={afterQueue} />
+      {#if project.encrypted}
+        <section class="key" aria-label="Encryption">
+          {#if project.locked}
+            <h2 class="key-title"><Icon name="lock" /> {project.name === null ? "Locked project" : "Locked"}</h2>
+            <p class="hint">
+              This project is encrypted. Enter its password to open it in this browser.
+            </p>
+            {#if (droppedAtLock[projectId] ?? 0) > 0}
+              <p class="hint uploads-dropped" role="status">
+                {droppedAtLock[projectId] === 1 ? "1 upload was" : `${droppedAtLock[projectId]} uploads were`} dropped when
+                the project locked.
+              </p>
+            {/if}
+            {#if editKept}
+              <p class="hint edit-held" role="status">
+                Your unsaved file changes are kept until you leave or reload this page.
+              </p>
+            {/if}
+            <form class="unlock" onsubmit={(event) => void unlock(event)}>
+              <PasswordInput
+                bind:value={password}
+                label="Password"
+                autocomplete="current-password"
+                maxlength={1024}
+                disabled={unlocking}
+              />
+              <button type="submit" class="primary" disabled={unlocking || password === ""}
+                >{unlocking ? "Unlocking…" : "Unlock"}</button
+              >
+            </form>
+          {:else}
+            <div class="key-bar">
+              <span class="key-badge"><Icon name="lock" /> Encrypted</span>
+              {#if untilText(project) !== null}
+                <span class="hint">Unlocked until {untilText(project)}</span>
+              {/if}
+              {#if keyHeldUntil(project.id) !== null}
+                <span class="hint key-held"
+                  ><Icon name="key" /> Key on the server for automatic replies until {keyHeldUntil(project.id)}</span
+                >
+              {/if}
+              <button type="button" class="secondary" disabled={locking} onclick={() => void lockNow()}
+                >{locking ? "Locking…" : "Lock"}</button
+              >
+              {#if !changing}
+                <button type="button" class="secondary" onclick={startChange}>Change password</button>
+              {/if}
+            </div>
+            {#if changed}
+              <p class="hint" role="status">Password changed. Other browsers need the new one.</p>
+            {/if}
+            {#if changing}
+              <form class="change" onsubmit={(event) => void changePassword(event)}>
+                <PasswordInput
+                  bind:value={oldPassword}
+                  label="Current password"
+                  autocomplete="current-password"
+                  maxlength={1024}
+                  disabled={changeBusy}
+                />
+                <PasswordInput
+                  bind:value={newPassword}
+                  label="New password"
+                  autocomplete="new-password"
+                  maxlength={1024}
+                  disabled={changeBusy}
+                />
+                <PasswordInput
+                  bind:value={confirmNew}
+                  label="Confirm new password"
+                  autocomplete="new-password"
+                  maxlength={1024}
+                  disabled={changeBusy}
+                />
+                <div class="change-actions">
+                  <button
+                    type="submit"
+                    class="primary"
+                    disabled={changeBusy || oldPassword === "" || changeProblem !== null}
+                    >{changeBusy ? "Changing…" : "Change password"}</button
+                  >
+                  <button type="button" class="secondary" disabled={changeBusy} onclick={() => (changing = false)}
+                    >Cancel</button
+                  >
+                </div>
+                {#if changeProblem !== null && newPassword !== ""}
+                  <p class="hint">{changeProblem}</p>
+                {/if}
+                {#if changeError !== null}
+                  <p class="error" role="alert">{changeError}</p>
+                {/if}
+              </form>
+            {/if}
+          {/if}
+          {#if keyError !== null}
+            <p class="error" role="alert">{keyError}</p>
+          {/if}
+        </section>
+      {/if}
+      {#if !project.locked}
+        <UploadQueue {projectId} after={afterQueue} />
+      {/if}
 
+      {#if !project.locked}
       <div class="tabs" role="tablist" aria-label="Project">
-        {#each TABS as name (name)}
+        {#each ALL_TABS as name (name)}
           <!-- Files is FileBrowser's focus target when no row can take it. -->
           <button
             type="button"
@@ -334,6 +645,7 @@
             {navigate}
             heading={tabButtons.files}
             shown={tabSettled && tab === "files"}
+            holdEdits={project.encrypted === true}
           />
         </div>
 
@@ -413,6 +725,8 @@
         </div>
       </div>
 
+      {/if}
+
       <!-- Not "delete": B&W outlines every .delete on hover (the sidebar's trash button). -->
       <section class="delete-project" aria-labelledby="delete-title">
         <h2 id="delete-title">Delete project</h2>
@@ -454,6 +768,49 @@
     display: flex;
     flex-direction: column;
     gap: 1.2rem;
+  }
+
+  .key {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+
+  .key-title {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0;
+  }
+
+  .key-held {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .key-bar,
+  .unlock,
+  .change,
+  .change-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .key-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-weight: 600;
+  }
+
+  .change .hint,
+  .change .error,
+  .change-actions {
+    flex-basis: 100%;
+    margin: 0;
   }
 
   .loading,

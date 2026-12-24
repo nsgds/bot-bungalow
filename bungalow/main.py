@@ -2,19 +2,40 @@
 
 import asyncio
 import re
+import sqlite3
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 
-from bungalow import __version__, filestore, limits, mail, security, tools, turns
+from bungalow import (
+    __version__,
+    codec,
+    crypto,
+    deletion,
+    diskfull,
+    filestore,
+    keyring,
+    limits,
+    mail,
+    security,
+    tools,
+    turns,
+)
 from bungalow.attachments import drop_tool_orphans, janitor_state, run_janitor
-from bungalow.config import Settings, load_settings
+from bungalow.blobcrypt import DamagedFile
+from bungalow.config import Settings, load_settings, outside_volume
 from bungalow.db import connect, db_path, run_migrations
+from bungalow.diskfull import disk_full
 from bungalow.feed import feed
+from bungalow.keyring import ProjectLocked
+from bungalow.keyscope import KeyScopeMiddleware
 from bungalow.log import configure_logging, logger
 
 # ``settings`` is aliased: create_app's parameter of that name would shadow
@@ -43,6 +64,7 @@ from bungalow.upstream import make_client
 # whole budget (uvicorn's 3 s + this + the 5 s drain) must fit compose.yml's
 # stop_grace_period.
 PROBE_SHUTDOWN_WAIT_S = 5.0
+SETTLE_AGAIN_S = 30.0
 
 # One static header set, API and SPA alike. The CSP permits what the built
 # SPA needs — same-origin scripts/styles (the current bundle has no inline
@@ -127,6 +149,10 @@ async def api_cache_control_middleware(
     return response
 
 
+# Bodies that carry a password: a validation error never echoes them.
+PASSWORD_ROUTE = re.compile(r"/api/projects(/[^/]+/(unlock|password))?")
+
+
 def _static_dir() -> Path | None:
     # cwd-relative covers the container (WORKDIR /app) and repo-root dev runs;
     # package-relative covers editable installs run from elsewhere.
@@ -156,9 +182,25 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved.data_dir.mkdir(parents=True, exist_ok=True)
+        crypto.self_check()
         # The database's integrity check runs there; a failure is logged
         # and shown on the admin page, and the app starts anyway.
-        app.state.integrity = await run_migrations(db_path(resolved.data_dir))
+        try:
+            app.state.integrity = await run_migrations(db_path(resolved.data_dir))
+        except Exception as exc:
+            if disk_full(exc, resolved.data_dir):
+                logger.error(
+                    "the disk holding %s is full and the database can't be opened or updated:"
+                    " free some space and start again",
+                    resolved.data_dir,
+                )
+            raise
+        # Open for as long as the app runs: the last connection to close takes
+        # the -wal and -shm files with it, and on a full disk the next request
+        # couldn't make them again, not even to read.
+        app.state.keeper = await connect(db_path(resolved.data_dir))
+        async with app.state.keeper.execute("SELECT 1 FROM users LIMIT 1") as cursor:
+            await cursor.fetchone()
         # A turn a hard kill left half-written goes back to its draft before
         # anything is served; nothing is live yet to be mistaken for one.
         # Then the tool pictures' invariant: none may outlive its tool row.
@@ -171,24 +213,59 @@ def create_app(
         # later sweep that puts it back starts nothing — and mail a turn no
         # sweep could take back sent is withdrawn, before anything can
         # dispatch.
-        conn = await connect(db_path(resolved.data_dir))
-        try:
+        async def settle() -> None:
+            conn = await connect(db_path(resolved.data_dir))
             try:
-                await turns.sweep_unfinished(conn, resolved.data_dir)
-            except Exception as exc:  # noqa: BLE001 — logged by type; retried per chat
-                logger.error("unfinished turns not swept at startup: %s", type(exc).__name__)
-            await drop_tool_orphans(conn, resolved.data_dir)
-            paused = await mail.pause_waiting(conn, "restart", delivered=True)
-            orphaned = await mail.withdraw_orphaned(conn)
-            await conn.commit()
-            if paused or orphaned:
-                logger.info(
-                    "automatic replies paused by the restart: chains=%d; unsent mail withdrawn=%d",
-                    len(paused),
-                    len(orphaned),
-                )
-        finally:
-            await conn.close()
+                await codec.load(conn)
+                try:
+                    await turns.sweep_unfinished(conn, resolved.data_dir)
+                except Exception as exc:  # noqa: BLE001 — logged by type; retried per chat
+                    logger.error("unfinished turns not swept at startup: %s", type(exc).__name__)
+                    if conn.in_transaction:
+                        await conn.rollback()
+                await drop_tool_orphans(conn, resolved.data_dir)
+                await deletion.sweep_removed_endpoints(conn)
+                paused = await mail.pause_waiting(conn, "restart", delivered=True)
+                orphaned = await mail.withdraw_orphaned(conn)
+                await conn.commit()
+                if paused or orphaned:
+                    logger.info(
+                        "automatic replies paused by the restart: chains=%d; unsent mail"
+                        " withdrawn=%d",
+                        len(paused),
+                        len(orphaned),
+                    )
+            finally:
+                await conn.close()
+
+        # On a full disk the app starts to be read; the automatic replies
+        # don't, since their pause couldn't be written. Tried again until it
+        # can be, and only then may anything dispatch.
+        async def settle_later() -> None:
+            while app.state.start_unfinished:
+                await asyncio.sleep(SETTLE_AGAIN_S)
+                try:
+                    await settle()
+                except Exception as exc:  # noqa: BLE001 — logged by type; tried again
+                    logger.error("the start is still unfinished: %s", type(exc).__name__)
+                    continue
+                app.state.start_unfinished = False
+                logger.info("the start is finished: the disk has room again")
+                if automatic:
+                    app.state.scheduler.start()
+
+        app.state.start_unfinished = False
+        try:
+            await settle()
+        except Exception as exc:
+            if not disk_full(exc, resolved.data_dir):
+                raise
+            app.state.start_unfinished = True
+            logger.error(
+                "the disk holding %s is full: chats can be read, nothing can be saved, and"
+                " automatic replies wait",
+                resolved.data_dir,
+            )
         app.state.http = make_client(resolved, transport=transport)
         # The janitor (startup sweep, then hourly) as a lifespan task — it
         # must run on an idle deployment too, so it cannot be a request-time
@@ -204,6 +281,7 @@ def create_app(
                 lock=app.state.janitor_lock,
             )
         )
+        app.state.key_sweeper = asyncio.create_task(keyring.run_sweeper())
         # M8.10: the caps in force (primes the send gate's budget) and the
         # envelope check — below it the fixed costs of decodes, renders and
         # upload reads leave sends nothing, whatever the caps say.
@@ -217,7 +295,8 @@ def create_app(
         if not limits.envelope_fits(limit, upload_mb):
             logger.warning(
                 "memory limit %d MiB (%s) leaves sends %d MiB after the ~%d MiB the image"
-                " decodes, PDF renders and %d MB upload reads can need at once; expect"
+                " decodes, PDF renders, a password derivation and %d MB upload reads can"
+                " need at once; expect"
                 " kills under load — 2 GiB is the minimum",
                 limit // limits.MIB,
                 report["memory"]["source"],
@@ -233,6 +312,18 @@ def create_app(
                 report["memory"]["send_budget_bytes"] // limits.MIB,
                 upload_mb,
             )
+        app.state.outside_volume = outside_volume(resolved.data_dir)
+        if app.state.outside_volume:
+            logger.error(
+                "%s is not on a volume: everything in it is DELETED when this container is"
+                " recreated, which an upgrade does. Copy it out first (docker cp)",
+                resolved.data_dir.resolve(),
+            )
+        if resolved.single_user is None and not (resolved.proxy_secret or resolved.allowed_hosts):
+            logger.warning(
+                "neither BUNGALOW_PROXY_SECRET nor BUNGALOW_ALLOWED_HOSTS is set: anyone, or any"
+                " web page, that can reach this port directly can be any user"
+            )
         logger.info(
             "startup data_dir=%s single_user_mode=%s",
             resolved.data_dir,
@@ -243,7 +334,10 @@ def create_app(
             " ".join(f"{name}={value}" for name, value in tools.ARMS.items()),
         )
         # Last: it reads the store and streams through the upstream client.
-        if automatic:
+        settling = None
+        if app.state.start_unfinished:
+            settling = asyncio.create_task(settle_later())
+        elif automatic:
             app.state.scheduler.start()
         # The shutdown half runs however the served part ends (a suite that
         # fails inside it included), so nothing is left writing.
@@ -257,6 +351,13 @@ def create_app(
             # keeps its whole budget and runs with the generations and any
             # disk-page action winding down as the only remaining writers. A
             # janitor that somehow died must not abort the drain either.
+            if settling is not None:
+                settling.cancel()
+                with suppress(asyncio.CancelledError):
+                    await settling
+            app.state.key_sweeper.cancel()
+            with suppress(asyncio.CancelledError):
+                await app.state.key_sweeper
             app.state.janitor.cancel()
             try:
                 await app.state.janitor
@@ -320,6 +421,10 @@ def create_app(
             # The deliveries end with their turns, inside the drain's own bound:
             # an automatic turn drained puts its mail back, its chain paused.
             await asyncio.gather(hub.drain(), app.state.scheduler.wait(WIND_DOWN_TIMEOUT_S))
+            # The drained turns' last refreshes found no stream to tell; a
+            # re-read under way closes its connection.
+            await feed.settled(timeout=1.0)
+            await app.state.keeper.close()
             await app.state.http.aclose()
 
     # The surrogate guard runs before every route's own parameters.
@@ -328,7 +433,9 @@ def create_app(
         version=__version__,
         lifespan=lifespan,
         dependencies=[Depends(security.refuse_surrogates)],
-        # The API's description: /docs and /openapi.json only.
+        # The API's description is /openapi.json alone: the page FastAPI makes
+        # of it loads its scripts from a CDN, which the app's own CSP refuses.
+        docs_url=None,
         redoc_url=None,
         swagger_ui_oauth2_redirect_url=None,
     )
@@ -338,6 +445,9 @@ def create_app(
     # lazily by the upload route.
     app.state.decode_gates = {}
     app.state.upload_slots = {}
+    app.state.people_seen = {}
+    app.state.people_unwritten = float("-inf")
+    app.state.disk_full_said = float("-inf")
     # Per-step progress of the configuration wizards running RIGHT NOW,
     # keyed (endpoint_id, model), written by the wizard route and polled by
     # its GET twin. Since M4 also the in-flight registry the context probe
@@ -352,6 +462,7 @@ def create_app(
     # DELETE twin can stop one and shutdown can stop them all. In-process,
     # like the rest.
     app.state.probe_runs = {}
+    app.state.wizard_tasks = {}
     # The project file store (routes.files), in-process like the rest: the
     # upload in flight per uid (filestore.UploadSlot — the disk reckoning
     # reserves what each still has to write); the 32-hex ids of live .part
@@ -381,10 +492,55 @@ def create_app(
     # The body cap goes in first, innermost, so its 413s ride out
     # through the cache rule and the security headers exactly as the CSRF
     # 403/415 short-circuits do.
+    @app.exception_handler(RequestValidationError)
+    async def validation_failed(request: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = exc.errors()
+        if PASSWORD_ROUTE.fullmatch(request.url.path):
+            errors = [{k: v for k, v in e.items() if k not in ("input", "ctx")} for e in errors]
+        # Nor an API key, sent back to be shown or logged somewhere.
+        errors = [
+            {k: v for k, v in e.items() if k not in ("input", "ctx")}
+            if "api_key" in e.get("loc", ())
+            else e
+            for e in errors
+        ]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+    @app.exception_handler(ProjectLocked)
+    async def project_locked(_request: Request, exc: ProjectLocked) -> JSONResponse:
+        return JSONResponse(
+            status_code=423, content={"detail": "project_locked", "project_id": exc.project_id}
+        )
+
+    async def out_of_disk(_request: Request, exc: Exception) -> JSONResponse:
+        if not disk_full(exc, resolved.data_dir):
+            raise exc
+        # Once a minute: every save of every open page meets it.
+        now = time.monotonic()
+        if now - app.state.disk_full_said > 60:
+            app.state.disk_full_said = now
+            logger.error("requests meet a full disk: %s", type(exc).__name__)
+        return JSONResponse(status_code=507, content={"detail": diskfull.detail()})
+
+    # Where a file is served as it is: the routes that can say more, do.
+    @app.exception_handler(DamagedFile)
+    async def damaged(_request: Request, exc: DamagedFile) -> JSONResponse:
+        logger.error("a stored file doesn't open: %s", exc)
+        message = "This file's stored copy is damaged and can't be opened."
+        return JSONResponse(
+            status_code=422, content={"detail": {"error": "damaged", "message": message}}
+        )
+
+    app.add_exception_handler(sqlite3.Error, out_of_disk)
+    app.add_exception_handler(OSError, out_of_disk)
+
+    app.add_middleware(KeyScopeMiddleware)
     app.add_middleware(security.BodyCapMiddleware, max_bytes=resolved.max_body_kb * 1024)
     app.middleware("http")(security.csrf_middleware)
     app.middleware("http")(api_cache_control_middleware)
     app.middleware("http")(security_headers_middleware)
+    if resolved.single_user is not None or resolved.allowed_hosts:
+        app.add_middleware(security.HostMiddleware, allowed=resolved.allowed_hosts)
 
     app.include_router(me.router)
     app.include_router(models.router)

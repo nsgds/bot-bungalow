@@ -1,7 +1,6 @@
 /* Project Mode's home: the projects as cards (name, chat count, last
  * activity, the files a chat changed since the owner last looked), New
- * project typed inline (a refusal shown, Escape back to the button), and
- * the empty states. */
+ * project as a link to its own page, and the empty states. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import type { Project } from "./api";
@@ -28,15 +27,13 @@ function project(id: string, name: string, chats: number): Project {
 
 function mountHome(props: Record<string, unknown>) {
   const onopen = vi.fn();
-  const oncreate = vi.fn(async (name: string) => {
-    if (name === "bad") throw new Error("Could not create the project: at most 100 projects per user.");
-  });
+  const onnew = vi.fn();
   component = mount(ProjectsHome, {
     target: document.body,
-    props: { projects: [], canCreate: true, onopen, oncreate, ...props },
+    props: { projects: [], canCreate: true, onopen, onnew, ...props },
   });
   flushSync();
-  return { onopen, oncreate };
+  return { onopen, onnew };
 }
 
 describe("ProjectsHome", () => {
@@ -53,41 +50,22 @@ describe("ProjectsHome", () => {
     expect(onopen).toHaveBeenCalledWith("p2");
   });
 
-  it("New project is typed inline: a refusal is shown, Escape returns to the button", async () => {
-    const { oncreate } = mountHome({});
+  it("New project is a link to its own page", () => {
+    const { onnew } = mountHome({});
     expect(document.querySelector(".empty")?.textContent?.trim()).toBe("No projects yet.");
-    const newButton = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "New project")!;
-    newButton.click();
-    await vi.waitFor(() => expect(document.activeElement).toBe(document.querySelector(".create input")));
-    const input = document.querySelector<HTMLInputElement>(".create input")!;
-    input.value = "bad";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await vi.waitFor(() =>
-      expect(document.querySelector(".error")?.textContent).toBe(
-        "Could not create the project: at most 100 projects per user.",
-      ),
-    );
-    input.value = "  Porch ";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await vi.waitFor(() => expect(document.querySelector(".create")).toBeNull());
-    expect(oncreate.mock.calls.map((call) => call[0])).toEqual(["bad", "Porch"]);
-    [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "New project")!.click();
-    await vi.waitFor(() => expect(document.querySelector(".create input")).not.toBeNull());
-    document
-      .querySelector(".create input")!
-      .dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-    await vi.waitFor(() =>
-      expect(document.activeElement?.textContent?.trim()).toBe("New project"),
-    );
+    const link = document.querySelector<HTMLAnchorElement>(".new-link")!;
+    expect(link.textContent?.trim()).toBe("New project");
+    expect(link.getAttribute("href")).toBe("/p/new");
+    expect(document.querySelector("form")).toBeNull();
+    link.click();
+    expect(onnew).toHaveBeenCalledOnce();
   });
 
   it("says nothing about projects until the list is known", () => {
     mountHome({ projects: null, canCreate: false });
     expect(document.querySelector(".loading")?.textContent).toBe("Loading…");
     expect(document.querySelector(".empty")).toBeNull();
-    expect(document.querySelectorAll("button").length).toBe(0);
+    expect(document.querySelectorAll("button, .new-link").length).toBe(0);
   });
 
   it("a list that failed says so rather than claiming there are none", () => {
@@ -95,7 +73,7 @@ describe("ProjectsHome", () => {
     expect(document.querySelector(".error")?.textContent).toBe("Your projects couldn't be loaded.");
     expect(document.querySelector(".empty")).toBeNull();
     expect(document.querySelector(".loading")).toBeNull();
-    expect([...document.querySelectorAll("button")].map((b) => b.textContent?.trim())).toEqual([
+    expect([...document.querySelectorAll(".new-link")].map((b) => b.textContent?.trim())).toEqual([
       "New project",
     ]);
   });
@@ -131,9 +109,27 @@ describe("ProjectsHome", () => {
 
   it("a user who may not create projects gets no button and says why when empty", () => {
     mountHome({ canCreate: false });
-    expect([...document.querySelectorAll("button")].length).toBe(0);
+    expect(document.querySelectorAll("button, .new-link").length).toBe(0);
     expect(document.querySelector(".empty")?.textContent?.trim()).toBe(
       "No projects yet — creating them isn't enabled for you.",
     );
   });
+
+  it("a locked project's card shows its name and a lock; a sealed name reads Locked project", () => {
+    mountHome({
+      projects: [
+        { ...project("p1", "Vault", 2), encrypted: true, locked: true },
+        { ...project("p3", "", 2), name: null, encrypted: true, locked: true },
+        project("p2", "Kitchen", 1),
+      ],
+    });
+    const cards = [...document.querySelectorAll<HTMLAnchorElement>(".card")];
+    expect(cards.map((c) => c.querySelector(".name-text")?.textContent)).toEqual([
+      "Vault",
+      "Locked project",
+      "Kitchen",
+    ]);
+    expect(cards[0].querySelector("svg")).not.toBeNull();
+  });
 });
+

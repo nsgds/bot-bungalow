@@ -1382,6 +1382,7 @@ def test_the_actions_a_version_can_have() -> None:
         "uploaded",
         "replaced",
         "restored",
+        "hand_edited",
         "created",
         "written",
         "edited",

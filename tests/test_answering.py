@@ -425,7 +425,13 @@ async def test_send_now_answers_a_question_whose_sub_question_went_back_with_not
     answer(fake_openai, "Sound.")
     done = await send(client, researcher, "", carry=[outer["id"]])
     assert done.status_code == 201, done.text
-    assert last_user(fake_openai) == pointer(outer["number"], 1, "Planner") + asks_for(
+    missing = (
+        f" Your own request R{inner['number']} got no answer: the user stopped it or took it back."
+        " If your answer depends on that, say what is missing."
+    )
+    told = pointer(outer["number"], 1, "Planner").replace("answer.]", f"answer.{missing}]")
+    assert missing in told
+    assert last_user(fake_openai) == told + asks_for(
         f"Planner's request R{outer['number']}", "Planner", "now"
     )
     assert (await piece(app, outer["id"]))["state"] == "answered"

@@ -107,7 +107,7 @@ async def test_migration_022_keeps_every_row_and_adds_chains_and_waits(tmp_path:
     db, mail_rows, messages = await _migrated(tmp_path)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         cursor = await db.execute(f"SELECT {MAIL_ROWS}, chain_id, asked FROM mail ORDER BY number")
         after = [tuple(row) for row in await cursor.fetchall()]
         assert [row[:-2] for row in after] == mail_rows

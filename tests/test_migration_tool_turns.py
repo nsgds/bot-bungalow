@@ -101,7 +101,7 @@ async def test_migration_018_places_every_row_in_its_turn(tmp_path: Path) -> Non
     db = await _migrated(tmp_path)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         cursor = await db.execute("SELECT id, content, turn_id FROM messages ORDER BY rowid")
         rows = [tuple(row) for row in await cursor.fetchall()]
         assert [row[0] for row in rows] == [row[0] for row in ROWS]

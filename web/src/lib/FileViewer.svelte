@@ -33,6 +33,7 @@
   } from "./api";
   import { formatSize, isMarkdownName } from "./attachments";
   import {
+    changedSinceParts,
     count,
     deleteQuestion,
     kindLabel,
@@ -54,6 +55,8 @@
   import { previewOf } from "./preview";
   import { build, plainLeftClick, type Route } from "./router";
   import TextBody from "./TextBody.svelte";
+  import { clearLeaveGuard, leaveAccepted, setLeaveGuard, type LeaveGuard } from "./leaveGuard";
+  import { holdEdit, takeEdit } from "./unsentMemory";
   import { relativeTime } from "./time";
 
   let {
@@ -61,6 +64,7 @@
     fileId,
     focusOnMount = false,
     revision = 0,
+    holdEdits = false,
     onclose,
     onopenfolder = () => {},
     onchanged = () => {},
@@ -73,6 +77,8 @@
     /* The project's files revision (uploads, a chat's changes): a change
      * reloads the entry and History. */
     revision?: number;
+    /* An encrypted project's: an edit its lock takes away is held in memory. */
+    holdEdits?: boolean;
     onclose: () => void;
     /* A breadcrumb step: the folder's id, null for the top. */
     onopenfolder?: (folderId: string | null) => void;
@@ -173,6 +179,7 @@
       const found = await api.files.get(projectId, fileId);
       if (destroyed) return;
       ({ entry, path } = found);
+      resumeEdit();
     } catch (cause) {
       if (destroyed) return;
       error =
@@ -258,7 +265,8 @@
       }
       ({ entry, path } = found);
     } catch (cause) {
-      if (!destroyed && cause instanceof ApiError && cause.status === 404) error = GONE;
+      /* While editing, the text stays until Save answers or they leave. */
+      if (!destroyed && cause instanceof ApiError && cause.status === 404 && editing === null) error = GONE;
       return;
     }
     if (versions !== null) await loadHistory(versions.length);
@@ -283,6 +291,131 @@
     if (encoding !== undefined) parts.push(encoding);
     parts.push(`v${version.number}, ${relativeTime(version.created_at)}`);
     return parts.join(" · ");
+  }
+
+  /* ---- hand edit ---------------------------------------------------------------- */
+
+  /* The version being edited, the textarea's value, and its value as the
+   * browser first normalised it (`seed`: dirty means a difference from
+   * that, never from the preview string, whose CRLFs the textarea drops). */
+  type Editing = {
+    base: FileVersion;
+    value: string;
+    seed: string | null;
+    saving: boolean;
+    error: string | null;
+    conflict: FileEntry | null;
+  };
+  let editing = $state<Editing | null>(null);
+  let editor = $state<HTMLTextAreaElement | null>(null);
+  const BARE_CR = /\r(?!\n)/;
+
+  const editable = $derived(
+    editing === null &&
+      viewing === null &&
+      !newer &&
+      shownReader === "text" &&
+      body?.kind === "text" &&
+      !body.preview.truncated &&
+      !BARE_CR.test(body.preview.text),
+  );
+
+  function dirty(): boolean {
+    return editing !== null && editing.seed !== null && editing.value !== editing.seed;
+  }
+
+  const guard: LeaveGuard = {
+    dirty,
+    message: () => `Discard your changes to ${entry?.name ?? "this file"}?`,
+    state: () => editing?.value,
+  };
+
+  function onBeforeUnload(event: BeforeUnloadEvent): void {
+    if (!dirty()) return;
+    event.preventDefault();
+    event.returnValue = "";
+  }
+
+  function stopGuarding(): void {
+    clearLeaveGuard(guard);
+    window.removeEventListener("beforeunload", onBeforeUnload);
+  }
+  onDestroy(() => {
+    /* Not left by the person: the unlock ran out under it. */
+    if (holdEdits && editing !== null && editing.seed !== null && dirty() && !leaveAccepted()) {
+      holdEdit(projectId, { fileId, base: $state.snapshot(editing.base), value: editing.value, seed: editing.seed });
+    }
+    stopGuarding();
+  });
+
+  function resumeEdit(): void {
+    const kept = takeEdit(projectId, fileId);
+    if (kept === null) return;
+    editing = { ...kept, saving: false, error: null, conflict: null };
+    setLeaveGuard(guard);
+    window.addEventListener("beforeunload", onBeforeUnload);
+  }
+
+  async function startEdit(): Promise<void> {
+    if (!editable || shown === null || body?.kind !== "text") return;
+    actionError = null;
+    editing = { base: shown, value: body.preview.text, seed: null, saving: false, error: null, conflict: null };
+    setLeaveGuard(guard);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    await tick();
+    if (editing === null || editor === null) return;
+    editing.seed = editor.value;
+    editing.value = editor.value;
+    editor.focus();
+  }
+
+  function endEdit(): void {
+    stopGuarding();
+    editing = null;
+  }
+
+  function cancelEdit(): void {
+    if (dirty() && !confirm(guard.message())) return;
+    endEdit();
+    void tick().then(() => heading?.focus());
+  }
+
+  async function saveEdit(base: string): Promise<void> {
+    const current = editing;
+    if (current === null || current.saving) return;
+    current.saving = true;
+    current.error = null;
+    try {
+      const saved = await api.files.editText(projectId, fileId, current.value, base);
+      if (destroyed || editing !== current) return;
+      endEdit();
+      held = null;
+      entry = saved.entry;
+      done = saved.outcome === "edited" ? `Saved as version ${saved.entry.latest.number}.` : "No changes to save.";
+      if (saved.outcome === "edited") onchanged();
+      if (versions !== null) void loadHistory(versions.length);
+      void tick().then(() => heading?.focus());
+    } catch (cause) {
+      if (destroyed || editing !== current) return;
+      const detail = cause instanceof ApiError && isPlainObject(cause.detail) ? cause.detail : null;
+      if (cause instanceof ApiError && cause.status === 409 && detail?.error === "changed_since") {
+        current.conflict = detail.entry as FileEntry;
+      } else {
+        current.error = describeApiError(cause, "Could not save the file");
+      }
+    } finally {
+      if (editing === current) current.saving = false;
+    }
+  }
+
+  function overwrite(): void {
+    const latest = editing?.conflict?.latest;
+    if (latest === undefined) return;
+    const question =
+      `Save your text as the newest version, over version ${latest.number}? ` +
+      `Version ${latest.number} stays in History.`;
+    if (!confirm(question)) return;
+    void saveEdit(latest.id);
   }
 
   /* ---- rename ------------------------------------------------------------------ */
@@ -572,7 +705,7 @@
       <h3 class="viewer-heading" tabindex="-1" bind:this={heading}>
         {entry?.name ?? (error === null ? "Loading…" : "File")}
       </h3>
-      {#if entry !== null}
+      {#if entry !== null && editing === null}
         <button type="button" class="icon-button" aria-label="Rename" onclick={() => void startRename()}
           ><Icon name="pencil" /></button
         >
@@ -593,7 +726,12 @@
     <p class="error" role="alert">{error}</p>
   {:else if entry !== null && shown !== null}
     <p class="hint facts">{facts(shown, entry.name)}{@render line(writtenByParts(shown) ?? [])}</p>
-    <div class="actions">
+    <div class="actions" hidden={editing !== null}>
+      {#if editable}
+        <button type="button" class="secondary small" onclick={() => void startEdit()}
+          ><Icon name="pencil" /> Edit</button
+        >
+      {/if}
       <a class="secondary small download" href={fileDownloadUrl(projectId, fileId, shown.id)} download
         ><Icon name="download" />
         {viewing === null ? "Download" : `Download version ${viewing.number}`}</a
@@ -732,7 +870,51 @@
     {/if}
 
     <div class="body">
-      {#if shownReader === "text"}
+      {#if editing !== null}
+        {@const edit = editing}
+        {#if edit.conflict !== null}
+          {@const to = edit.conflict.latest}
+          <div class="banner conflict" role="alert">
+            <p>{@render line(changedSinceParts(to))}</p>
+            {#if to.reader === "text"}
+              <button
+                type="button"
+                class="secondary small"
+                onclick={() => (comparing = { from: edit.base, to })}>Show changes</button
+              >
+            {/if}
+            <button type="button" class="secondary small" disabled={edit.saving} onclick={overwrite}
+              >Overwrite</button
+            >
+          </div>
+        {/if}
+        <textarea
+          class="edit-text"
+          aria-label="Text of {entry.name}"
+          bind:this={editor}
+          bind:value={edit.value}
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          {...{ autocorrect: "off" }}
+          wrap="off"
+          readonly={edit.saving}
+        ></textarea>
+        {#if edit.error !== null}
+          <p class="error" role="alert">{edit.error}</p>
+        {/if}
+        <div class="edit-actions">
+          <button
+            type="button"
+            class="primary small"
+            disabled={edit.saving || edit.seed === null || edit.value === edit.seed}
+            onclick={() => void saveEdit(edit.base.id)}>{edit.saving ? "Saving…" : "Save"}</button
+          >
+          <button type="button" class="secondary small" disabled={edit.saving} onclick={cancelEdit}
+            >Cancel</button
+          >
+        </div>
+      {:else if shownReader === "text"}
         {#if body?.kind === "text" && body.preview.truncated}
           <p class="hint truncated">
             Showing the first {formatSize(TEXT_PREVIEW_BYTES)} of {formatSize(shown.size)}. Download
@@ -1024,6 +1206,23 @@
 
   .chat-link {
     color: var(--accent-text);
+  }
+
+  .edit-text {
+    width: 100%;
+    min-height: 24rem;
+    resize: vertical;
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+    line-height: 1.45;
+    white-space: pre;
+    overflow: auto;
+    box-sizing: border-box;
+  }
+
+  .edit-actions {
+    display: flex;
+    gap: 0.5rem;
   }
 
   .body {

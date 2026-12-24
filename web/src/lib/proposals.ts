@@ -28,6 +28,9 @@ export function turnProposals(steps: readonly StepGroup[]): Array<{ row: Message
   return out;
 }
 
+/* Under a fork's copy of a proposal, which never applies there. */
+export const COPIED_TEXT = "Copied from another chat — apply it there.";
+
 /* A well-formed proposal ref, so a malformed one never draws an Apply. */
 export function isProposal(value: unknown): value is ProposalRef {
   if (typeof value !== "object" || value === null) return false;

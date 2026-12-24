@@ -1,4 +1,4 @@
-"""An automatic answer whose stream ends in an error frame has no composer:
+"""An automatic answer whose stream ends in an error frame, or just ends, has no composer:
 it ends as a failed automatic answer by the existing path — no reply row,
 the question held ``failed:upstream_failed`` to answer by hand, the asker
 told with the failure's own sentence, and the failure charged to the run
@@ -6,6 +6,7 @@ of replies."""
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -47,12 +48,20 @@ def last_user(body: dict) -> str:
     return next(m["content"] for m in reversed(body["messages"]) if m["role"] == "user")
 
 
-async def test_an_error_frame_mid_answer_fails_the_automatic_answer(
-    automatic: App, fake_openai: RoutedFake
+@pytest.mark.parametrize(
+    ("deltas", "ending"),
+    [
+        (["half an ", ERROR_FRAME, "answer"], {}),
+        (["half an "], {"finish_reason": None, "done_frame": False}),
+    ],
+    ids=["an_error_frame", "the_stream_just_ends"],
+)
+async def test_an_answer_cut_short_fails_the_automatic_answer(
+    automatic: App, fake_openai: RoutedFake, deltas: list[Any], ending: dict[str, Any]
 ) -> None:
     app, client = automatic
     planner, researcher = await garden(app, client, "Planner", "Researcher")
-    fake_openai.route(ASKED, ["half an ", ERROR_FRAME, "answer"])
+    fake_openai.route(ASKED, deltas, **ending)
     fake_openai.route(FAILED, ["Going on."])
     await ask(client, fake_openai, planner, "#2", "Flaky?")
     await quiet(app)

@@ -7,6 +7,7 @@ waiters get the fair admission and the aged-head rule a person's do."""
 import asyncio
 
 import pytest
+from test_attachments import wait_until
 from test_sendgate import fixed_memory, fixed_upload_cap
 
 from bungalow import sendgate
@@ -65,10 +66,10 @@ async def test_a_fitting_automatic_send_waits_while_a_person_waits(
     assert order == []
     # A person's light send arriving now still goes first.
     second_person = taker(gate, order, "second person", light)
-    await asyncio.sleep(0.02)
+    await wait_until(lambda: bool(order))
     assert order == ["second person"]
     gate.release(big)  # the first reply is open: the waiting person goes
-    await asyncio.sleep(0.02)
+    await wait_until(lambda: len(order) == 3)
     assert order == ["second person", "person", "auto"]
     for task in (person, fitting_auto, second_person):
         await asyncio.wait_for(task, 5)

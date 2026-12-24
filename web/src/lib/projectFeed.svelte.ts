@@ -29,6 +29,7 @@ import {
 } from "./api";
 import { nameText, partyName, possessive } from "./mail";
 import type { MentionChat } from "./mentions";
+import { watchSilence } from "./silence";
 import { serverNow } from "./time";
 import { filesChanged } from "./uploads.svelte";
 
@@ -160,6 +161,7 @@ function projectActivity(value: unknown): ProjectActivity {
     paused: pausedChains(raw.paused),
     auto_paused: text(raw.auto_paused),
     needs_you: count(raw.needs_you),
+    key_until: text(raw.key_until),
   };
 }
 
@@ -195,10 +197,24 @@ export function normalizeSnapshot(value: Record<string, unknown>): ActivitySnaps
   return { projects, chats };
 }
 
+/* Until when an encrypted project's key stays on the server for its
+ * automatic replies, as a local time (with the day when not today); null
+ * while it doesn't. */
+export function keyHeldUntil(projectId: string): string | null {
+  const at = activity.projects[projectId]?.key_until;
+  if (typeof at !== "string") return null;
+  const when = new Date(at);
+  if (Number.isNaN(when.getTime())) return null;
+  const time = when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return when.toDateString() === new Date().toDateString()
+    ? time
+    : `${when.toLocaleDateString([], { weekday: "short" })} ${time}`;
+}
+
 /* ---- the reducer ----------------------------------------------------------- */
 
 function emptyProject(): ProjectActivity {
-  return { running: null, queued: 0, cause: null, paused: [], auto_paused: null, needs_you: 0 };
+  return { running: null, queued: 0, cause: null, paused: [], auto_paused: null, needs_you: 0, key_until: null };
 }
 
 function project(id: string): ProjectActivity {
@@ -244,7 +260,8 @@ function prune(chatKey: string | null, projectKey: string | null = null): void {
       entry.queued === 0 &&
       entry.paused.length === 0 &&
       entry.auto_paused === null &&
-      entry.needs_you === 0
+      entry.needs_you === 0 &&
+      entry.key_until === null
     ) {
       delete activity.projects[projectKey];
     }
@@ -307,6 +324,7 @@ export function applyEvent(event: FeedEvent): void {
       owner.auto_paused = text(event.auto_paused);
       owner.paused = pausedChains(event.paused);
       owner.needs_you = count(event.needs_you);
+      owner.key_until = text(event.key_until);
       prune(null, event.project);
       return;
     }
@@ -319,6 +337,9 @@ export function applyEvent(event: FeedEvent): void {
     }
     case "files":
       filesChanged(event.project);
+      return;
+    case "locked":
+      /* The shell reads the project again. */
       return;
     case "resync":
       /* The connection loop reconnects; the snapshot replaces everything. */
@@ -451,8 +472,9 @@ async function connect(): Promise<void> {
   const opened = Date.now();
   let ending: "closed" | "resync" | "refused" = "closed";
   let snapshotSeen = false;
+  const silence = watchSilence(() => mine.abort(), true);
   try {
-    for await (const event of activityStream(mine.signal)) {
+    for await (const event of activityStream(mine.signal, silence.heard)) {
       if (controller !== mine) return;
       if (event.type === "snapshot") snapshotSeen = true;
       else if (event.type !== "resync") attempt = 0;
@@ -469,6 +491,8 @@ async function connect(): Promise<void> {
     if (isProjectModeOff(cause) || (cause instanceof ApiError && [401, 403, 404].includes(cause.status))) {
       ending = "refused";
     }
+  } finally {
+    silence.stop();
   }
   if (controller !== mine) return;
   mine.abort();
@@ -478,6 +502,12 @@ async function connect(): Promise<void> {
   /* Dropped on purpose by a healthy server: the next snapshot replaces
    * what is shown in one step. */
   if (ending === "resync" && Date.now() - opened >= RESYNC_FLOOR_MS) {
+    void connect();
+    return;
+  }
+  /* Dead without a word: opened again at once, the marks kept for that one
+   * attempt. It is the next snapshot, or its silence, that changes them. */
+  if (silence.ended && snapshotSeen) {
     void connect();
     return;
   }
@@ -566,6 +596,26 @@ export function liveWaiting(
   if (!activity.ready) return row;
   const entry = activity.chats[row.id];
   return { waiting_requests: entry?.waiting_requests ?? 0, waiting_answers: entry?.waiting_answers ?? 0 };
+}
+
+/* What waits for the user in one project: every chat's questions to
+ * answer and answers waiting, live once the feed has a snapshot. Before
+ * that, `rows` (the project's chat list, when known) gives the static
+ * counts; without them, 0. */
+export function projectWaiting(
+  projectId: string,
+  rows: readonly Pick<Conversation, "id" | "waiting_requests" | "waiting_answers">[] | null = null,
+): number {
+  if (activity.ready) {
+    let total = 0;
+    for (const entry of Object.values(activity.chats)) {
+      if (entry.project === projectId) total += entry.waiting_requests + entry.waiting_answers;
+    }
+    return total;
+  }
+  let total = 0;
+  for (const row of rows ?? []) total += count(row.waiting_requests) + count(row.waiting_answers);
+  return total;
 }
 
 function forName(target: AutoFor | null, chats: readonly MentionChat[] | null): string | null {

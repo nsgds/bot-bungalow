@@ -1324,6 +1324,78 @@ async def test_waiting_counts_per_chat(db) -> None:
     }
 
 
+def page_count(seen: mail.ProjectWaiting) -> int:
+    """The project page's Chats-tab count (projectMail.waitingCount): the
+    questions, the answers not riding a request being answered, and the
+    requests being answered whose answers are all in."""
+    closing = {p.id for entry in seen.answering for p in entry.closing}
+    return (
+        len(seen.questions)
+        + len([p for p in seen.answers if p.id not in closing])
+        + len([entry for entry in seen.answering if entry.answers_now])
+    )
+
+
+async def sidebar_count(db, project: str) -> int:
+    counts = await mail.waiting_counts(db, project, "alice")
+    return sum(c["requests"] + c["answers"] for c in counts.values())
+
+
+async def test_the_sidebar_sum_equals_the_page_count(db) -> None:
+    """M19: the drilled sidebar's waiting line sums the chats' counts; it
+    says what the Chats tab says."""
+    project, (planner, researcher, critic, writer) = await chats(
+        db, "Planner", "Researcher", "Critic", "Writer"
+    )
+    await send_request(db, planner, researcher, "a question")
+    ready, _ = await send_request(db, planner, critic, "answered below")
+    first, _, planned = await take_up(db, critic, [ready.id])
+    sub, _ = await send_request(
+        db, critic, researcher, "s", turn=first, targets=planned.target_ids, landing=False
+    )
+    await land(db, critic, first, targets=planned.target_ids)
+    await answer_turn(db, researcher, [sub.id])
+    still, _ = await send_request(db, planner, writer, "left open")
+    begun, _, planned = await take_up(db, writer, [still.id])
+    await send_request(
+        db, writer, researcher, "o", turn=begun, targets=planned.target_ids, landing=False
+    )
+    await land(db, writer, begun, targets=planned.target_ids)
+    back, _ = await send_request(db, researcher, planner, "back")
+    await answer_turn(db, planner, [back.id])
+    await send_note(db, planner, researcher, "a note waits on nothing")
+    seen = await mail.project_waiting(db, project, "alice")
+    assert seen.questions and seen.answers and len(seen.answering) == 2
+    assert [entry.answers_now for entry in seen.answering] == [True, False]
+    assert await sidebar_count(db, project) == page_count(seen) == 4
+
+
+async def test_a_turn_carrying_answers_in_keeps_the_counts_equal(db) -> None:
+    """While a turn carries a request whose answers are in, the request
+    stays ``read`` and its answers go ``delivered``: the page still counts
+    it as answering, and the sum still counts it once."""
+    project, (planner, critic, researcher) = await chats(db, "Planner", "Critic", "Researcher")
+    ready, _ = await send_request(db, planner, critic, "answered below")
+    first, _, planned = await take_up(db, critic, [ready.id])
+    sub, _ = await send_request(
+        db, critic, researcher, "s", turn=first, targets=planned.target_ids, landing=False
+    )
+    await land(db, critic, first, targets=planned.target_ids)
+    await answer_turn(db, researcher, [sub.id])
+    before = await mail.project_waiting(db, project, "alice")
+    assert await sidebar_count(db, project) == page_count(before) == 1
+    carrying, _, planned = await take_up(db, critic, [ready.id])
+    assert await state(db, ready.id) == "read"
+    assert [a["state"] for a in await answers_to(db, sub.id)] == ["delivered"]
+    during = await mail.project_waiting(db, project, "alice")
+    assert await sidebar_count(db, project) == page_count(during) == 1
+    await land(db, critic, carrying, targets=planned.target_ids)
+    after = await mail.project_waiting(db, project, "alice")
+    # The answer now waits for the asker's next message.
+    assert [p.recipient_id for p in after.answers] == [planner]
+    assert await sidebar_count(db, project) == page_count(after) == 1
+
+
 async def test_what_a_reply_left_waiting_and_what_it_answered(db) -> None:
     _, (planner, researcher, critic) = await chats(db, "Planner", "Researcher", "Critic")
     asked, _ = await send_request(db, planner, researcher)

@@ -1,10 +1,14 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import {
     api,
     ApiError,
+    BACKGROUND,
+    isAlreadySent,
     isContextOverflow,
     isImagesOverBudget,
+    isOwnAnswer,
+    draftChangedTo,
     isProjectModeOff,
     isSendCancelled,
     noteProjectModeOff,
@@ -23,6 +27,7 @@
     type CompactPlan,
     type ConversationSummary,
     type DroppedAttachment,
+    type ForkedFrom,
     type FeedEvent,
     type MailParty,
     type MailPiece,
@@ -37,10 +42,12 @@
     type ToolChange,
     type ToolDefinition,
     type UndoMail,
+    type RegenerateTarget,
     type UploadResult,
     type WaitCause,
     automaticBusyOf,
   } from "./api";
+  import { frameId } from "./sse";
   import AnsweredLine from "./AnsweredLine.svelte";
   import {
     AUTO_FINISHED_BEFORE_STOP,
@@ -83,7 +90,7 @@
     type NoteTarget,
   } from "./mailNotices";
   import Markdown from "./Markdown.svelte";
-  import { messagingOf, SEND_MESSAGE, type MentionContext } from "./mentions";
+  import { mentionParts, messagingOf, SEND_MESSAGE, type MentionContext } from "./mentions";
   import MentionText from "./MentionText.svelte";
   import Reasoning from "./Reasoning.svelte";
   import {
@@ -124,6 +131,8 @@
     earlierIn,
     earlierReplyNotice,
     earlierTextOnly,
+    REGENERATED,
+    regeneratedNotice,
     hasFileReport,
     joinNotice,
     appliedKeptText,
@@ -154,7 +163,7 @@
     type TurnFile,
   } from "./turns";
   import { filesChanged } from "./uploads.svelte";
-  import { activity, holderText, markSeen, onFeedEvent, setViewing, viewing, waitCause } from "./projectFeed.svelte";
+  import { activity, holderText, markSeen, normalizeSnapshot, onFeedEvent, setViewing, viewing, waitCause } from "./projectFeed.svelte";
   import { ProposalBoard, type AppliedRef } from "./proposalBoard.svelte";
   import ProposedChanges from "./ProposedChanges.svelte";
   import { isProposal, proposalVerb, turnProposals, unappliedLine } from "./proposals";
@@ -166,6 +175,11 @@
   import Icon from "./Icon.svelte";
   import { build, plainLeftClick, type Route } from "./router";
   import SummaryDialog from "./SummaryDialog.svelte";
+  import ForkDialog from "./ForkDialog.svelte";
+  import { forkMailText, forkedFromText } from "./fork";
+  import { RETURN_SILENT_MS, watchSilence, type Silence } from "./silence";
+  import { holdsLines, keptTooLong, longerThan, mergeDrafts, parseKept, type KeptDraft } from "./keptDraft";
+  import { holdUnsent, readUnsent } from "./unsentMemory";
   import SystemPromptViewer, { systemPromptLabel } from "./SystemPromptViewer.svelte";
   import TextAttachmentViewer from "./TextAttachmentViewer.svelte";
   import {
@@ -186,7 +200,8 @@
   } from "./toggles";
 
   let {
-    id,
+    id: routeId,
+    encrypted = false,
     pendingSend,
     pendingAttachments = [],
     pendingReasoningLevel = null,
@@ -199,6 +214,8 @@
     onrefreshchats = undefined,
   }: {
     id: string;
+    /* The chat's project is encrypted; null: not known yet. */
+    encrypted?: boolean | null;
     /* First message of a just-created conversation; sent on mount. */
     pendingSend?: string;
     /* Its attachments, as ids only: the new-chat composer uploaded them
@@ -227,6 +244,21 @@
     /* Asks the shell for that list afresh (the picker opening). */
     onrefreshchats?: (() => void) | undefined;
   } = $props();
+
+  /* This page is one chat for its whole life (the shell keys it): read once,
+   * so nothing after an await can address the chat opened next. */
+  const id = untrack(() => routeId);
+  /* The first send of a new chat is this mount's too, read before any await. */
+  const first = untrack(() => ({
+    send: pendingSend,
+    attachments: pendingAttachments,
+    level: pendingReasoningLevel,
+    answer: pendingAnswer,
+  }));
+
+  /* Every read of the chat but the first follows a request the person made,
+   * or the feed: it says nothing of their still being here. */
+  const reread = (): Promise<ConversationDetail> => api.conversations.get(id, BACKGROUND);
 
   /* One call of a live tool step: plain text, the call's summary until its
    * result is stored, then the result's (a message a send stored reads as
@@ -316,6 +348,22 @@
   const UNDO_FILES_CHANGED_NOTICE =
     "One of the files this reply changed was changed again meanwhile, so nothing was undone. Press Undo again to see what it will do now.";
   const UNDO_LOCKED_NOTICE = "Undo couldn't run just now; try again.";
+  /* M20 Regenerate: what a refusal before its take-back says (the reply
+   * is still there), and the stop that came first. */
+  const REGENERATE_KEPT_NOTICE = "Stopped — the reply was kept.";
+  const REGENERATE_STALE_NOTICE =
+    "The conversation changed on another device — nothing was regenerated.";
+  const REGENERATE_FILES_CHANGED_NOTICE =
+    "One of the files this reply changed was changed again meanwhile, so nothing was regenerated. Press Regenerate again to see what it will do now.";
+  const REGENERATE_MAIL_CHANGED_NOTICE =
+    "A message this reply sent or carried changed meanwhile, so nothing was regenerated. Press Regenerate again to see what it will do now.";
+  const NOT_REGENERABLE_NOTICE = "This reply can't be regenerated: there is nothing to send again.";
+  const REGENERATE_BEHIND_SUMMARY_NOTICE = "This reply is part of the summary now, so it can't be regenerated.";
+  const REGENERATE_ATTACHMENT_GONE_NOTICE =
+    "A file this message attached has been deleted since, so it can't be sent again. Use Undo to edit the message.";
+  const REGENERATE_BUSY_NOTICE = "Regenerate refused — a reply is generating.";
+  const REGENERATE_LOCKED_NOTICE = "Regenerate couldn't run just now; try again.";
+  const REGENERATE_KEPT_ANSWER = "The chat that asked keeps the answer it already has; the new reply goes to no one.";
   const UNDO_CHECK_FAILED_NOTICE = "Undo couldn't check what it would do to the reply's files; try again.";
   const UNDO_MAIL_CHECK_FAILED_NOTICE =
     "Undo couldn't check what it would do to the messages this reply sent or carried; try again.";
@@ -390,6 +438,55 @@
   const chatWrites = $derived((chatTools ?? []).some((tool) => isWriteTool(tool.function.name)));
   /* The chat holds another chat's words: its replies propose file changes. */
   let relayedContext = $state(false);
+  /* M18: the chat this one was forked from, and where Fork from here was
+   * asked (`fromUser`: a person's message, which becomes the draft). */
+  let forkedFrom = $state<ForkedFrom | null>(null);
+  let forkAt = $state<{ id: string; fromUser: boolean } | null>(null);
+  let menuOpen = $state<string | null>(null);
+  let menuUp = $state(false);
+  const MENU_ROOM_PX = 64;
+  async function toggleMenu(event: MouseEvent, messageId: string): Promise<void> {
+    if (menuOpen === messageId) {
+      menuOpen = null;
+      return;
+    }
+    const button = event.currentTarget as HTMLElement;
+    const bottom = button.closest(".scroll")?.getBoundingClientRect().bottom ?? window.innerHeight;
+    menuUp = bottom - button.getBoundingClientRect().bottom < MENU_ROOM_PX;
+    menuOpen = messageId;
+    await tick();
+    button.parentElement?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }
+  function lastWhere(test: (m: Message) => boolean): string | null {
+    for (let i = messages.length - 1; i >= 0; i--) if (test(messages[i])) return messages[i].id;
+    return null;
+  }
+  const lastCopiedId = $derived(lastWhere((m) => m.copied === true));
+  const copiedSentMail = $derived(
+    messages.some((m) => m.copied === true && m.role === "tool" && m.tool_name === "send_message"),
+  );
+  /* Where "Continue with another model" forks: the last finished row. */
+  const lastFinishedId = $derived(
+    lastWhere((m) => (m.role === "assistant" && (m.tool_calls?.length ?? 0) === 0) || m.turn_end != null),
+  );
+
+  $effect(() => {
+    if (menuOpen === null) return;
+    const close = (event: Event): void => {
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== "Escape") return;
+        const wrap = document.activeElement?.closest(".more-wrap");
+        menuOpen = null;
+        wrap?.querySelector<HTMLElement>("button.more")?.focus();
+      } else if (!(event.target as Element)?.closest?.(".more-wrap")) menuOpen = null;
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", close);
+    };
+  });
   /* Its replies' proposed changes in flight, shared by their chips and callouts. */
   const proposals = new ProposalBoard({
     conversationId: () => id,
@@ -397,6 +494,7 @@
     onrefresh: () => void resyncMessages(),
   });
   let promptOpen = $state(false);
+  let plainText = $state(false);
   /* The id-only stub whose viewer is open (kind unknown until the
    * refetch — the viewer refuses an image itself). */
   let stubViewing = $state<string | null>(null);
@@ -493,6 +591,16 @@
    * generation ended must not touch the next one. */
   let generationSeq = 0;
   let sendError = $state<NoticeText | null>(null);
+  /* The Regenerate this send is, if it is one. */
+  let regenerating: RegenerateTarget | null = null;
+  /* This page's POST has no answer yet. */
+  let posting = false;
+  /* The connection failed under a send: whether it arrived is being asked. */
+  let sentWaiting = $state(false);
+  /* The reply's connection is down and hasn't come back at once. */
+  let connectionLost = $state(false);
+  /* This page's own send leaves the composer's draft alone. */
+  let draftKept = $state(false);
   /* The step-limit notice this admin link belongs to; shown while that
    * notice is the one in the alert slot. */
   let limitLinkFor = $state<NoticeText | null>(null);
@@ -663,7 +771,7 @@
       const fold = [...(root?.querySelectorAll<HTMLElement>("[data-fold]") ?? [])].find(
         (node) => node.dataset.fold === key,
       );
-      fold?.querySelector<HTMLElement>(".fold-toggle")?.focus();
+      fold?.querySelector<HTMLElement>(".fold-toggle")?.focus({ preventScroll: true });
     });
   }
   let live = $state<Live | null>(null);
@@ -698,7 +806,23 @@
   /* A draft PUT on its way: its text, the saved draft before it, and
    * whether it landed. A send waits for it, so it can never land after the
    * send and put the sent text back, and names what the server then holds. */
-  let draftPut: { value: string; before: string; landed: Promise<boolean> } | null = null;
+  let draftPut: { value: string; prefs: string; before: string; landed: Promise<boolean> } | null = null;
+  /* Bumped to have the autosave look again: a PUT settled, a retry is due. */
+  let draftTick = $state(0);
+  let draftRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let draftRetryMs = 0;
+  /* A save that hangs would hold up every later one. */
+  const DRAFT_PUT_LIMIT_MS = 20_000;
+  /* The texts of the last saves that got no answer: one may have landed all
+   * the same, and is then this page's own, not another device's. */
+  let unheardDrafts: string[] = [];
+  let draftMax = Infinity;
+  /* This browser holds a copy of the draft that the server doesn't. */
+  let keptHere = false;
+  /* Kept because Project Mode went off, with its files' names: for the next
+   * open, whatever the server holds of the text. */
+  let keptForOff = false;
+  let tooLongNotice = $state<string | null>(null);
   /* Bumped by each send: a PUT that settles after one no longer says what
    * the server holds. */
   let draftEpoch = 0;
@@ -719,10 +843,17 @@
    * generation and we must follow it, not roll back. */
   let sawStreamEvent = false;
 
+  let silence: Silence | null = null;
+  function heard(ping: boolean): void {
+    silence?.heard(ping);
+    connectionLost = false;
+  }
+
   let stopFeedEvents: () => void = () => {};
 
   onMount(() => {
     document.addEventListener("visibilitychange", onHidden);
+    window.addEventListener("online", saveAgain);
     document.addEventListener("keydown", onNavKey);
     setViewing(id);
     stopFeedEvents = onFeedEvent(onFeed);
@@ -731,11 +862,14 @@
 
   onDestroy(() => {
     document.removeEventListener("visibilitychange", onHidden);
+    window.removeEventListener("online", saveAgain);
+    if (draftRetryTimer !== null) clearTimeout(draftRetryTimer);
     document.removeEventListener("keydown", onNavKey);
     stopFeedEvents();
     if (viewing.chat === id) setViewing(null);
     disposed = true;
     if (copyTimer !== null) clearTimeout(copyTimer);
+    if (sendingTimer !== null) clearTimeout(sendingTimer);
     if (filesTimer !== null) clearTimeout(filesTimer);
     /* A pending debounced draft save dies with the component; the keystrokes
      * from the last second must not. A save's refusal says whether Project
@@ -748,6 +882,7 @@
     /* Detaches this viewer only — the server-side generation runs on and
      * persists regardless; stopping it is the explicit Cancel button, never
      * a disconnect. */
+    if (posting) return; // a send on its way: it lets go at its first event
     activeAbort?.abort();
     if (activeGen !== null) void activeGen.return(undefined);
   });
@@ -765,6 +900,20 @@
       calls: [],
       revealed: render,
     };
+  }
+
+  /* The frame id of the last stream event applied to `live`: a reattach after
+   * a drop names it and the view goes on from there, instead of blanking and
+   * replaying (which collapsed the page under a reader scrolled up). */
+  let lastFrameId: string | null = null;
+
+  /* Whether a reattach's first frame continues what is shown: the same
+   * generation, the index after the last one applied. */
+  function continuesFrom(after: string, next: string | null): boolean {
+    if (next === null) return false;
+    const [generation, index] = after.split(":");
+    const [nextGeneration, nextIndex] = next.split(":");
+    return generation === nextGeneration && Number(nextIndex) === Number(index) + 1;
   }
 
   function freshLive(render = true): Live {
@@ -851,7 +1000,9 @@
     compactPlan = detail.compact ?? null;
     toolsChanged = detail.tools_changed ?? null;
     relayedContext = detail.relayed_context === true;
+    forkedFrom = detail.forked_from ?? null;
     if (!detail.generating) proposals.landed();
+    if (detail.sending === true && sendId === null) awaitSending();
     applyWaiting(detail);
     generatingKind = detail.generating_kind === "compaction" ? "compaction" : "send";
     automaticHold = holdOf(detail);
@@ -873,16 +1024,27 @@
     }
   }
 
+  /* A send of this chat's, from a page left or another device, hasn't started
+   * its reply yet: asked again until it has, and then followed. */
+  let sendingTimer: ReturnType<typeof setTimeout> | null = null;
+  function awaitSending(): void {
+    if (sendingTimer !== null) return;
+    sendingTimer = setTimeout(() => {
+      sendingTimer = null;
+      if (!disposed && loaded && !generating) void followFromFeed();
+    }, 1000);
+  }
+
   /* The earlier message's text a send's pre-flight put back is in the
    * server's draft: an unchanged composer, or one whose text the draft
    * holds, takes it; any other gets it above. */
   function takeServerDraft(serverDraft: string): void {
     if (draft === lastSavedDraft || holdsLines(serverDraft, draft)) {
       draft = serverDraft;
-      lastSavedDraft = serverDraft;
     } else if (!holdsLines(draft, serverDraft)) {
       draft = `${serverDraft}\n${draft}`;
     }
+    lastSavedDraft = serverDraft;
   }
 
   /* What the rows say of how replies ended, for a page that didn't see
@@ -920,11 +1082,40 @@
     }
   }
 
+  function restoreKept(kept: KeptDraft, detail: ConversationDetail): void {
+    keptHere = true;
+    const latest = [...detail.messages].reverse().find((row) => row.role === "user" && row.origin !== "auto");
+    /* Sent after all, by a page that never heard. */
+    const sent =
+      kept.at !== undefined &&
+      latest !== undefined &&
+      latest.content.trim() === kept.text.trim() &&
+      parseTimestamp(latest.created_at).getTime() >= kept.at;
+    if (sent || keptTooLong(kept, serverNow())) {
+      forgetKept();
+      return;
+    }
+    if (kept.seen !== undefined) draft = mergeDrafts(kept.sent?.includes(draft) ? draft : kept.seen, draft, kept.text);
+    else if (!draft.includes(kept.text)) draft = draft.trim() === "" ? kept.text : `${kept.text}\n${draft}`;
+    if (kept.files.length > 0) {
+      keptNotice =
+        `Your message came back without its attachments (${kept.files.join(", ")}). ` +
+        "Attach them again from the project's files.";
+    }
+    if (draft === lastSavedDraft) forgetKept();
+  }
+
+  function retryLoad(): void {
+    loadError = null;
+    void init();
+  }
+
   async function init() {
     /* The uid-scoped defaults arrive async; fetch them in
      * parallel with the conversation. */
     const seedPromise = loadStoredToggles();
-    const unsentPromise = readScopedItem(unsentKey()).catch(() => null);
+    const unsentPromise = readUnsent(unsentKey()) ?? readScopedItem(unsentKey()).catch(() => null);
+    const plainPromise = readScopedItem(plainKey()).catch(() => null);
     let detail;
     try {
       detail = await api.conversations.get(id);
@@ -938,7 +1129,10 @@
           : "Could not load this conversation: network error.";
       return;
     }
+    /* Read alongside the conversation, so a Plain chat's first paint is plain. */
+    plainText = (await plainPromise) === "1";
     applyDetail(detail);
+    draftMax = detail.draft_max_chars ?? Infinity;
     /* Per-conversation toggle memory: composer_prefs (when ever saved) wins
      * over the uid-scoped localStorage seed. Marked saved either way so
      * merely opening a conversation never writes prefs — only a user change
@@ -947,53 +1141,46 @@
      * pick, which counts as a user change: the "saved" mark is the detail's
      * level, so the pick reaches composer_prefs with the next debounced PUT. */
     const storedLevel = detail.reasoning_level ?? null;
-    reasoningLevel = resolveLevel(reasoning, pendingReasoningLevel ?? storedLevel);
+    reasoningLevel = resolveLevel(reasoning, first.level ?? storedLevel);
     toggles = prefsToToggles(detail.composer_prefs ?? null, await seedPromise);
     lastSavedPrefs = JSON.stringify(togglesToPrefs(toggles, storedLevel));
     if (detail.reasoning_level_stale === true && storedLevel !== null) {
       staleNotice = staleLevelNotice(storedLevel);
     }
-    if (detail.draft !== null && pendingSend === undefined && pendingAttachments.length === 0) {
+    if (detail.draft !== null && first.send === undefined && first.attachments.length === 0) {
       draft = detail.draft;
       lastSavedDraft = detail.draft;
     }
-    /* Text kept while Project Mode was off goes back above the draft (the
-     * next debounced save stores it); a draft that already holds it is left.
-     * The files it had attached are named, to be attached again. */
+    /* Text a save couldn't store comes back, brought together with what the
+     * server has had since; the next save that lands forgets the copy. The
+     * files it had attached are named, to be attached again. */
     const stored = await unsentPromise;
-    if (stored !== null && pendingSend === undefined) {
-      const unsent = parseUnsent(stored);
-      if (!draft.includes(unsent.text)) draft = draft.trim() === "" ? unsent.text : `${unsent.text}\n${draft}`;
-      if (unsent.files.length > 0) {
-        keptNotice =
-          `Your message came back without its attachments (${unsent.files.join(", ")}). ` +
-          "Attach them again from the project's files.";
-      }
-      void writeScopedItem(unsentKey(), null);
-    }
+    if (stored !== null && first.send === undefined) restoreKept(parseKept(stored), detail);
     loaded = true;
     reportSeen();
     void check();
     if (detail.generating) {
       /* In flight (possibly started on another device, or an automatic
        * reply): followed from the start. */
-      if (pendingAnswer !== undefined) {
+      if (first.answer !== undefined) {
         /* Open and answer onto a chat already replying: nothing is sent; the
          * question waits here to be answered once this reply ends. */
-        const target = inbox.find((piece) => piece.id === pendingAnswer && answerable(piece));
+        const target = inbox.find((piece) => piece.id === first.answer && answerable(piece));
         cancelNotice =
           target === undefined ? REQUEST_UNAVAILABLE_NOTICE : answerLaterNotice(nameText(partyName(target.from, chats)));
       }
       await followIdle(detail);
-    } else if (startedMeanwhile && pendingSend === undefined && pendingAttachments.length === 0 && pendingAnswer === undefined) {
+    } else if (startedMeanwhile && first.send === undefined && first.attachments.length === 0 && first.answer === undefined) {
       /* A reply started here after the detail was read. */
       startedMeanwhile = false;
       await followFromFeed();
-    } else if (pendingSend !== undefined || pendingAttachments.length > 0) {
-      await sendContent(pendingSend ?? "", [], pendingAttachments);
-    } else if (pendingAnswer !== undefined) {
+    } else if (first.send !== undefined || first.attachments.length > 0) {
+      /* The server holds the text as the chat's draft; the send names it. */
+      lastSavedDraft = detail.draft ?? "";
+      await sendContent(first.send ?? "", [], first.attachments);
+    } else if (first.answer !== undefined) {
       /* Open and answer: the answer is written here, where it can be watched. */
-      const target = inbox.find((piece) => piece.id === pendingAnswer && answerable(piece));
+      const target = inbox.find((piece) => piece.id === first.answer && answerable(piece));
       if (target === undefined) cancelNotice = REQUEST_UNAVAILABLE_NOTICE;
       else await sendContent("", [], [], { carry: [target.id], keepDraft: true });
     }
@@ -1043,7 +1230,7 @@
 
   /* M8.2 Undo: the latest exchange — the last turn: the message that
    * started it and every row of its reply, tool steps included — offered
-   * only when nothing is in flight, the model is available, and the exchange
+   * only when nothing is in flight, the exchange is not a fork's copy, and it
    * sits after the compaction seam (removing a summarised message would make
    * the summary stop applying; the server refuses the same way). The request
    * names the turn's start and its last row. One level, never history
@@ -1054,12 +1241,22 @@
     if (generating || live !== null || pendingUser !== null) return null;
     const turn = lastTurn(messages);
     if (turn === null) return null;
+    /* A fork's copied turn is undone in the chat it came from. */
+    if (turn.start.copied === true) return null;
     if (summary !== null) {
       const cutoffIndex = messages.findIndex((m) => m.id === summary.upto_message_id);
       if (cutoffIndex >= turn.startIndex) return null;
     }
     return { userId: turn.start.id, replyId: turn.last.id === turn.start.id ? null : turn.last.id };
   });
+
+  /* Regenerate rides on the latest reply when Undo would, unless no one
+   * typed its message (an automatic reply). */
+  function regenerable(replyId: string): boolean {
+    const target = undoTarget;
+    if (target === null || target.replyId !== replyId) return false;
+    return messages.find((m) => m.id === target.userId)?.origin !== "auto";
+  }
 
   /* Whether the turn Undo would take changed files: its tool rows' refs. */
   function turnChangedFiles(userId: string): boolean {
@@ -1082,6 +1279,104 @@
    * after the question was worded, nothing is undone (409 files_changed).
    * `undoBusy` is set before any wait, so a second press meanwhile is
    * ignored. */
+  /* M20: the latest reply again — asked first only when Undo would ask
+   * (it changed files, or the turn sent or carried mail), then the old turn
+   * leaves the page and its message goes again as a send does. */
+  async function regenerateLast(): Promise<void> {
+    const target = undoTarget;
+    if (target === null || target.replyId === null || undoBusy || generating) return;
+    const user = messages.find((m) => m.id === target.userId);
+    if (user === undefined || user.origin === "auto") return;
+    const ask: RegenerateTarget = { user_id: target.userId, reply_id: target.replyId };
+    undoBusy = true;
+    try {
+      const withFiles = turnChangedFiles(target.userId);
+      const withMail = projectId !== null && turnHasMail(target.userId);
+      if (withFiles || withMail) {
+        let changes: Awaited<ReturnType<typeof api.conversations.fileChanges>>;
+        try {
+          changes = await api.conversations.fileChanges(id);
+        } catch (cause) {
+          if (disposed || isProjectModeOff(cause)) return;
+          sendError = withFiles ? UNDO_CHECK_FAILED_NOTICE : UNDO_MAIL_CHECK_FAILED_NOTICE;
+          return;
+        }
+        const now = undoTarget;
+        if (disposed || now === null || now.userId !== target.userId || now.replyId !== target.replyId) return;
+        const undoMail = hasUndoMail(changes.mail) ? (changes.mail ?? null) : null;
+        const keptAnswer = (changes.mail?.kept ?? []).some((piece) => piece.kind === "answer");
+        const question = [
+          "Regenerate this reply?",
+          undoFileSentences(changes.files),
+          undoMailSentences(undoMail, chats, false, knownMail(), false),
+          keptAnswer ? REGENERATE_KEPT_ANSWER : "",
+        ]
+          .filter((part) => part !== "")
+          .join(" ");
+        if (!confirm(question)) return;
+        if (typeof changes.digest === "string") ask.files = changes.digest;
+        if (typeof changes.mail_digest === "string") ask.mail = changes.mail_digest;
+      }
+    } finally {
+      undoBusy = false;
+    }
+    const start = messages.findIndex((m) => m.id === target.userId);
+    if (start < 0 || generating) return;
+    const chips = regenerateChips(user);
+    messages = messages.slice(0, start);
+    await sendContent(user.content, chips, [], { keepDraft: true, regenerate: ask });
+  }
+
+  /* The message's own uploads as chips, to come back to the composer if the
+   * re-send fails after the take-back (the server's refusal sends their
+   * full shapes instead). */
+  function regenerateChips(user: Message): UploadResult[] {
+    const all = user.attachments ?? [];
+    return all
+      .filter((item) => item.source_id === null && item.origin == null)
+      .map((item) => ({
+        ...item,
+        token_estimate: null,
+        context_length: context?.context_length ?? 0,
+        ...(item.kind === "document"
+          ? { pages: all.filter((page) => page.source_id === item.id).map((page) => ({ id: page.id, page: page.page ?? 0 })) }
+          : {}),
+      }));
+  }
+
+  /* A Regenerate refused before its take-back: nothing changed. */
+  function regenerateRefused(cause: unknown): void {
+    const code =
+      cause instanceof ApiError && typeof cause.detail === "object" && cause.detail !== null
+        ? (cause.detail as { error?: string }).error
+        : undefined;
+    const said: Record<string, [string, "cancel" | "error"]> = {
+      stale: [REGENERATE_STALE_NOTICE, "cancel"],
+      files_changed: [REGENERATE_FILES_CHANGED_NOTICE, "cancel"],
+      mail_changed: [REGENERATE_MAIL_CHANGED_NOTICE, "cancel"],
+      not_regenerable: [NOT_REGENERABLE_NOTICE, "error"],
+      behind_summary: [REGENERATE_BEHIND_SUMMARY_NOTICE, "error"],
+      attachment_gone: [REGENERATE_ATTACHMENT_GONE_NOTICE, "error"],
+      already_generating: [REGENERATE_BUSY_NOTICE, "error"],
+    };
+    const known = code !== undefined ? said[code] : undefined;
+    if (known !== undefined) {
+      if (known[1] === "cancel") cancelNotice = known[0];
+      else sendError = known[0];
+      return;
+    }
+    const busy = automaticBusyOf(cause);
+    if (busy !== null) {
+      holdFromRefusal(busy);
+      cancelNotice = busyRefusal(automaticHold?.for ?? null, chats, "undo");
+      startedMeanwhile = true;
+      return;
+    }
+    sendError = isBusy(cause) ? REGENERATE_LOCKED_NOTICE : describeSendError(cause);
+    const reason = unavailableReasonFromSendError(cause);
+    if (reason !== null) availability = { available: false, reason };
+  }
+
   async function undoLast(): Promise<void> {
     const target = undoTarget;
     if (target === null || undoBusy) return;
@@ -1593,72 +1888,225 @@
 
   /* What waits and what it weighs, from a fresh detail; never over a
    * generation begun or ended meanwhile (its own refetch says). */
-  async function refreshWaiting(): Promise<void> {
+  async function refreshWaiting(): Promise<boolean> {
     const seq = generationSeq;
     try {
-      const detail = await api.conversations.get(id);
-      if (disposed || generating || seq !== generationSeq) return;
+      const detail = await reread();
+      if (disposed || generating || seq !== generationSeq) return true;
       applyWaiting(detail);
       context = detail.context ?? null;
       compactPlan = detail.compact ?? null;
+      return true;
     } catch {
       /* the figures stay as they were until the next refetch */
+      return false;
     }
+  }
+
+  /* The feed's marks of this chat: the waiting line read again when its
+   * counts changed, then what arrived. */
+  async function caughtUp(marks: { unread: boolean; waiting_requests: number; waiting_answers: number }): Promise<void> {
+    const counts = `${marks.waiting_requests}/${marks.waiting_answers}`;
+    if (feedWaiting === null && counts === "0/0" && waitingMail.length === 0 && inbox.length === 0) {
+      feedWaiting = counts; // as the page shows it
+    }
+    if (counts !== feedWaiting) {
+      const before = feedWaiting;
+      feedWaiting = counts;
+      if (loaded && !generating && !(await refreshWaiting())) {
+        if (feedWaiting === counts) feedWaiting = before;
+        return;
+      }
+    }
+    if (marks.unread) await lookAgain();
   }
 
   /* Server-synced draft + composer prefs, one debounced ~1s PUT (M1.5: the
    * toggles ride the same request) so keystrokes never map 1:1 to requests.
-   * Save failures are silent; the next edit retries. Paused while generating:
-   * the send owns the draft column then, and a stale PUT could race — and
-   * wipe — a rollback's draft write-back; the pause ending re-runs this and
-   * saves any pending diff (e.g. a toggle flipped just before send). */
+   * A save that fails is tried again, the text kept in this browser until
+   * one lands. Paused while generating: the send owns the draft column then,
+   * and a stale PUT could race — and wipe — a rollback's draft write-back;
+   * the pause ending re-runs this and saves any pending diff (e.g. a toggle
+   * flipped just before send). One PUT at a time: each names the draft the
+   * one before it left (`seen`). */
   $effect(() => {
+    void draftTick;
     const value = draft;
-    const prefsObj = togglesToPrefs(toggles, reasoningLevel);
-    const prefs = JSON.stringify(prefsObj);
-    if (!loaded || (generating && automaticHold === null)) return;
-    if (value === lastSavedDraft && prefs === lastSavedPrefs) return;
+    const prefs = JSON.stringify(togglesToPrefs(toggles, reasoningLevel));
+    if (!loaded || (generating && automaticHold === null && !draftKept)) return;
+    if (value === lastSavedDraft && prefs === lastSavedPrefs) {
+      if (keptHere && !keptForOff) forgetKept();
+      return;
+    }
     const timer = setTimeout(() => {
       if (value === lastSavedDraft && prefs === lastSavedPrefs) return; // a flush beat the timer
-      const epoch = draftEpoch;
-      void putDraft(value, prefsObj, false, lastSavedDraft)
-        .then(() => {
-          if (epoch !== draftEpoch) return;
-          lastSavedDraft = value;
-          lastSavedPrefs = prefs;
-        })
-        .catch((cause) => keepUnsent(cause, value));
+      if (draftPut !== null) return; // looked at again once it settles
+      if (longerThan(value, draftMax)) keepTooLong(value);
+      else void putDraft(value, false, lastSavedDraft);
     }, 1000);
     return () => clearTimeout(timer);
   });
 
+  function saveAgain(): void {
+    draftTick += 1;
+  }
+
+  /* The browser drops a keepalive request whose body is over 64 KiB. */
+  const KEEPALIVE_MAX_BYTES = 60_000;
+
   /* Flush a not-yet-debounced draft save. NOT in the $effect teardown — that
    * runs on every keystroke and would defeat the debounce; only unmount and
-   * tab-hide call this. lastSaved* update optimistically so a racing
-   * debounce timer does not duplicate the PUT; the fetch itself survives
-   * unmount. True when there was nothing to save: an unchanged draft is
-   * never PUT, so it cannot overwrite one saved from another device. */
-  function flushDraft(keepalive = false): boolean {
-    if (!loaded || (generating && automaticHold === null && sendId !== null)) return false;
+   * tab-hide call this; the fetch itself survives unmount. True when there
+   * was nothing to save: an unchanged draft is never PUT, so it cannot
+   * overwrite one saved from another device. */
+  function flushDraft(hiding = false): boolean {
+    if (!loaded || (generating && automaticHold === null && sendId !== null && !draftKept)) return false;
     const value = draft;
     const prefsObj = togglesToPrefs(toggles, reasoningLevel);
     const prefs = JSON.stringify(prefsObj);
     if (value === lastSavedDraft && prefs === lastSavedPrefs) return true;
-    const before = lastSavedDraft;
-    lastSavedDraft = value;
-    lastSavedPrefs = prefs;
-    void putDraft(value, prefsObj, keepalive, before).catch((cause) => keepUnsent(cause, value));
+    if (longerThan(value, draftMax)) {
+      keepTooLong(value);
+      return false;
+    }
+    const before = draftPut;
+    if (!hiding) {
+      if (before === null) void putDraft(value, false, lastSavedDraft);
+      else if (before.value !== value || before.prefs !== prefs) {
+        void before.landed.then((ok) => putDraft(value, false, ok ? before.value : before.before));
+      }
+      return false;
+    }
+    /* The page may be gone before anything answers. Which of two PUTs on
+     * their way lands first isn't known, and `seen` as long as the draft
+     * may take the body past what the browser sends on: the last writer
+     * wins then. */
+    const bytes = (seen: string | undefined): number =>
+      new TextEncoder().encode(JSON.stringify({ draft: value, composer_prefs: prefsObj, seen })).length;
+    let seen = before === null ? lastSavedDraft : undefined;
+    if (seen !== undefined && bytes(seen) > KEEPALIVE_MAX_BYTES) seen = undefined;
+    const fits = bytes(seen) <= KEEPALIVE_MAX_BYTES;
+    if (!fits || !navigator.onLine || before !== null) void keepHere(value, lastSavedDraft);
+    void putDraft(value, fits, seen);
     return false;
   }
 
-  function putDraft(value: string, prefs: ComposerPrefs, keepalive: boolean, before: string): Promise<void> {
-    const request = saveDraft(id, value, { keepalive, prefs });
-    const entry = { value, before, landed: request.then(() => true, () => false) };
+  function putDraft(value: string, keepalive: boolean, seen: string | undefined): Promise<void> {
+    const prefsObj = togglesToPrefs(toggles, reasoningLevel);
+    const prefs = JSON.stringify(prefsObj);
+    const epoch = draftEpoch;
+    const before = lastSavedDraft;
+    const limit = new AbortController();
+    const limitTimer = setTimeout(() => limit.abort(), DRAFT_PUT_LIMIT_MS);
+    const request = saveDraft(id, value, {
+      keepalive,
+      prefs: prefsObj,
+      signal: limit.signal,
+      ...(seen === undefined ? {} : { seen }),
+    }).finally(() => clearTimeout(limitTimer));
+    const entry = { value, prefs, before, landed: request.then(() => true, () => false) };
     draftPut = entry;
-    void entry.landed.then(() => {
-      if (draftPut === entry) draftPut = null;
-    });
-    return request;
+    return request.then(
+      () => {
+        if (draftPut === entry) draftPut = null;
+        if (epoch !== draftEpoch) return;
+        lastSavedDraft = value;
+        lastSavedPrefs = prefs;
+        unheardDrafts = [];
+        draftRetryMs = 0;
+        if (draftRetryTimer !== null) clearTimeout(draftRetryTimer);
+        draftRetryTimer = null;
+        if (keptHere && draft === value) forgetKept();
+        saveAgain();
+      },
+      (cause: unknown) => {
+        if (draftPut === entry) draftPut = null;
+        draftRefused(cause, value, seen ?? before, epoch === draftEpoch);
+      },
+    );
+  }
+
+  /* `current`: no send has taken the draft over since. */
+  function draftRefused(cause: unknown, value: string, seen: string, current: boolean): void {
+    const theirs = draftChangedTo(cause);
+    if (theirs !== null) {
+      if (!current) return;
+      if (unheardDrafts.includes(theirs)) seen = theirs;
+      if (disposed) {
+        const merged = mergeDrafts(seen, theirs, value);
+        void saveDraft(id, merged, { seen: theirs }).catch(() => void keepHere(merged, theirs));
+        return;
+      }
+      draft = mergeDrafts(seen, theirs, draft);
+      lastSavedDraft = theirs;
+      saveAgain();
+      return;
+    }
+    if (isProjectModeOff(cause)) {
+      keepUnsent(cause, value);
+      return;
+    }
+    if (!current) return;
+    const status = cause instanceof ApiError ? cause.status : null;
+    if (status === null || status >= 500) unheardDrafts = [...unheardDrafts, value].slice(-5);
+    if (status === 404) forgetKept(); // the chat is gone
+    if (status === 404 || status === 423) return; // locked: its text goes with the key
+    if (status === 413) {
+      keepTooLong(value);
+      return;
+    }
+    void keepHere(value, seen);
+    if (disposed || (status !== null && status !== 429 && status < 500)) return;
+    draftRetryMs = Math.min(Math.max(draftRetryMs * 2, 2000), 60_000);
+    if (draftRetryTimer !== null) clearTimeout(draftRetryTimer);
+    draftRetryTimer = setTimeout(saveAgain, draftRetryMs);
+  }
+
+  /* Back on the tab, or told that something arrived: what another device or
+   * an automatic reply did meanwhile is read first, and only then is the
+   * chat reported seen, so nothing counts as seen that isn't shown. */
+  let looking = false;
+  let lookOnceMore = false;
+  async function lookAgain(): Promise<void> {
+    if (disposed || !loaded || document.visibilityState === "hidden") return;
+    if (generating || undoBusy) {
+      reportSeen();
+      return;
+    }
+    if (looking) {
+      lookOnceMore = true;
+      return;
+    }
+    looking = true;
+    const [epoch, seen] = [draftEpoch, lastSavedDraft];
+    try {
+      const { draft: theirs, latest } = await api.conversations.draft(id);
+      if (disposed) return;
+      if (!generating) {
+        if (epoch === draftEpoch && draftPut === null && lastSavedDraft === seen) takeNewerDraft(theirs);
+        if (latest !== undefined && latest !== (messages.at(-1)?.id ?? null)) {
+          if ((await followFromFeed()) !== "read") return; // reported there, or not read
+        }
+      }
+      reportSeen();
+    } catch {
+      /* not seen: asked again at the next return or event */
+    } finally {
+      looking = false;
+      if (lookOnceMore) {
+        lookOnceMore = false;
+        void lookAgain();
+      }
+    }
+  }
+
+  /* Another device may have gone on with the draft while this one shows it
+   * unchanged. Cleared there, on purpose or sent: what shows here stays. An
+   * edit here is brought together with theirs by its own save. */
+  function takeNewerDraft(theirs: string | null): void {
+    if (theirs === null || theirs === lastSavedDraft || draft !== lastSavedDraft) return;
+    draft = theirs;
+    lastSavedDraft = theirs;
   }
 
   /* What the server holds of this page's draft once a PUT on its way has
@@ -1691,40 +2139,90 @@
    * kept in this browser (uid-scoped) with the names of the files it had
    * attached (the chips themselves are not kept), and put back when the
    * chat opens again. */
+  function plainKey(): string {
+    return `bungalow.plain.${id}`;
+  }
+
+  /* The message at the reading line keeps its place across the switch. */
+  async function togglePlain(): Promise<void> {
+    const el = scroller;
+    let keep: { node: HTMLElement; top: number } | null = null;
+    if (el !== undefined && !atBottom) {
+      const line = el.getBoundingClientRect().top + Math.min(40, el.clientHeight / 4);
+      const node = [...el.querySelectorAll<HTMLElement>("[data-message-id]")].find(
+        (candidate) => candidate.getBoundingClientRect().bottom > line,
+      );
+      if (node !== undefined) keep = { node, top: viewTop(el, node) };
+    }
+    plainText = !plainText;
+    void writeScopedItem(plainKey(), plainText ? "1" : null);
+    await tick();
+    if (el !== undefined && keep !== null && keep.node.isConnected) {
+      el.scrollTop += viewTop(el, keep.node) - keep.top;
+      noteScroll(el);
+    }
+  }
+
   function unsentKey(): string {
     return `bungalow.unsent.${id}`;
   }
 
   function keepUnsent(cause: unknown, value: string): void {
     if (!isProjectModeOff(cause)) return;
-    const files = attachments.map((attachment) => baseName(attachment.filename));
-    if (value.trim() === "" && files.length === 0) return;
-    void writeScopedItem(unsentKey(), JSON.stringify({ text: value, files }));
+    keptForOff = true;
+    void keepHere(value, lastSavedDraft);
   }
 
-  /* `{text, files}`, or the plain text an older page kept. */
-  function parseUnsent(stored: string): { text: string; files: string[] } {
-    try {
-      const parsed = JSON.parse(stored) as { text?: unknown; files?: unknown };
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        typeof parsed.text === "string" &&
-        Array.isArray(parsed.files)
-      ) {
-        return { text: parsed.text, files: parsed.files.filter((name): name is string => typeof name === "string") };
-      }
-    } catch {
-      /* the plain form */
+  /* The draft in this browser, with the saved one it was typed on. False
+   * when that is this tab's memory alone: an encrypted project's text never
+   * reaches the browser's storage, and storage may be full or off. */
+  async function keepHere(value: string, seen: string): Promise<boolean> {
+    const files = attachments.map((attachment) => baseName(attachment.filename));
+    if (value.trim() === "" && files.length === 0) {
+      forgetKept();
+      return true;
     }
-    return { text: stored, files: [] };
+    keptHere = true;
+    const kept: KeptDraft = {
+      text: value,
+      files,
+      seen,
+      ...(unheardDrafts.length > 0 ? { sent: unheardDrafts } : {}),
+      at: serverNow(),
+      project: projectId,
+    };
+    const text = JSON.stringify(kept);
+    if (encrypted === false && (await writeScopedItem(unsentKey(), text))) return true;
+    holdUnsent(unsentKey(), projectId ?? "", text);
+    return false;
+  }
+
+  function forgetKept(): void {
+    keptHere = false;
+    keptForOff = false;
+    tooLongNotice = null;
+    holdUnsent(unsentKey(), projectId ?? "", null);
+    void writeScopedItem(unsentKey(), null);
+  }
+
+  async function keepTooLong(value: string): Promise<void> {
+    const stored = await keepHere(value, lastSavedDraft);
+    if (!keptHere) return;
+    const most = Number.isFinite(draftMax) ? ` (${draftMax.toLocaleString("en-US")} characters)` : "";
+    tooLongNotice =
+      `Too long to save as a draft${most}. ` +
+      (stored ? "It is kept in this browser only." : "It is kept only until you reload or close this page.");
   }
 
   /* Tab close / phone lock don't unmount the component; keepalive lets the
    * flush outlive the page. */
   function onHidden(): void {
     if (document.visibilityState === "hidden") flushDraft(true);
-    else if (loaded) reportSeen();
+    else if (loaded) {
+      saveAgain();
+      void lookAgain();
+      if (generating) setTimeout(() => silence?.endIfSilent(RETURN_SILENT_MS), 1500);
+    }
   }
 
   /* The composer's Send; with a strip up, the message answers its question. */
@@ -1745,18 +2243,24 @@
     content: string,
     attached: UploadResult[] = [],
     stubIds: string[] = [],
-    options: { carry?: string[]; note?: NoteTarget; keepDraft?: boolean } = {},
+    options: { carry?: string[]; note?: NoteTarget; keepDraft?: boolean; regenerate?: RegenerateTarget } = {},
   ) {
     content = content.trim();
     const note = options.note ?? null;
+    const regenerate = options.regenerate ?? null;
     const carry = note !== null ? [note.id] : (options.carry ?? []);
     const attachmentIds = [...attached.map((item) => item.id), ...stubIds];
     if (
-      (content === "" && attachmentIds.length === 0 && waitingMail.length === 0 && carry.length === 0) ||
+      (regenerate === null &&
+        content === "" &&
+        attachmentIds.length === 0 &&
+        waitingMail.length === 0 &&
+        carry.length === 0) ||
       generating
     ) {
       return;
     }
+    regenerating = regenerate;
     /* Snapshot the bound composer state: what THIS send used, whatever the
      * composer does afterwards. `stream` is presentation-only since M1.5 but
      * still travels in the body — it is the snapshot on the message rows.
@@ -1767,23 +2271,28 @@
       stream: toggles.stream,
     };
     lastSendSnapshot = snapshot;
+    /* Answer and Send now take nothing from the composer: its draft goes on
+     * being saved while the reply runs, and the server leaves it alone. */
+    draftKept = options.keepDraft === true && regenerate === null;
     const savedBefore = lastSavedDraft;
-    const putBefore = draftPut;
-    draftPut = null;
-    draftEpoch += 1;
+    const putBefore = draftKept ? null : draftPut;
     if (!options.keepDraft) draft = "";
-    /* The send clears the server-side draft itself; without this the unmount
-     * flush would PUT a stale "" that can race — and wipe — the rollback's
-     * draft write-back. A draft kept in the composer is saved again once
-     * the reply ends. */
-    lastSavedDraft = "";
+    if (!draftKept) {
+      draftPut = null;
+      draftEpoch += 1;
+      /* The send clears the server-side draft itself; without this the unmount
+       * flush would PUT a stale "" that can race — and wipe — the rollback's
+       * draft write-back. A Regenerate's composer text is saved again once
+       * the reply ends. */
+      lastSavedDraft = "";
+    }
     const sent = [...attached];
     attachments = attachments.filter((item) => !sent.some((s) => s.id === item.id));
     pendingShown = sent;
     pendingStubs = [...stubIds];
     const carried = carry.flatMap((mailId) => carriedFor(mailId));
-    pendingMail = byArrival([...carried, ...waitingMail]);
-    ridingMail = [...waitingMail];
+    pendingMail = regenerate !== null ? [] : byArrival([...carried, ...waitingMail]);
+    ridingMail = regenerate !== null ? [] : [...waitingMail];
     carryNames = carry.flatMap((mailId) => askerName(mailId));
     carryOut = carry;
     /* A send from under the strip answers its question; Answer and Send now
@@ -1802,12 +2311,16 @@
     generatingKind = "send";
     generating = true;
     sendId = newSendId();
+    lastFrameId = null;
     let draftSeen = savedBefore;
     if (putBefore !== null) {
       const waited = await draftSeenBy(putBefore);
       if (waited === LATE) lateDraftPut(putBefore);
       draftSeen = waited === LATE ? putBefore.before : waited;
     }
+    /* Its take-back and its send leave what the server holds as it was. */
+    if (regenerate !== null) lastSavedDraft = draftSeen;
+    posting = true;
     try {
       if (snapshot.stream) {
         live = freshLive(true);
@@ -1825,9 +2338,11 @@
                 attachment_ids: attachmentIds,
                 carry,
                 ...(sendId !== null ? { send_id: sendId } : {}),
-                draft_seen: draftSeen,
+                ...(draftKept ? { keep_draft: true } : { draft_seen: draftSeen }),
+                ...(regenerating !== null ? { regenerate: regenerating } : {}),
               },
               controller.signal,
+              heard,
             ),
             content,
           );
@@ -1845,7 +2360,41 @@
       } else {
         await sendBuffered(content, attachmentIds, snapshot, carry, draftSeen);
       }
-    } catch (cause) {
+    } catch (failure) {
+      posting = false;
+      let cause = failure;
+      if (disposed) {
+        await keepOrphan(cause, content, regenerate !== null);
+        return;
+      }
+      if (saysNothing(cause)) {
+        const state = await askAfter(sendId);
+        if (state !== "back") {
+          /* It is there, or was: followed to its end, whatever that is. */
+          if (state === "running") sentWaiting = false;
+          await watchLive(content, snapshot.stream);
+          return;
+        }
+        if (disposed) {
+          await keepOrphan(cause, content, regenerate !== null);
+          return;
+        }
+        if (regenerate !== null || (await draftHolds(content))) {
+          await refreshAfterMiss();
+          sendError = describeSendError(cause);
+          return;
+        }
+        if (isAlreadySent(cause)) cause = new TypeError("network error");
+      }
+      if (regenerate !== null && earlierOf(cause) === null) {
+        /* Refused before its take-back: the reply is still there. */
+        pendingUser = null;
+        live = null;
+        dropPendingAttachments();
+        await resyncMessages();
+        regenerateRefused(cause);
+        return;
+      }
       /* Pre-stream and buffered-send failures: nothing (or nothing lasting)
        * persisted server-side; the draft returns to the composer (in front of
        * anything typed meanwhile). */
@@ -1854,6 +2403,7 @@
       removalHadFocus = false;
       pendingUser = null;
       live = null;
+      if (!draftKept) lastSavedDraft = draftSeen;
       /* A buffered refusal whose rollback couldn't take the reply's file
        * changes back: the message is still stored, attachments and all. */
       const pending = filesPendingOf(cause);
@@ -1979,6 +2529,8 @@
         void check();
       }
     } finally {
+      posting = false;
+      regenerating = null;
       generationEnded();
       carryOut = [];
       carryNames = [];
@@ -1995,6 +2547,75 @@
         void refreshWaiting();
       }
       followLater();
+    }
+  }
+
+  /* A failure that says nothing of the send: no answer, a proxy's own error,
+   * or the browser's repeat of a POST that did arrive. */
+  function saysNothing(cause: unknown): boolean {
+    if (!(cause instanceof ApiError)) return true;
+    if (isAlreadySent(cause)) return true;
+    return [502, 503, 504].includes(cause.status) && !isOwnAnswer(cause);
+  }
+
+  /* The page was left while its send was on the way, and it came to nothing:
+   * the message goes to the chat's draft, once it is known not to be in the
+   * chat. A Regenerate's is in the draft already. */
+  async function keepOrphan(cause: unknown, content: string, regenerated: boolean): Promise<void> {
+    if (content === "" || regenerated) return;
+    if (isProjectModeOff(cause)) {
+      restoreAttachments();
+      keepUnsent(cause, draft.trim() === "" ? content : `${content}\n${draft}`);
+      return;
+    }
+    if (saysNothing(cause) && (await askAfter(sendId)) !== "back") return;
+    try {
+      const { draft: stored, composer_prefs } = await reread();
+      if (stored !== null && holdsLines(stored, content)) return;
+      const merged = stored === null || stored.trim() === "" ? content : `${content}\n${stored}`;
+      try {
+        await saveDraft(id, merged, { seen: stored ?? "", ...(composer_prefs != null ? { prefs: composer_prefs } : {}) });
+      } catch (refusal) {
+        if (!(refusal instanceof ApiError && [404, 423].includes(refusal.status))) await keepHere(merged, stored ?? "");
+      }
+    } catch {
+      /* the chat is gone, or can't be read: there is nowhere to put it */
+    }
+  }
+
+  /* What became of it, asked until the server answers: `back` (nothing of it
+   * is in the chat), else it is running or has landed. Rows this page didn't
+   * hold decide when the server no longer knows (it restarted): never the
+   * text, which may have been sent before. */
+  async function askAfter(asked: string | null): Promise<"running" | "landed" | "back"> {
+    const known = new Set(messages.map((row) => row.id));
+    for (let pause = 1000; ; pause = Math.min(pause * 2, 15_000)) {
+      try {
+        const state = asked === null ? "unknown" : await api.conversations.sendState(id, asked);
+        sentWaiting = false;
+        if (state !== "unknown") return state;
+        const rows = (await reread()).messages;
+        return rows.some((row) => row.role === "user" && row.origin !== "auto" && !known.has(row.id)) ? "landed" : "back";
+      } catch (cause) {
+        /* Gone, or Project Mode off: nothing of it can be there. Any other
+         * refusal (signed out, locked, busy) says nothing of the send. */
+        if (cause instanceof ApiError && [403, 404].includes(cause.status)) {
+          sentWaiting = false;
+          return "back";
+        }
+      }
+      sentWaiting = true;
+      await sleep(pause);
+    }
+  }
+
+  /* The server put the message back in its draft already. */
+  async function draftHolds(content: string): Promise<boolean> {
+    try {
+      const stored = (await reread()).draft;
+      return content !== "" && stored !== null && holdsLines(stored, content);
+    } catch {
+      return false;
     }
   }
 
@@ -2028,10 +2649,11 @@
     const follower = (async () => {
       for (let attempt = 0; !disposed && !stopFollower; attempt++) {
         try {
-          live = freshLive(false); // reattach replays from the start — reset, don't double
+          const after = live !== null ? lastFrameId : null;
+          if (after === null) live = freshLive(false);
           const controller = new AbortController();
           activeAbort = controller;
-          const outcome = await consume(reattachStream(id, controller.signal), content, false);
+          const outcome = await consume(reattachStream(id, controller.signal, after, heard), content, false, after, true);
           followerSawEvent ||= sawStreamEvent;
           if (outcome !== "closed") {
             streamOutcome = outcome;
@@ -2057,7 +2679,8 @@
         attachment_ids: attachmentIds,
         carry,
         ...(sendId !== null ? { send_id: sendId } : {}),
-        draft_seen: draftSeen,
+        ...(draftKept ? { keep_draft: true } : { draft_seen: draftSeen }),
+        ...(regenerating !== null ? { regenerate: regenerating } : {}),
       });
     } catch (cause) {
       failure = cause;
@@ -2068,7 +2691,7 @@
     wake();
     activeAbort?.abort();
     await follower;
-    if (disposed && !isProjectModeOff(failure)) return;
+    if (disposed && failure === null) return;
     if (streamOutcome !== null) return; // the follower already settled the UI
     const landing = landingState();
     live = null;
@@ -2083,6 +2706,7 @@
       removalHadFocus = landing.focusInLive;
       throw failure;
     }
+    if (!draftKept && regenerating === null && keptHere) forgetKept();
     const settled = result as SendResult | SendCancelled;
     if (isSendCancelled(settled)) {
       /* The buffered twin of the cancelled event. */
@@ -2402,7 +3026,7 @@
    * from the detail so the indicator and timer describe IT. */
   async function anchorToInFlight(): Promise<void> {
     try {
-      const detail = await api.conversations.get(id);
+      const detail = await reread();
       applyDetail(detail);
       anchorSince(detail);
     } catch {
@@ -2439,6 +3063,9 @@
     automaticHold = null;
     generationId = null;
     sendId = null;
+    draftKept = false;
+    connectionLost = false;
+    sentWaiting = false;
     startRowAsked = false;
     generationSeq += 1;
   }
@@ -2451,7 +3078,7 @@
     const seq = generationSeq;
     let detail: ConversationDetail;
     try {
-      detail = await api.conversations.get(id);
+      detail = await reread();
     } catch {
       return;
     }
@@ -2515,13 +3142,7 @@
         void followFromFeed();
       }
     } else if (event.type === "chat" && event.chat === id) {
-      /* The server counts it unseen (something arrived): it is being seen. */
-      if (event.unread) reportSeen();
-      const counts = `${event.waiting_requests}/${event.waiting_answers}`;
-      if (counts !== feedWaiting) {
-        feedWaiting = counts;
-        if (loaded && !generating) void refreshWaiting();
-      }
+      void caughtUp(event);
     } else if (event.type === "files" && projectId !== null && event.project === projectId) {
       filesStale = true;
       resyncFilesSoon();
@@ -2530,6 +3151,12 @@
       if (activity.chats[id]?.busy != null) {
         if (loaded && !generating && !undoBusy) void followFromFeed();
         else startedMeanwhile = true;
+      } else if (loaded) {
+        /* A chat with nothing to say isn't in it. */
+        const marks = normalizeSnapshot({ ...event }).chats[id];
+        if (marks !== undefined || feedWaiting !== null) {
+          void caughtUp(marks ?? { unread: false, waiting_requests: 0, waiting_answers: 0 });
+        }
       }
     }
   }
@@ -2558,30 +3185,32 @@
 
   /* Read the detail: still running → follow it; already ended → what it
    * left is shown, as a refetch would. */
-  async function followFromFeed(): Promise<void> {
-    if (followingFeed || disposed || !loaded || generating) return;
+  async function followFromFeed(): Promise<"unread" | "read" | "reported"> {
+    if (followingFeed || disposed || !loaded || generating) return "unread";
     followingFeed = true;
     const knownIds = new Set(messages.map((row) => row.id));
     let detail: ConversationDetail;
     try {
-      detail = await api.conversations.get(id);
+      detail = await reread();
     } catch {
-      return;
+      return "unread";
     } finally {
       followingFeed = false;
     }
-    if (disposed || generating) return;
+    if (disposed || generating) return "read";
     applyDetail(detail);
     carryReasoningOpen(detail.messages);
     if (detail.generating) {
       await followIdle(detail);
-      return;
+      return "read";
     }
-    if (detail.messages.some((row) => !knownIds.has(row.id))) {
+    const arrived = detail.messages.some((row) => !knownIds.has(row.id));
+    if (arrived) {
       reportSeen();
       onupdated();
     }
     followLater();
+    return arrived ? "reported" : "read";
   }
 
   /* The open, visible chat was seen (on open, after each landing here,
@@ -2619,13 +3248,25 @@
     gen: AsyncGenerator<StreamEvent, void, void>,
     sentContent: string | null,
     renderContent = true,
+    resumeAfter: string | null = null,
+    attaching = false,
   ): Promise<Outcome> {
     activeGen = gen;
     sawStreamEvent = false;
+    const watched = watchSilence(() => activeAbort?.abort(), attaching);
+    silence = watched;
     try {
       for await (const event of gen) {
+        /* A resumed reattach that starts over after all (another generation,
+         * or one the server could not resume) rebuilds the view from its
+         * first frame — never earlier, so a drop never shows a blank. */
+        if (!sawStreamEvent && resumeAfter !== null && live !== null && !continuesFrom(resumeAfter, frameId(event))) {
+          live = freshLive(renderContent);
+        }
         sawStreamEvent = true;
         registered = true;
+        if (posting && !draftKept && regenerating === null && keptHere) forgetKept();
+        posting = false;
         if (disposed) return "closed";
         if (
           automaticHold !== null &&
@@ -2651,7 +3292,9 @@
             if (renderContent) step.reasoningShown = true;
           }
         } else if (event.type === "notice") {
-          if (event.code === "earlier_reply_undone") {
+          if (event.code === REGENERATED) {
+            showEarlier(event);
+          } else if (event.code === "earlier_reply_undone") {
             /* The send took back the chat's earlier, unfinished reply first:
              * on this page's own send, the last turn drawn. */
             showEarlier(event);
@@ -2745,17 +3388,21 @@
           await handleErrorEvent(event, sentContent);
           return "error";
         }
-        /* Anything else is no terminal: only the four above end a stream. */
+        /* Anything else is no terminal: only the four above end a stream.
+         * Advanced once applied, so a reattach re-sends what wasn't. */
+        lastFrameId = frameId(event) ?? lastFrameId;
       }
       return "closed";
     } catch (cause) {
       /* Unmount teardown aborts the fetch; the resulting AbortError is not a
        * transport drop and must not trigger rollback or reattach handling.
        * Project Mode off unmounts the page as it refuses the send: that
-       * refusal goes on, so the message is kept. */
-      if (disposed && !isProjectModeOff(cause)) return "closed";
+       * refusal goes on, so the message is kept, and so does the failure of
+       * a send the page left on its way (nothing aborted it). */
+      if (disposed && !posting && !isProjectModeOff(cause)) return "closed";
       throw cause;
     } finally {
+      watched.stop();
       activeGen = null;
       activeAbort?.abort();
       activeAbort = null;
@@ -2766,34 +3413,51 @@
   /* Follow an in-flight generation via GET .../stream, reattaching after
    * drops, until it ends. 404 = nothing generating anymore: refetch instead. */
   async function watchLive(sentContent: string | null, renderContent = true): Promise<void> {
+    let failed = 0;
     while (!disposed) {
-      live = freshLive(renderContent);
+      /* What is shown stays up while reconnecting: resumed after its last
+       * frame, or rebuilt only once the replay's first frame arrives. */
+      const after = live !== null ? lastFrameId : null;
+      if (after === null) live = freshLive(renderContent);
       let outcome: Outcome;
       try {
         const controller = new AbortController();
         activeAbort = controller;
-        outcome = await consume(reattachStream(id, controller.signal), sentContent, renderContent);
+        outcome = await consume(
+          reattachStream(id, controller.signal, after, heard),
+          sentContent,
+          renderContent,
+          after,
+          true,
+        );
       } catch (cause) {
-        live = null;
         if (disposed) return;
         if (cause instanceof ApiError) {
           /* 404: it finished between requests. Anything else the server said:
-           * refetching settles the true state either way. */
-          await refreshAfterMiss();
-          return;
+           * refetching settles the true state either way. A failed refetch
+           * keeps the reply up and tries again. */
+          if (await refreshAfterMiss()) return;
+          connectionLost = ++failed > 1;
+          await sleep(2500);
+          continue;
         }
+        if (silence?.ended) {
+          silence = null;
+          continue; // closed here, for its silence: a new one at once
+        }
+        connectionLost = ++failed > 1;
         await sleep(2500);
         continue;
       }
       if (outcome !== "closed") return;
-      live = null;
+      failed = 0;
       await sleep(1000);
     }
   }
 
   /* The generation ended while we were not attached (reattach 404'd): the
    * outcome — persisted message or rolled-back draft — is in the DB. */
-  async function refreshAfterMiss(): Promise<void> {
+  async function refreshAfterMiss(): Promise<boolean> {
     /* Captured before applyDetail: an idle detail resets the kind, and the
      * outcome is judged by what landed — a draft is no evidence (a
      * compaction writes none, an attachment-only rollback leaves none). */
@@ -2802,7 +3466,7 @@
     const knownIds = new Set(messages.map((row) => row.id));
     const priorSummary = summary?.created_at ?? null;
     try {
-      const detail = await api.conversations.get(id);
+      const detail = await reread();
       applyDetail(detail);
       carryReasoningOpen(detail.messages);
       /* A reply lands as a new last row other than a user row: its answer,
@@ -2815,6 +3479,10 @@
       if (detail.draft !== null && draft.trim() === "") {
         draft = detail.draft;
         lastSavedDraft = detail.draft;
+      } else if (detail.draft !== null && !landed && !draftKept) {
+        /* The message came back while this page was away, under text typed
+         * since: both are kept, or the next save would write over it. */
+        takeServerDraft(detail.draft);
       }
       if (stopRequested || stopUncertain || stopRefused) {
         cancelNotice =
@@ -2837,8 +3505,9 @@
       pendingUser = null;
       live = null;
       onupdated();
+      return true;
     } catch {
-      /* leave current state; the user can reload */
+      return false;
     }
   }
 
@@ -2849,7 +3518,7 @@
    * Hand-patching pendingUser/live alone left that row as a phantom. */
   async function resyncMessages(): Promise<void> {
     try {
-      const detail = await api.conversations.get(id);
+      const detail = await reread();
       applyDetail(detail);
     } catch {
       /* Refetch failed (network blip): stale rows can linger until a reload
@@ -2880,15 +3549,27 @@
     sentContent: string | null,
     end: {
       steps?: number;
+      attachments?: UploadResult[];
       dropped_attachments?: DroppedAttachment[];
       files?: RevertReport;
       files_pending?: boolean;
       notices?: Notice[];
       reason?: string;
       outcome?: string;
+      kept?: boolean;
     } = {},
     hadFocus = liveHasFocus(),
   ): Promise<void> {
+    if (end.kept === true) {
+      /* A Regenerate stopped before its take-back: nothing changed. */
+      pendingUser = null;
+      live = null;
+      dropPendingAttachments();
+      cancelNotice = REGENERATE_KEPT_NOTICE;
+      await resyncMessages();
+      onupdated();
+      return;
+    }
     /* An automatic reply has no message of the user's to give back. */
     const auto = automaticHold !== null ? autoParties() : null;
     pendingUser = null;
@@ -2901,9 +3582,10 @@
     const pending = end.files_pending === true;
     const value = auto !== null ? "" : (sentContent ?? refill ?? "");
     /* Waiting notes alone, nothing typed or attached: nothing goes back. */
-    const returns = value !== "" || pendingShown.length > 0 || pendingStubs.length > 0;
+    const returns =
+      value !== "" || pendingShown.length > 0 || pendingStubs.length > 0 || (end.attachments ?? []).length > 0;
     if (pending) dropPendingAttachments();
-    else restoreAttachments(dropped);
+    else restoreAttachments(dropped, end.attachments);
     if (!pending && auto === null) mergeReturned(value, refill, sentContent === null);
     focusComposer(hadFocus);
     /* An automatic reply's words go by why it was cancelled, else by what
@@ -2941,7 +3623,7 @@
     }
     const notices = [...(live?.notices ?? []), ...turnNoticeTexts(event.notices, live?.noticeCodes)];
     try {
-      const detail = await api.conversations.get(id);
+      const detail = await reread();
       const landing = landingState();
       applyDetail(detail);
       carryReasoningOpen(detail.messages);
@@ -3022,10 +3704,12 @@
        * treatment as the pre-stream 404 in sendContent. */
       dropPendingAttachments();
     } else {
-      restoreAttachments(dropped);
+      restoreAttachments(dropped, event.attachments);
     }
     if (automaticHold === null && !pending) {
-      mergeReturned(sentContent ?? event.draft ?? "", event.draft ?? null, sentContent === null);
+      /* Not stored: the text is this page's alone, to be saved or kept here. */
+      const stored = event.draft_unsaved === true ? null : (event.draft ?? null);
+      mergeReturned(sentContent ?? event.draft ?? "", stored, sentContent === null);
     }
     focusComposer(hadFocus);
     noteFiles(event.files);
@@ -3107,20 +3791,9 @@
       lastSavedDraft = serverDraft;
       return;
     }
+    if (serverDraft !== null) lastSavedDraft = serverDraft;
     if (value === "" || holdsLines(draft, value)) return;
     draft = draft.trim() === "" ? value : `${value}\n${draft}`;
-  }
-
-  /* Whether `text` holds `part` as whole lines, so a short message ("go")
-   * is never taken as held by a line that merely begins with it. */
-  function holdsLines(text: string, part: string): boolean {
-    const wanted = part.trim().split("\n").map((line) => line.trim());
-    if (wanted.join("") === "") return true;
-    const lines = text.split("\n").map((line) => line.trim());
-    for (let at = 0; at + wanted.length <= lines.length; at++) {
-      if (wanted.every((line, offset) => lines[at + offset] === line)) return true;
-    }
-    return false;
   }
 
   /* A rolled-back send (cancelled, error, pre-stream failure) returns its
@@ -3131,7 +3804,16 @@
    * `carriedStubs`, shown beside the composer and sent with the next
    * message. The one exception — a refusal naming a dead id — drops instead
    * (see sendContent / handleErrorEvent). */
-  function restoreAttachments(dropped: readonly DroppedAttachment[] = []): void {
+  function restoreAttachments(dropped: readonly DroppedAttachment[] = [], returned: readonly UploadResult[] = []): void {
+    /* From the terminal, for a page that didn't send them (reloaded since). */
+    const missing = returned.filter(
+      (item) =>
+        !attachments.some((kept) => kept.id === item.id) &&
+        !pendingShown.some((shown) => shown.id === item.id) &&
+        !dropped.some((gone) => gone.id === item.id),
+    );
+    pendingStubs = pendingStubs.filter((stubId) => !missing.some((item) => item.id === stubId));
+    if (missing.length > 0) attachments = [...missing, ...attachments];
     const gone = (itemId: string) => dropped.some((item) => item.id === itemId);
     const back = pendingShown.filter(
       (item) => !attachments.some((kept) => kept.id === item.id) && !gone(item.id),
@@ -3185,6 +3867,16 @@
    * notice, naming the chips that went with the files it deleted (those
    * are returned); the file views catch up. */
   function showEarlier(notice: Notice): DroppedAttachment[] {
+    if (notice.code === REGENERATED) {
+      const report = notice.files as RevertReport | [] | undefined;
+      const said = regeneratedNotice(report);
+      if (said === null) return [];
+      const files = report as RevertReport;
+      const chips = dropRevertedChips(files);
+      earlierNotice = withDropped(noticeOf(said), chips);
+      noteFiles(files);
+      return chips;
+    }
     if (earlierTextOnly(notice.files)) {
       earlierNotice = noticeOf(earlierReplyNotice(notice.files));
       earlierTextBack = true;
@@ -3243,6 +3935,16 @@
     onnavigate(fileRoute(fileId));
   }
 
+  function newChatRoute(): Route {
+    return projectId !== null ? { kind: "project-new", id: projectId } : { kind: "new" };
+  }
+
+  function openNewChat(event: MouseEvent): void {
+    if (onnavigate === undefined || !plainLeftClick(event)) return;
+    event.preventDefault();
+    onnavigate(newChatRoute());
+  }
+
   function openAdmin(event: MouseEvent): void {
     if (onnavigate === undefined || !plainLeftClick(event)) return;
     event.preventDefault();
@@ -3281,6 +3983,13 @@
     return item.kind === "fold" ? item.turn.rows.find((row) => row.id === item.ids[0]) : item.message;
   }
 
+  /* The bubble of a message still sending: it gets the separator its stored
+   * row will get, so the landing adds none (a 15 px shift above the reply). */
+  function pendingStartsNewDay(): boolean {
+    const last = items.length === 0 ? undefined : firstRow(items[items.length - 1]);
+    return last === undefined || !isSameLocalDay(last.created_at, new Date(serverNow()).toISOString());
+  }
+
   function startsNewDay(itemIndex: number): boolean {
     const row = firstRow(items[itemIndex]);
     const before = itemIndex === 0 ? undefined : firstRow(items[itemIndex - 1]);
@@ -3298,10 +4007,24 @@
     lastPointerTouch = event.pointerType === "touch" || event.pointerType === "pen";
   }
 
+  /* A mention in the user's formatted text: only the user path keeps
+   * data-chat-id, and only inside a user bubble is it honoured. */
+  function followMention(event: MouseEvent, target: Element): boolean {
+    if (onnavigate === undefined || !plainLeftClick(event)) return false;
+    const link = target.closest<HTMLAnchorElement>(".user-md a.mention[data-chat-id]");
+    if (link === null || link.closest(".user-msg") === null) return false;
+    const chatId = link.dataset.chatId ?? "";
+    if (!(chats ?? []).some((chat) => chat.id === chatId)) return false;
+    event.preventDefault();
+    onnavigate({ kind: "chat", id: chatId });
+    return true;
+  }
+
   function onTranscriptClick(event: MouseEvent): void {
-    if (!lastPointerTouch) return;
     const target = event.target as Element | null;
     if (target === null) return;
+    if (followMention(event, target)) return;
+    if (!lastPointerTouch) return;
     if (target.closest("a, button, input, select, textarea, summary") !== null) return;
     const bubble = target.closest<HTMLElement>("[data-message-id]");
     if (bubble === null) return;
@@ -3311,9 +4034,10 @@
   }
 
   /* Whole-message copy: the RAW markdown as stored, not the rendered
-   * text — pasting it elsewhere keeps the formatting. */
+   * text — pasting it elsewhere keeps the formatting. A user message's
+   * mention tokens copy as the names shown. */
   async function copyMessage(message: Message): Promise<void> {
-    const outcome = await copyText(message.content);
+    const outcome = await copyText(message.role === "user" ? userCopyText(message.content) : message.content);
     if (disposed) return;
     copyStatus = { id: message.id, outcome };
     if (copyTimer !== null) clearTimeout(copyTimer);
@@ -3321,6 +4045,25 @@
       copyStatus = null;
       copyTimer = null;
     }, COPIED_MS);
+  }
+
+  /* Formatted only when the user typed it: origin "user" (or null, rows
+   * from before origins), never an automatic row or any later origin. */
+  function typedByUser(message: Message): boolean {
+    return message.origin == null || message.origin === "user";
+  }
+
+  /* The chat list only where it is read, so a list change re-renders only
+   * the bubbles holding a mention. */
+  function mentionList(content: string): typeof chats {
+    return projectId !== null && content.includes("@[#") ? chats : null;
+  }
+
+  function userCopyText(content: string): string {
+    if (projectId === null) return content;
+    return mentionParts(content, chats)
+      .map((part) => (part.kind === "text" ? part.text : `@${part.title}${part.clash ? ` #${part.number}` : ""}`))
+      .join("");
   }
 
   function copyLabel(id: string): string {
@@ -3332,7 +4075,9 @@
   /* Pinned-bottom follow, the M8.1 model. "Pinned" changes only on the
    * READER's gestures: an upward wheel or touch move detaches at once
    * (whatever the distance — on a phone a small gesture used to lose to
-   * the next chunk, which pulled the view back within the 48 px band), and
+   * the next chunk, which pulled the view back within the 48 px band), a
+   * downward wheel or touch move already within PIN_PX re-attaches (a
+   * reader left at the bottom by a clamp has no scroll left to make), and
    * a scroll that lands within PIN_PX of the bottom re-attaches — but only
    * when the content's height did not change in the same event, so a
    * clamp caused by content shrinking (the live reply's node leaving at
@@ -3344,6 +4089,201 @@
   let lastScrollHeight = 0;
   let lastClientHeight = 0;
   let touchY: number | null = null;
+  let gestures = 0;
+
+  /* The live reply leaving: a reader scrolled up keeps their place. The
+   * swap to the stored row can lay out a moment with neither in place, and
+   * the browser's clamp plus scroll anchoring then leaves the reader at the
+   * bottom (seen on Android Chrome). Captured before the DOM changes, put
+   * back after it, and checked again a frame later unless the reader has
+   * gestured since. The stored turn can lay out taller above the reader
+   * (a tool turn's fold), so the place is the text being read, not a
+   * scroll offset. */
+  $effect.pre(() => {
+    if (live !== null) return;
+    untrack(holdReading);
+  });
+
+  function holdReading(): void {
+    const el = scroller;
+    const turn = liveTurn;
+    if (!el || !turn?.isConnected || atBottom) return;
+    const hold = { top: el.scrollTop, turnTop: turn.offsetTop, gestures, users: userRows(el).length, anchor: readingAnchor(el, turn) };
+    void tick().then(() => {
+      const place = readingPlace(hold);
+      if (place === null) return;
+      restoreReading(place.target);
+      requestAnimationFrame(() => {
+        if (gestures !== hold.gestures) return;
+        const node = place.node?.isConnected && place.node.getClientRects().length > 0 ? place.node : null;
+        const top = node && hold.anchor ? anchorTop(el, node, hold.anchor) : null;
+        restoreReading(top !== null && hold.anchor ? el.scrollTop + top - hold.anchor.top : place.target);
+      });
+    });
+  }
+
+  function userRows(el: HTMLElement): NodeListOf<HTMLElement> {
+    return el.querySelectorAll<HTMLElement>(".column > .user-msg");
+  }
+
+  /* Only a landed reply has a place to keep: on a Stop, an error or a
+   * rollback the message went back to the composer (one user row fewer)
+   * and the browser's clamp stands. The anchor block goes back to where it
+   * was on screen; without one, the old position, shifted by the turn's
+   * start for a reader inside the turn (an implausible shift is dropped). */
+  function readingPlace(hold: Hold): { target: number; node: HTMLElement | null } | null {
+    const el = scroller;
+    if (!el || atBottom) return null;
+    const users = userRows(el);
+    if (users.length !== hold.users) return null;
+    const anchor = hold.anchor;
+    const node = anchor === null ? null : anchor.node.isConnected ? anchor.node : storedBlock(users[users.length - 1], anchor);
+    const top = anchor !== null && node !== null && node.getClientRects().length > 0 ? anchorTop(el, node, anchor) : null;
+    if (anchor !== null && top !== null) return { target: el.scrollTop + top - anchor.top, node };
+    if (hold.top < hold.turnTop) return { target: hold.top, node: null };
+    const start = users[users.length - 1]?.nextElementSibling;
+    const shift = start instanceof HTMLElement ? start.offsetTop - hold.turnTop : 0;
+    return { target: hold.top + (Math.abs(shift) <= 200 ? shift : 0), node: null };
+  }
+
+  /* The reader's place, as the first block at or below the reading line:
+   * kept by node when it survives the swap, else found again in the stored
+   * turn's markdown as the same-numbered copy of its text, and only when
+   * both turns hold the same number of copies. Text is compared in memory
+   * only. Plain text has no blocks: there the place is the start of the
+   * line being read, a character offset into the same-numbered plain view,
+   * kept when the stored view's text starts the same way. Not anchored
+   * (the fallback): a reader on tool output or a step line, and a block
+   * that landed inside a closed fold. */
+  type Anchor = { node: HTMLElement; top: number; text: string | null; rank: number; copies: number; offset: number | null };
+  type Hold = { top: number; turnTop: number; users: number; anchor: Anchor | null };
+  const READING_BLOCKS = "p, li, h1, h2, h3, h4, h5, h6, tr, pre";
+  const PLAIN_VIEW = ".plain-view";
+
+  function viewTop(el: HTMLElement, node: HTMLElement): number {
+    return node.getBoundingClientRect().top - el.getBoundingClientRect().top;
+  }
+
+  function blockText(node: Element): string {
+    const source = node.tagName === "PRE" ? (node.querySelector(":scope > code") ?? node) : node;
+    return (source.textContent ?? "").replace(/\s+/g, " ").trim();
+  }
+
+  function copiesOf(bodies: Iterable<Element>, text: string): HTMLElement[] {
+    const found: HTMLElement[] = [];
+    for (const md of bodies) {
+      for (const node of md.querySelectorAll<HTMLElement>(READING_BLOCKS)) {
+        if (blockText(node) === text) found.push(node);
+      }
+    }
+    return found;
+  }
+
+  function readingAnchor(el: HTMLElement, turn: HTMLElement): Anchor | null {
+    if (typeof document.elementFromPoint !== "function") return null;
+    const box = el.getBoundingClientRect();
+    const x = box.left + box.width / 2;
+    for (let dy = Math.min(40, el.clientHeight / 4); dy <= el.clientHeight / 2; dy += 12) {
+      const hit = document.elementFromPoint(x, box.top + dy);
+      const plain = hit?.closest<HTMLElement>(PLAIN_VIEW) ?? null;
+      if (plain && turn.contains(plain)) {
+        const found = plainAnchor(el, turn, plain, x, box.top + dy);
+        if (found !== null) return found;
+        continue;
+      }
+      const node = hit?.closest<HTMLElement>(READING_BLOCKS) ?? null;
+      if (!node || !el.contains(node)) continue;
+      if (!turn.contains(node)) return { node, top: viewTop(el, node), text: null, rank: 0, copies: 0, offset: null };
+      if (node.closest(".md") === null) continue;
+      const text = blockText(node);
+      if (text === "") continue;
+      const copies = copiesOf(turn.querySelectorAll(".md"), text);
+      return { node, top: viewTop(el, node), text, rank: copies.indexOf(node), copies: copies.length, offset: null };
+    }
+    return null;
+  }
+
+  function plainViews(rows: Iterable<Element>): HTMLElement[] {
+    const views: HTMLElement[] = [];
+    for (const row of rows) {
+      for (const view of row.querySelectorAll<HTMLElement>(PLAIN_VIEW)) {
+        if (view.closest(".user-msg") === null) views.push(view);
+      }
+    }
+    return views;
+  }
+
+  type CaretDocument = Document & {
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+  };
+
+  function caretAt(x: number, y: number): { node: Node; offset: number } | null {
+    const doc = document as CaretDocument;
+    if (typeof doc.caretPositionFromPoint === "function") {
+      const at = doc.caretPositionFromPoint(x, y);
+      return at ? { node: at.offsetNode, offset: at.offset } : null;
+    }
+    if (typeof doc.caretRangeFromPoint === "function") {
+      const range = doc.caretRangeFromPoint(x, y);
+      return range ? { node: range.startContainer, offset: range.startOffset } : null;
+    }
+    return null;
+  }
+
+  function plainNode(view: HTMLElement): Text | null {
+    const text = view.firstChild;
+    return text instanceof Text && view.childNodes.length === 1 ? text : null;
+  }
+
+  function lineTop(el: HTMLElement, view: HTMLElement, offset: number): number | null {
+    const text = plainNode(view);
+    if (text === null || offset >= text.length) return null;
+    const range = document.createRange();
+    range.setStart(text, offset);
+    range.setEnd(text, offset + 1);
+    const rect = range.getClientRects()[0];
+    return rect === undefined ? null : rect.top - el.getBoundingClientRect().top;
+  }
+
+  function plainAnchor(el: HTMLElement, turn: HTMLElement, view: HTMLElement, x: number, y: number): Anchor | null {
+    const text = plainNode(view);
+    const caret = caretAt(x, y);
+    if (text === null || caret === null || caret.node !== text) return null;
+    const data = text.data;
+    let start = data.lastIndexOf("\n", caret.offset - 1) + 1;
+    while (start < data.length && data[start] === "\n") start++;
+    const top = lineTop(el, view, start);
+    if (top === null) return null;
+    const views = plainViews([turn]);
+    return { node: view, top, text: data.slice(0, start + 1), rank: views.indexOf(view), copies: views.length, offset: start };
+  }
+
+  function anchorTop(el: HTMLElement, node: HTMLElement, anchor: Anchor): number | null {
+    return anchor.offset === null ? viewTop(el, node) : lineTop(el, node, anchor.offset);
+  }
+
+  function storedBlock(user: HTMLElement | undefined, anchor: Anchor): HTMLElement | null {
+    if (!user || anchor.text === null || anchor.rank < 0) return null;
+    const rows: HTMLElement[] = [];
+    for (let row = user.nextElementSibling; row && !row.classList.contains("user-msg"); row = row.nextElementSibling) {
+      if (row instanceof HTMLElement) rows.push(row);
+    }
+    if (anchor.offset !== null) {
+      const views = plainViews(rows);
+      const view = views.length === anchor.copies ? views[anchor.rank] : undefined;
+      return view !== undefined && plainNode(view)?.data.startsWith(anchor.text) ? view : null;
+    }
+    const copies = copiesOf(rows.flatMap((row) => [...row.querySelectorAll<HTMLElement>(".md")]), anchor.text);
+    return copies.length === anchor.copies ? (copies[anchor.rank] ?? null) : null;
+  }
+
+  function restoreReading(target: number): void {
+    const el = scroller;
+    if (!el || atBottom || Math.abs(el.scrollTop - target) <= 1) return;
+    el.scrollTop = target;
+    noteScroll(el);
+  }
 
   function noteScroll(el: HTMLElement) {
     lastScrollTop = el.scrollTop;
@@ -3371,11 +4311,14 @@
      * phone keyboard closing) clamps scrollTop without any gesture, so
      * those events decide nothing. Growth of the content is fine — it never
      * moves scrollTop. An upward move that still ends at the bottom
-     * (overscroll settling back) is not a detach either. */
+     * (overscroll settling back) is not a detach either. Re-attaching takes
+     * a downward move: a shrink's clamp the resize observer already noted
+     * arrives as a scroll event with no movement and the geometry
+     * unchanged, and must not read as the reader reaching the bottom. */
     if (el.scrollHeight >= lastScrollHeight && el.clientHeight === lastClientHeight) {
       if (el.scrollTop < lastScrollTop - 1 && gap(el) > 1) {
         atBottom = false;
-      } else if (gap(el) < PIN_PX) {
+      } else if (gap(el) < PIN_PX && el.scrollTop > lastScrollTop) {
         atBottom = true;
       }
     }
@@ -3383,9 +4326,11 @@
   }
 
   function onWheel(event: WheelEvent) {
+    gestures++;
     if (event.ctrlKey) return; // pinch/ctrl-wheel is zoom, not scrolling
     const el = scroller;
     if (event.deltaY < 0 && el && canScroll(el)) atBottom = false;
+    else if (event.deltaY > 0 && el && gap(el) < PIN_PX) atBottom = true;
   }
 
   function onTouchStart(event: TouchEvent) {
@@ -3393,6 +4338,7 @@
   }
 
   function onTouchMove(event: TouchEvent) {
+    gestures++;
     if (event.touches.length !== 1) {
       touchY = null; // a second finger is a pinch, not a scroll
       return;
@@ -3401,6 +4347,8 @@
     const el = scroller;
     if (touchY !== null && y !== undefined && y > touchY + 4 && el && canScroll(el)) {
       atBottom = false;
+    } else if (touchY !== null && y !== undefined && y < touchY - 4 && el && gap(el) < PIN_PX) {
+      atBottom = true;
     }
     if (y !== undefined) touchY = y;
   }
@@ -3430,7 +4378,7 @@
 
   function jumpToLatest() {
     const el = scroller;
-    if (!el) return;
+    if (!el || atBottom) return;
     atBottom = true;
     el.scrollTop = el.scrollHeight;
     noteScroll(el);
@@ -3463,7 +4411,7 @@
     }
   }
 
-  /* Alt+↑/↓ mirror the ▲/▼ buttons while the chat pane has focus — never
+  /* Alt+↑/↓ mirror the up/down buttons while the chat pane has focus — never
    * inside the composer textarea (or any editable), whose own key handling
    * must stay untouched. */
   function onNavKey(event: KeyboardEvent): void {
@@ -3513,11 +4461,16 @@
    * reply, a notice, all scroll the bottom into view — and hidden growth
    * (reasoning buffered while Streaming is off) does nothing, since nothing
    * on screen resized. Without ResizeObserver (jsdom) there is no follow. */
+  /* The scroller too: a banner or notice arriving below it shrinks the
+   * view without moving scrollTop, so no scroll event says we left the
+   * bottom. */
   $effect(() => {
     const column = messagesColumn;
-    if (!column || typeof ResizeObserver === "undefined") return;
+    const el = scroller;
+    if (!column || !el || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => onColumnResize());
     observer.observe(column);
+    observer.observe(el);
     return () => observer.disconnect();
   });
 </script>
@@ -3525,6 +4478,73 @@
 <script module lang="ts">
   let stripCount = 0;
 </script>
+
+{#snippet forkMenu(messageId: string, fromUser: boolean)}
+  <span class="more-wrap">
+    <button
+      type="button"
+      class="tool more"
+      aria-label="More actions"
+      aria-haspopup="menu"
+      aria-expanded={menuOpen === messageId}
+      onclick={(event) => void toggleMenu(event, messageId)}>⋯</button
+    >
+    {#if menuOpen === messageId}
+      <span class="more-menu" class:up={menuUp} role="menu">
+        <button
+          type="button"
+          role="menuitem"
+          onclick={() => {
+            menuOpen = null;
+            forkAt = { id: messageId, fromUser };
+          }}>Fork from here</button
+        >
+        {#if !fromUser && regenerable(messageId)}
+          {@render regenerateItem()}
+        {/if}
+      </span>
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet regenerateItem()}
+  <button
+    type="button"
+    role="menuitem"
+    aria-disabled={undoBusy ? "true" : undefined}
+    onclick={() => {
+      menuOpen = null;
+      void regenerateLast();
+    }}>Regenerate</button
+  >
+{/snippet}
+
+{#snippet regenerateMenu(messageId: string)}
+  <span class="more-wrap">
+    <button
+      type="button"
+      class="tool more"
+      aria-label="More actions"
+      aria-haspopup="menu"
+      aria-expanded={menuOpen === messageId}
+      onclick={(event) => void toggleMenu(event, messageId)}>⋯</button
+    >
+    {#if menuOpen === messageId}
+      <span class="more-menu" class:up={menuUp} role="menu">
+        {@render regenerateItem()}
+      </span>
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet copiedSeam()}
+  <div class="seam copied-seam" role="separator" aria-label="Copied up to here">
+    <span class="seam-label">copied up to here</span>
+  </div>
+  {#if copiedSentMail}
+    <p class="copied-mail">{forkMailText(forkedFrom?.number ?? null)}</p>
+  {/if}
+{/snippet}
 
 {#snippet seam()}
   <!-- M4: the compaction seam — everything above goes upstream as the
@@ -3564,15 +4584,18 @@
 <div class="chat" bind:this={root}>
   {#if loadError}
     <p class="hint error">{loadError}</p>
+    <p class="hint">
+      <button type="button" class="secondary retry-load" onclick={retryLoad}>Try again</button>
+    </p>
   {:else if !loaded}
     <p class="hint">Loading…</p>
   {:else}
-    {#if systemPrompt !== null || projectId !== null}
-      <!-- M4: the pinned prompt opens in a dialog from here, above the
-           transcript's scroll container — the M3 strip expanded in place
-           and scrolled the reader to the top. A project chat always has it:
-           the viewer says whether its model can read the files. -->
-      <div class="column chat-head">
+    <div class="column chat-head">
+      {#if systemPrompt !== null || projectId !== null}
+        <!-- M4: the pinned prompt opens in a dialog from here, above the
+             transcript's scroll container — the M3 strip expanded in place
+             and scrolled the reader to the top. A project chat always has it:
+             the viewer says whether its model can read the files. -->
         <button
           type="button"
           class="sys-prompt"
@@ -3581,8 +4604,13 @@
         >
           {systemPromptLabel(systemPromptName, projectId !== null)}
         </button>
-      </div>
-    {/if}
+      {/if}
+      <!-- M15: formatted by default; plain shows the text exactly as stored.
+           Remembered per chat in this browser. -->
+      <button type="button" class="format-toggle" aria-pressed={plainText} onclick={togglePlain}>
+        {plainText ? "Show formatted" : "Show plain text"}
+      </button>
+    </div>
     <div class="scroll-wrap">
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
@@ -3606,6 +4634,20 @@
           onpointerdown={onPointerDown}
           onclick={onTranscriptClick}
         >
+          {#if forkedFrom !== null}
+            {@const source = forkedFrom}
+            <p class="forked-from">
+              {#if source.id !== null}{@const sourceId = source.id}<a
+                  href={build({ kind: "chat", id: sourceId })}
+                  onclick={(event) => {
+                    if (!plainLeftClick(event)) return;
+                    event.preventDefault();
+                    onnavigate?.({ kind: "chat", id: sourceId });
+                  }}><RevealedText text={forkedFromText(source.number, source.title)} /></a
+                >{:else}<RevealedText text={forkedFromText(source.number, source.title)} />{/if}
+              on {separatorLabel(source.at)}
+            </p>
+          {/if}
           {#each items as item, itemIndex (item.kind === "fold" ? item.key : item.message.id)}
             {#if startsNewDay(itemIndex)}
               <div class="day-sep" role="separator">
@@ -3655,10 +4697,11 @@
                             text={step.row.reasoning}
                             open={reasoningOpen[rowId] ?? false}
                             ontoggle={(next) => (reasoningOpen[rowId] = next)}
+                            plain={plainText}
                           />
                         {/if}
                         {#if step.row !== null && step.row.content.trim() !== ""}
-                          <div class="step-text"><Markdown source={step.row.content} /></div>
+                          <div class="step-text">{#if plainText}<div class="plain-view">{step.row.content}</div>{:else}<Markdown source={step.row.content} />{/if}</div>
                         {/if}
                         <ul class="chips">
                           {#each pairCalls(step) as pair, pairIndex (pairIndex)}
@@ -3713,10 +4756,16 @@
                     aria-disabled={undoBusy ? "true" : undefined}
                     onclick={() => void undoLast()}>Undo</button
                   >
+                  {#if undoTarget?.replyId != null && regenerable(undoTarget.replyId)}
+                    {@render regenerateMenu(undoTarget.replyId)}
+                  {/if}
                 </div>
               {/if}
               {#if summary !== null && item.ids.includes(summary.upto_message_id)}
                 {@render seam()}
+              {/if}
+              {#if lastCopiedId !== null && item.ids.includes(lastCopiedId)}
+                {@render copiedSeam()}
               {/if}
             {:else}
               {@const message = item.message}
@@ -3738,7 +4787,9 @@
                   {#if message.attachments.length > 0}
                     <AttachmentList attachments={message.attachments} {onnavigate} />
                   {/if}
-                  {#if message.content !== ""}
+                  {#if message.content !== "" && !plainText && typedByUser(message)}
+                    <div class="user-md"><Markdown source={message.content} user chats={mentionList(message.content)} mentions={projectId !== null} /></div>
+                  {:else if message.content !== ""}
                     <div class="user-text">{#if projectId !== null}<MentionText
                           text={message.content}
                           {chats}
@@ -3749,15 +4800,32 @@
                     <div class="stamp">{messageMeta(message)}</div>
                   {/if}
                 </div>
-                {#if undoTarget !== null && undoTarget.replyId === null && undoTarget.userId === message.id}
+                {@const userUndo = undoTarget !== null && undoTarget.replyId === null && undoTarget.userId === message.id}
+                {#if message.content !== "" || userUndo}
                   <!-- Beside the bubble, not in it: the bubble is the message. -->
                   <div class="msg-tools user-tools">
-                    <button
-                      type="button"
-                      class="tool undo"
-                      aria-disabled={undoBusy ? "true" : undefined}
-                      onclick={() => void undoLast()}>Undo</button
-                    >
+                    {#if message.content !== ""}
+                      <button
+                        type="button"
+                        class="tool"
+                        class:done={copyStatus !== null && copyStatus.id === message.id}
+                        aria-label="Copy message"
+                        onclick={() => void copyMessage(message)}
+                      >
+                        {copyLabel(message.id)}
+                      </button>
+                    {/if}
+                    {#if userUndo}
+                      <button
+                        type="button"
+                        class="tool undo"
+                        aria-disabled={undoBusy ? "true" : undefined}
+                        onclick={() => void undoLast()}>Undo</button
+                      >
+                    {/if}
+                    {#if message.content !== ""}
+                      {@render forkMenu(message.id, true)}
+                    {/if}
                   </div>
                 {/if}
               {:else}
@@ -3770,15 +4838,25 @@
                       text={message.reasoning}
                       open={reasoningOpen[message.id] ?? false}
                       ontoggle={(next) => (reasoningOpen[message.id] = next)}
+                      plain={plainText}
                     />
                   {/if}
-                  <Markdown source={message.content} />
+                  {#if plainText}
+                    <div class="plain-view">{message.content}</div>
+                  {:else}
+                    <Markdown source={message.content} />
+                  {/if}
                   {#if finishReasons[message.id] === "length"}
                     <!-- One cap since M5.2, reserved whole by the gate, so the cut really
                          was at the model's configured maximum — nothing to suggest. -->
                     <div class="truncated">Cut off at the maximum response length — ask to continue.</div>
                   {:else if finishReasons[message.id] === "content_filter"}
                     <div class="truncated">Cut off here by the model's content filter.</div>
+                  {:else if finishReasons[message.id] === "cut"}
+                    <div class="truncated">
+                      The connection to the model ended early, so this reply may be incomplete — ask to continue, or
+                      Regenerate.
+                    </div>
                   {/if}
                   {#if unappliedAt.has(message.id)}
                     <!-- Where the reader finishes, after anything the reply claimed. -->
@@ -3817,6 +4895,17 @@
                           Undo
                         </button>
                       {/if}
+                      {#if message.content === "" && regenerable(message.id)}
+                        {@render regenerateMenu(message.id)}
+                      {/if}
+                      {#if message.content !== ""}
+                        {@render forkMenu(message.id, false)}
+                        {#if message.copied_model != null && message.copied_model !== model}
+                          <span class="copied-model" title={`Written by ${message.copied_model}`}
+                            ><span class="sr-only">{"Written by "}</span>{message.copied_model}</span
+                          >
+                        {/if}
+                      {/if}
                       {#if revealedId === message.id}
                         <span class="stamp">{messageMeta(message)}</span>
                       {/if}
@@ -3827,8 +4916,14 @@
               {#if summary !== null && message.id === summary.upto_message_id}
                 {@render seam()}
               {/if}
+              {#if message.id === lastCopiedId}
+                {@render copiedSeam()}
+              {/if}
             {/if}
           {/each}
+          {#if pendingUser !== null && pendingStartsNewDay()}
+            <div class="day-sep" role="separator"><span>{separatorLabel(new Date(serverNow()).toISOString())}</span></div>
+          {/if}
           {#if pendingUser !== null}
             <div class="user-msg">
               {#each pendingMail as piece (piece.id)}
@@ -3850,7 +4945,9 @@
                   {/each}
                 </div>
               {/if}
-              {#if pendingUser !== ""}
+              {#if pendingUser !== "" && !plainText}
+                <div class="user-md"><Markdown source={pendingUser} user chats={mentionList(pendingUser)} mentions={projectId !== null} /></div>
+              {:else if pendingUser !== ""}
                 <div class="user-text">{#if projectId !== null}<MentionText
                       text={pendingUser}
                       {chats}
@@ -3858,6 +4955,13 @@
                     />{:else}{pendingUser}{/if}</div>
               {/if}
             </div>
+            {#if pendingUser !== ""}
+              <!-- The stored row's Copy row, reserved, so the landing adds no
+                   height above the reply. -->
+              <div class="msg-tools user-tools reserve" aria-hidden="true">
+                <button type="button" class="tool" tabindex="-1">Copy</button>
+              </div>
+            {/if}
           {/if}
           {#if live !== null && liveShown}
             <div class="assistant-msg live-turn" bind:this={liveTurn}>
@@ -3881,9 +4985,12 @@
                         startedAt={step.reasoningStarted}
                         open={liveReasoningOpen[stepIndex] ?? false}
                         ontoggle={(next) => (liveReasoningOpen[stepIndex] = next)}
+                        plain={plainText}
                       />
                     {/if}
-                    {#if step.revealed && (step.closed.length > 0 || step.tail.trim() !== "")}
+                    {#if step.revealed && plainText && step.content.trim() !== ""}
+                      <div class="plain-view">{step.content}</div>
+                    {:else if step.revealed && (step.closed.length > 0 || step.tail.trim() !== "")}
                       <div class="stream-blocks">
                         {#each step.closed as block, index (index)}
                           {#if block.trim() !== ""}
@@ -3957,6 +5064,10 @@
               role="status"
               aria-label={generatingKind === "compaction"
                 ? "Compacting older messages"
+                : connectionLost
+                  ? "Connection lost, trying again"
+                : sentWaiting
+                  ? "Checking whether your message was sent"
                 : queuedAtGate
                   ? waitShort.replace("…", "")
                   : automaticHold !== null
@@ -3966,6 +5077,10 @@
               <span class="spinner"></span>
               {#if generatingKind === "compaction"}
                 <span class="compacting">Compacting…</span>
+              {:else if connectionLost}
+                <span class="compacting">Connection lost — trying again…</span>
+              {:else if sentWaiting}
+                <span class="compacting">Checking whether your message was sent…</span>
               {:else if queuedAtGate}
                 <span class="compacting">{waitShort}</span>
               {:else if automaticHold !== null}
@@ -3985,32 +5100,36 @@
           {/if}
         </div>
       </div>
-      {#if !atBottom}
-        <!-- Scroll-away-only turn-navigation cluster: the M1 jump pill
-             grown into prev/next user-message boundaries + jump to latest.
-             Alt+↑/↓ mirror the arrows. -->
-        <div class="turn-nav">
-          <button
-            class="turn"
-            aria-label="Previous user message"
-            title="Previous user message (Alt+↑)"
-            onclick={() => jumpTurn(-1)}
-          >
-            ▲
-          </button>
-          <button
-            class="turn"
-            aria-label="Next user message"
-            title="Next user message (Alt+↓)"
-            onclick={() => jumpTurn(1)}
-          >
-            ▼
-          </button>
-          <button class="turn" aria-label="Jump to latest" title="Jump to latest" onclick={jumpToLatest}>
-            ⤓
-          </button>
-        </div>
-      {/if}
+      <!-- The turn-navigation cluster, always shown in the margin kept for it:
+           prev/next user-message boundaries + jump to latest (greyed at the
+           bottom). Alt+↑/↓ mirror the arrows. -->
+      <div class="turn-nav">
+        <button
+          class="turn"
+          aria-label="Previous user message"
+          title="Previous user message (Alt+↑)"
+          onclick={() => jumpTurn(-1)}
+        >
+          <Icon name="chevron-up" />
+        </button>
+        <button
+          class="turn"
+          aria-label="Next user message"
+          title="Next user message (Alt+↓)"
+          onclick={() => jumpTurn(1)}
+        >
+          <Icon name="chevron-down" />
+        </button>
+        <button
+          class="turn"
+          aria-label="Jump to latest"
+          title="Jump to latest"
+          aria-disabled={atBottom ? "true" : undefined}
+          onclick={jumpToLatest}
+        >
+          <Icon name="to-bottom" />
+        </button>
+      </div>
     </div>
     <div class="column bottom">
       {#if sendError}
@@ -4063,6 +5182,11 @@
           <button class="dismiss" aria-label="Dismiss" onclick={() => (keptNotice = null)}>
             ×
           </button>
+        </div>
+      {/if}
+      {#if tooLongNotice}
+        <div class="notice quiet too-long" role="status">
+          <span>{tooLongNotice}</span>
         </div>
       {/if}
       {#if staleNotice}
@@ -4128,7 +5252,16 @@
              disabled model — a re-probe provably cannot help there. -->
         <div class="banner" role="status">
           <span>
-            {#if availability?.reason === "model_disabled"}
+            {#if availability?.reason === "endpoint_removed"}
+              This model's endpoint was removed.
+              {#if lastFinishedId !== null}{@const at = lastFinishedId}<button
+                  type="button"
+                  class="new-chat-link"
+                  onclick={() => (forkAt = { id: at, fromUser: false })}>Continue with another model</button
+                >{" or "}{/if}<a class="new-chat-link" href={build(newChatRoute())} onclick={openNewChat}
+                >{lastFinishedId !== null ? "start a new chat" : "Start a new chat"}</a
+              >
+            {:else if availability?.reason === "model_disabled"}
               <strong>{model}</strong> was disabled by an admin.
             {:else if availability?.reason === "model_not_listed"}
               <strong>{model}</strong> is currently unavailable: it is not listed on its endpoint —
@@ -4137,10 +5270,14 @@
               <strong>{model}</strong> is currently unavailable: its endpoint is unreachable.
             {/if}
           </span>
-          {#if availability?.reason !== "model_disabled"}
+          {#if availability?.reason !== "model_disabled" && availability?.reason !== "endpoint_removed"}
             <button class="retry" disabled={checking} onclick={() => void check()}>
               {checking ? "Checking…" : "Retry"}
             </button>
+          {/if}
+          {#if availability?.reason !== "endpoint_removed" && lastFinishedId !== null}
+            {@const at = lastFinishedId}
+            <button class="retry" onclick={() => (forkAt = { id: at, fromUser: false })}>Continue with another model</button>
           {/if}
         </div>
       {/if}
@@ -4271,6 +5408,21 @@
     {#if summaryOpen && summary !== null}
       <SummaryDialog {summary} onclose={() => (summaryOpen = false)} />
     {/if}
+    {#if forkAt !== null}
+      <ForkDialog
+        conversationId={id}
+        atMessageId={forkAt.id}
+        sourceTitle={chatTitle ?? ""}
+        {endpointId}
+        {model}
+        fromUser={forkAt.fromUser}
+        onforked={(made) => {
+          forkAt = null;
+          onnavigate?.({ kind: "chat", id: made.id });
+        }}
+        onclose={() => (forkAt = null)}
+      />
+    {/if}
     {#if promptOpen && (systemPrompt !== null || projectId !== null)}
       <SystemPromptViewer
         name={systemPromptName}
@@ -4309,6 +5461,7 @@
     /* The containing block for the transcript's screen-reader-only text:
        without it that text escapes the scroller and stretches the page. */
     position: relative;
+    container-type: inline-size;
   }
 
   .column {
@@ -4353,6 +5506,40 @@
 
   .sys-prompt:hover {
     border-color: var(--accent);
+  }
+
+  .format-toggle {
+    margin-left: auto;
+    flex: none;
+    background: none;
+    color: var(--fg-dim);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 0.15rem 0.65rem;
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+  }
+
+  .format-toggle:hover {
+    color: var(--fg);
+  }
+
+  .chat-head {
+    gap: 0.5rem;
+  }
+
+  .plain-view {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+  }
+
+  .user-md :global(.md > :first-child) {
+    margin-top: 0;
+  }
+
+  .user-md :global(.md > :last-child) {
+    margin-bottom: 0;
   }
 
   /* A column so attachments stack above the text; pre-wrap lives on the
@@ -4508,6 +5695,15 @@
     min-width: 0;
   }
 
+  /* One text width for a reply: a live step, a stored answer and a folded
+   * step (whose rail is 0.75rem + 2px) all start their text this far in, so
+   * nothing re-wraps when a reply lands. Notices and the files callout stay
+   * at the column's edge, live and stored alike. */
+  .live-step,
+  .assistant-msg:not(.live-turn) > :global(:not(.turn-notice)) {
+    margin-left: calc(0.75rem + 2px);
+  }
+
   /* The running reply's files callout, above its steps. */
   .live-turn > :global(.changed-files) {
     margin-bottom: 0.6rem;
@@ -4534,12 +5730,28 @@
     color: var(--fg-dim);
   }
 
+  /* A copied reply written by another model than the chat's: one line,
+     clipped, so the row keeps its height. */
+  .copied-model {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.75rem;
+    color: var(--fg-dim);
+  }
+
   .user-msg .stamp {
     align-self: flex-end;
   }
 
   .user-tools {
     justify-content: flex-end;
+  }
+
+  .user-tools.reserve {
+    visibility: hidden;
   }
 
   .msg-tools {
@@ -4573,7 +5785,9 @@
   }
 
   /* Hover devices: the copy button appears with the message; touch has no
-   * hover, so it stays visible there. */
+   * hover, so it stays visible there. A tools row of its own (beside a user
+   * bubble, or after a fold) appears with the element before it and with
+   * itself. */
   @media (hover: hover) {
     .tool {
       opacity: 0;
@@ -4581,23 +5795,28 @@
     }
 
     .assistant-msg:hover .tool,
+    :global(*):hover + .msg-tools .tool,
+    .msg-tools:hover .tool,
+    .msg-tools:focus-within .tool,
     .tool:focus-visible,
     .tool.done {
       opacity: 1;
     }
   }
 
-  /* Approximates paragraph rhythm between independently rendered blocks;
-   * the final re-render on done restores exact spacing. */
+  /* The stored render's rhythm between independently rendered blocks: there
+   * paragraphs, lists, code and tables are 1em apart (collapsed margins, in
+   * the text's own size, so the gap is in em too), so the landing moves nothing (two blockquotes in a row sit 0.5rem apart
+   * stored, the one case that still differs). */
   .stream-blocks {
     display: flex;
     flex-direction: column;
-    gap: 0.9rem;
+    gap: 1em;
   }
 
   /* A live turn's steps: each request's strip, text and chips in order. */
   .live-step + .live-step {
-    margin-top: 0.6rem;
+    margin-top: 0.8rem;
   }
 
   .live-chips,
@@ -4610,12 +5829,18 @@
     gap: 0.35rem;
   }
 
+  /* As tall as the stored chip it becomes (ToolChip's 1.75rem head inside a
+   * 1px border), so a step keeps its height when the reply lands. */
   .live-chip {
     font-size: 0.85rem;
     color: var(--fg-dim);
     padding-left: 0.6rem;
     border-left: 2px solid var(--border);
     overflow-wrap: anywhere;
+    box-sizing: border-box;
+    min-height: calc(1.75rem + 2px);
+    display: flex;
+    align-items: center;
   }
 
   .live-chip.error {
@@ -4749,6 +5974,14 @@
     }
   }
 
+  /* The turn nav's margin, kept whether or not it shows, so nothing
+     re-wraps on scrolling up: the room it takes from the pane's right edge
+     (offset, 42 px, a gap) less what the centred column already leaves. */
+  .column.messages {
+    --nav-room: 60px;
+    padding-right: max(1rem, calc(var(--nav-room) - max(0px, (100cqw - 45rem) / 2)));
+  }
+
   .turn-nav {
     position: absolute;
     bottom: 0.75rem;
@@ -4762,13 +5995,19 @@
     overflow: hidden;
   }
 
+  /* M15: icons, each target at least 40 px square. */
   .turn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 40px;
+    min-height: 40px;
     background: none;
     color: var(--fg);
     border: 0;
-    padding: 0.4rem 0.55rem;
+    padding: 0;
     font: inherit;
-    font-size: 0.8rem;
+    font-size: 1.1rem;
     line-height: 1;
     cursor: pointer;
   }
@@ -4779,6 +6018,16 @@
 
   .turn:hover {
     background: var(--bg-hover);
+  }
+
+  .turn[aria-disabled="true"] {
+    color: var(--fg-dim);
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .turn[aria-disabled="true"]:hover {
+    background: none;
   }
 
   /* A column that gives way only in what waits: on a short screen the
@@ -4847,6 +6096,7 @@
 
   .banner {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
     background: var(--bg-elev);
@@ -4857,9 +6107,96 @@
     font-size: 0.9rem;
   }
 
+  /* The words keep a readable width; the actions wrap below them. */
   .banner span {
-    flex: 1;
+    flex: 1 1 16rem;
+    min-width: 0;
     overflow-wrap: anywhere;
+  }
+
+  .banner .retry {
+    flex: none;
+  }
+
+  .new-chat-link {
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
+  button.new-chat-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: underline;
+  }
+
+  .forked-from {
+    margin: 0 0 0.75rem;
+    font-size: 0.8rem;
+    color: var(--fg-dim);
+    text-align: center;
+  }
+
+  .copied-mail {
+    margin: 0.25rem 0 0.75rem;
+    font-size: 0.75rem;
+    color: var(--fg-dim);
+    text-align: center;
+  }
+
+  .forked-from a {
+    color: var(--accent-text);
+  }
+
+  .more-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .more-menu {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    min-width: 10rem;
+    padding: 0.25rem;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 4px 16px rgb(0 0 0 / 20%);
+  }
+
+  .user-tools .more-menu {
+    left: auto;
+    right: 0;
+  }
+
+  .more-menu.up {
+    top: auto;
+    bottom: 100%;
+  }
+
+  .more-menu button {
+    background: none;
+    border: 0;
+    text-align: left;
+    font: inherit;
+    font-size: 0.85rem;
+    color: var(--fg);
+    padding: 0.5rem 0.6rem;
+    border-radius: 6px;
+    cursor: pointer;
+    min-height: 2.25rem;
+  }
+
+  .more-menu button:hover,
+  .more-menu button:focus-visible {
+    background: var(--bg-hover);
   }
 
   .retry {
@@ -4961,6 +6298,11 @@
     .turn-nav {
       bottom: 0.5rem;
       right: 0.5rem;
+    }
+
+    .column.messages {
+      --nav-room: 56px;
+      padding-right: max(0.75rem, calc(var(--nav-room) - max(0px, (100cqw - 45rem) / 2)));
     }
   }
 </style>

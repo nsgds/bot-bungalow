@@ -611,7 +611,7 @@ describe("Composer in a project chat", () => {
 
   function paste(files: File[]): void {
     const event = new Event("paste", { bubbles: true, cancelable: true });
-    Object.defineProperty(event, "clipboardData", { value: { files, items: [] } });
+    Object.defineProperty(event, "clipboardData", { value: { files, items: [], getData: () => "" } });
     document.querySelector("textarea")!.dispatchEvent(event);
     flushSync();
   }

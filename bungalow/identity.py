@@ -14,15 +14,20 @@ that request too. The value is compared in constant time and never logged.
 """
 
 import hmac
+import sqlite3
+import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated
 
 import aiosqlite
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 
+from bungalow import keyring, keyscope
 from bungalow.config import Settings
 from bungalow.db import DbConnection
+from bungalow.log import logger
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,8 +51,20 @@ def _require_proxy_secret(request: Request, settings: Settings) -> None:
     supplied = request.headers.get(settings.proxy_secret_header)
     if supplied is None:
         raise HTTPException(status_code=401, detail="missing proxy secret")
-    if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+    # Compared as bytes, in either reading, each in constant time.
+    readings = [supplied.encode("utf-8"), _reread(supplied).encode("utf-8")]
+    matched = [hmac.compare_digest(given, expected.encode("utf-8")) for given in readings]
+    if not any(matched):
         raise HTTPException(status_code=401, detail="proxy secret mismatch")
+
+
+def _reread(value: str) -> str:
+    """A header's text: its bytes come decoded as Latin-1, and a proxy sends
+    UTF-8. Bytes that aren't UTF-8 stay as they were read."""
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
 
 
 def _resolve_headers(request: Request, settings: Settings) -> Identity:
@@ -56,20 +73,51 @@ def _resolve_headers(request: Request, settings: Settings) -> Identity:
     uid = (request.headers.get(settings.uid_header) or "").strip()
     if not uid:
         raise HTTPException(status_code=401, detail="missing identity header")
-    username = (request.headers.get(settings.username_header) or "").strip() or uid
-    raw_groups = request.headers.get(settings.groups_header) or ""
+    # The uid is the key of everything a person has, stored as it was first
+    # read: read anew, it would be someone without any of it.
+    username = _reread(request.headers.get(settings.username_header) or "").strip() or _reread(uid)
+    raw_groups = _reread(request.headers.get(settings.groups_header) or "")
     groups = {g.strip() for g in raw_groups.split(settings.groups_separator) if g.strip()}
     # An empty admin_group means NO group grants admin. Without both guards, a
     # set-but-empty BUNGALOW_ADMIN_GROUP would match the "" a groupless header
     # parses to — every authenticated user silently becomes admin.
     is_admin = (
         bool(settings.admin_group) and settings.admin_group in groups
-    ) or uid in settings.admin_users
+    ) or not {uid, _reread(uid)}.isdisjoint(settings.admin_users)
     # Empty means everyone, like every empty-string setting.
     may_create_projects = not settings.projects_group or settings.projects_group in groups
     return Identity(
         uid=uid, username=username, is_admin=is_admin, may_create_projects=may_create_projects
     )
+
+
+# How often a person's ``last_seen`` is written: it is read in days.
+SEEN_EVERY_S = 60.0
+
+
+async def _note_user(app: FastAPI, db: aiosqlite.Connection, identity: Identity) -> None:
+    """The person's row, at their first request since the start, when their
+    name or admin flag changed, else once a minute. A write that fails is
+    never the request's: reading needs none, and a write of its own says so."""
+    seen: dict[str, tuple[str, bool, float]] = app.state.people_seen
+    now = time.monotonic()
+    last = seen.get(identity.uid)
+    if (
+        last is not None
+        and last[:2] == (identity.username, identity.is_admin)
+        and now - last[2] < SEEN_EVERY_S
+    ):
+        return
+    try:
+        await _upsert_user(db, identity)
+    except sqlite3.OperationalError as exc:
+        with suppress(sqlite3.Error):
+            await db.rollback()
+        if now - app.state.people_unwritten > SEEN_EVERY_S:
+            app.state.people_unwritten = now
+            logger.error("last_seen not written: %s", getattr(exc, "sqlite_errorname", "?"))
+        return
+    seen[identity.uid] = (identity.username, identity.is_admin, now)
 
 
 async def _upsert_user(db: aiosqlite.Connection, identity: Identity) -> None:
@@ -111,8 +159,9 @@ async def resolve_identity(request: Request, db: DbConnection) -> Identity:
 
     Side effect (both modes, one shared code path): lazy upsert into ``users``
     — insert on first sight, otherwise refresh username, is_seen_admin, and
-    last_seen (UTC ISO-8601). A rename never orphans data because all keys are
-    the uid.
+    last_seen (UTC ISO-8601), the last at most once a minute
+    (``_note_user``). A rename never orphans data because all keys are the
+    uid.
     """
     settings: Settings = request.app.state.settings
     if settings.single_user is not None:
@@ -120,7 +169,12 @@ async def resolve_identity(request: Request, db: DbConnection) -> Identity:
     else:
         _require_proxy_secret(request, settings)
         identity = _resolve_headers(request, settings)
-    await _upsert_user(db, identity)
+    await _note_user(request.app, db, identity)
+    keyring.bind(
+        identity.uid,
+        request.cookies,
+        refresh=keyscope.refreshes(request.headers.get(keyscope.BACKGROUND_HEADER)),
+    )
     return identity
 
 

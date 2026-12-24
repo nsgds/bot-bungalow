@@ -101,7 +101,7 @@ async def test_migration_020_keeps_every_row_with_no_provenance(tmp_path: Path) 
     db, versions, entries = await _migrated(tmp_path)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         new = ", ".join(NEW_VERSION_COLUMNS)
         cursor = await db.execute(
             f"SELECT {VERSION_COLUMNS}, {new} FROM project_file_versions ORDER BY id"

@@ -55,7 +55,7 @@ async def test_migration_025_adds_an_empty_finish_reason(tmp_path: Path) -> None
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         cursor = await db.execute(f"SELECT {MESSAGE_ROWS} FROM messages ORDER BY id")
         assert [tuple(row) for row in await cursor.fetchall()] == before
         cursor = await db.execute("PRAGMA table_info(messages)")

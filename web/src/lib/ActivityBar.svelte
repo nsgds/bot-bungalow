@@ -120,7 +120,8 @@
   }
 
   /* One banner per run paused on its replies or file changes; the runs a
-   * restart or Project Mode off paused share one each, Resumed together. */
+   * restart, Project Mode off or the key leaving paused share one each,
+   * Resumed together. */
   const shownChains = $derived((entry?.paused ?? []).filter((chain) => showHidden || chain.hidden !== true));
   const hiddenCount = $derived(showHidden ? 0 : (entry?.paused ?? []).filter((chain) => chain.hidden === true).length);
   const banners = $derived.by((): Banner[] => {
@@ -131,7 +132,7 @@
     const grouped = new Map<string, Banner>();
     for (const chain of shownChains) {
       const banner = pauseBanner(chain);
-      if (chain.reason === "restart" || chain.reason === "mode_off") {
+      if (chain.reason === "restart" || chain.reason === "mode_off" || chain.reason === "key") {
         const group = grouped.get(chain.reason);
         if (group !== undefined) {
           group.chains.push(chain.chain);

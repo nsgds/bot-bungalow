@@ -274,10 +274,7 @@ describe("Sidebar modes and projects", () => {
         projects: [project("p1", "Garden", 3), project("p2", "Kitchen", 1)] as never,
         canCreateProjects: true,
         onopenproject: (id: string) => calls.push(["project", id]),
-        oncreateproject: async (name: string) => {
-          calls.push(["create", name]);
-          if (name === "bad") throw new Error("Could not create the project — try again.");
-        },
+        onnewproject: () => calls.push(["newproject"]),
         onnewprojectchat: (id: string) => calls.push(["newchat", id]),
         ...props,
       },
@@ -471,38 +468,12 @@ describe("Sidebar modes and projects", () => {
     expect(calls).toEqual([["project", "p1"], ["mode", "project"]]);
   });
 
-  it("New project is typed inline: Enter creates, a refusal is shown, Escape returns focus", async () => {
+  it("New project opens its page; the list has no name field of its own", () => {
     const { aside, calls } = mountSidebar({ mode: "project" });
     aside.querySelector<HTMLButtonElement>('.new[aria-label="New project"]')!.click();
-    await vi.waitFor(() => expect(aside.querySelector(".new-project input")).not.toBeNull());
-    const input = aside.querySelector<HTMLInputElement>(".new-project input")!;
-    expect(document.activeElement).toBe(input);
-    input.value = "bad";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    aside.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await vi.waitFor(() =>
-      expect(aside.querySelector(".name-error")?.textContent).toBe(
-        "Could not create the project — try again.",
-      ),
-    );
-    input.value = "  Porch  ";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    aside.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await vi.waitFor(() => expect(aside.querySelector(".new-project")).toBeNull());
-    expect(calls).toEqual([
-      ["create", "bad"],
-      ["create", "Porch"],
-    ]);
-    aside.querySelector<HTMLButtonElement>('.new[aria-label="New project"]')!.click();
-    await vi.waitFor(() => expect(aside.querySelector(".new-project input")).not.toBeNull());
-    aside
-      .querySelector(".new-project input")!
-      .dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     flushSync();
-    expect(aside.querySelector(".new-project")).toBeNull();
-    await vi.waitFor(() =>
-      expect(document.activeElement).toBe(aside.querySelector('.new[aria-label="New project"]')),
-    );
+    expect(calls).toEqual([["newproject"]]);
+    expect(aside.querySelector("form, input")).toBeNull();
   });
 
   it("a project card counts the files a chat changed since the owner last looked, after its other lines; none says nothing", () => {

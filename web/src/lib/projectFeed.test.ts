@@ -22,6 +22,7 @@ const state = vi.hoisted(() => ({
   streams: [] as Array<{
     push: (item: unknown) => void;
     signal: AbortSignal | undefined;
+    heard: (ping: boolean) => void;
   }>,
   filesChanged: [] as string[],
   refuse: null as Error | null,
@@ -31,7 +32,7 @@ vi.mock("./api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api")>();
   return {
     ...actual,
-    activityStream: (signal?: AbortSignal) => {
+    activityStream: (signal?: AbortSignal, heard: (ping: boolean) => void = () => {}) => {
       const queue: unknown[] = [];
       let wake: (() => void) | null = null;
       const push = (item: unknown) => {
@@ -39,7 +40,7 @@ vi.mock("./api", async (importOriginal) => {
         wake?.();
       };
       signal?.addEventListener("abort", () => push(new DOMException("aborted", "AbortError")));
-      state.streams.push({ push, signal });
+      state.streams.push({ push, signal, heard });
       const refuse = state.refuse;
       return (async function* () {
         if (refuse !== null) throw refuse;
@@ -73,6 +74,7 @@ import {
   feedOpen,
   forgetProject,
   holderText,
+  keyHeldUntil,
   liveWaiting,
   markSeen,
   markWords,
@@ -212,7 +214,7 @@ describe("the snapshot", () => {
     });
     expect(next.projects.p1.paused).toEqual([BUDGET]);
     expect(next.projects.p1.needs_you).toBe(1);
-    expect(next.projects.p2).toEqual({ running: null, queued: 0, cause: null, paused: [], auto_paused: null, needs_you: 0 });
+    expect(next.projects.p2).toEqual({ running: null, queued: 0, cause: null, paused: [], auto_paused: null, needs_you: 0, key_until: null });
     expect(next.chats.c2).toEqual({
       project: "p1",
       busy: "auto",
@@ -258,7 +260,7 @@ describe("the snapshot", () => {
       },
       chats: { c2: { project: "p1", unread: 3, waiting_messages: 2 } },
     });
-    expect(old.projects.p1).toEqual({ running: null, queued: 0, cause: null, paused: [], auto_paused: null, needs_you: 0 });
+    expect(old.projects.p1).toEqual({ running: null, queued: 0, cause: null, paused: [], auto_paused: null, needs_you: 0, key_until: null });
     expect(old.projects.p2.running).toMatchObject({ chat: "c2", used: 0, budget: 0 });
     expect(old.chats.c5).toBeUndefined();
     expect(old.chats.c2).toMatchObject({ unread: false, waiting_answers: 0 });
@@ -392,6 +394,21 @@ describe("the deltas", () => {
     /* The design's name for the list is not the feed's. */
     applyEvent({ type: "project", project: "p1", auto_paused: null, paused_chains: [BUDGET], needs_you: 0 } as unknown as FeedEvent);
     expect(activity.projects.p1).toBeUndefined();
+  });
+
+  it("an encrypted project's key on the server keeps its entry, and its time reads as a local time", () => {
+    const until = new Date();
+    until.setHours(14, 32, 0, 0);
+    applyEvent(pauses("p1", { key_until: until.toISOString() }));
+    expect(activity.projects.p1.key_until).toBe(until.toISOString());
+    expect(keyHeldUntil("p1")).toBe(until.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
+    expect(keyHeldUntil("p2")).toBeNull();
+    applyEvent(pauses("p1", { key_until: "not a time" }));
+    expect(keyHeldUntil("p1")).toBeNull();
+    applyEvent(pauses("p1", { key_until: null }));
+    expect(activity.projects.p1).toBeUndefined();
+    const next = normalizeSnapshot({ projects: { p3: { key_until: until.toISOString() } }, chats: {} });
+    expect(next.projects.p3.key_until).toBe(until.toISOString());
   });
 
   it("needs-you comes only with the project's pauses, never from other events", () => {
@@ -681,6 +698,41 @@ describe("the connection", () => {
     expect(activity.ready).toBe(false);
     await vi.advanceTimersByTimeAsync(RECONNECT_MIN_MS);
     expect(state.streams).toHaveLength(2);
+  });
+
+  it("a stream gone silent is opened again at once, the marks kept for that attempt; unanswered, they clear", async () => {
+    vi.useFakeTimers();
+    startFeed();
+    state.streams[0].heard(true);
+    state.streams[0].push(snapshot({ chats: { c2: { project: "p1", busy: "auto", for: PLANNER } } }));
+    await flush();
+    await vi.advanceTimersByTimeAsync(44_000);
+    expect(state.streams).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(state.streams[0].signal?.aborted).toBe(true);
+    expect(state.streams).toHaveLength(2);
+    expect(chatMark("c2")?.busy).toBe("auto");
+    /* That one went out on a dead connection too. */
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(chatMark("c2")).toBeNull();
+    expect(state.streams).toHaveLength(3);
+    state.streams[2].heard(true);
+    state.streams[2].push(snapshot({ chats: { c1: { project: "p1", unread: true } } }));
+    await flush();
+    expect(activity.chats.c1?.unread).toBe(true);
+  });
+
+  it("a healthy one, however quiet, is never closed", async () => {
+    vi.useFakeTimers();
+    startFeed();
+    state.streams[0].heard(true);
+    state.streams[0].push(snapshot());
+    for (let n = 0; n < 12; n++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      state.streams[0].heard(true);
+    }
+    expect(state.streams).toHaveLength(1);
+    expect(state.streams[0].signal?.aborted).toBe(false);
   });
 
   it("Project Mode off, or no feed on this server: never retried", async () => {

@@ -534,9 +534,9 @@ async def test_stop_between_blobs_skips_the_rest(
     real = copies.ensure_image
     made: list[str] = []
 
-    async def then_stop(app: Any, uid: str, blob_id: str, dim: int) -> Any:
+    async def then_stop(app: Any, uid: str, blob_id: str, dim: int, project: Any = None) -> Any:
         made.append(blob_id)
-        result = await real(app, uid, blob_id, dim)
+        result = await real(app, uid, blob_id, dim, project)
         stop.set()
         return result
 

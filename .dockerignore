@@ -11,3 +11,6 @@ docs
 .github
 CHANGELOG.md
 SECURITY.md
+.env*
+**/.env*
+compose.override.yml

@@ -98,6 +98,19 @@ async def delete_chat_rows(
     return result
 
 
+SWEEP_REMOVED_ENDPOINTS_SQL = (
+    "DELETE FROM endpoints WHERE removed_at IS NOT NULL"
+    " AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.endpoint_id = endpoints.id)"
+)
+
+
+async def sweep_removed_endpoints(conn: aiosqlite.Connection) -> int:
+    """Delete every removed endpoint no conversation uses any more; never a
+    live one. Inside the caller's transaction."""
+    cursor = await conn.execute(SWEEP_REMOVED_ENDPOINTS_SQL)
+    return cursor.rowcount
+
+
 async def _delete_chats(
     conn: aiosqlite.Connection, uid: str, chat_ids: Sequence[str], result: Deleted
 ) -> None:
@@ -124,6 +137,7 @@ async def _delete_chats(
         doomed = await cursor.fetchall()
     result.withdrawn = await mail.withdraw_deleted_chats(conn, uid, ids)
     await conn.execute(f"DELETE FROM conversations WHERE id IN ({marks})", ids)
+    await sweep_removed_endpoints(conn)
     if doomed:
         await conn.executemany(
             "DELETE FROM attachments WHERE id = ?", [(row["id"],) for row in doomed]
@@ -177,8 +191,9 @@ async def _delete_project(conn: aiosqlite.Connection, uid: str, project_id: str)
         " JOIN messages m ON m.id = a.message_id JOIN conversations c ON c.id = m.conversation_id"
         " WHERE c.project_id = ?"
         " UNION SELECT id, stored_path, size FROM attachments WHERE version_id IN"
-        "   (SELECT id FROM project_file_versions WHERE project_id = ?)",
-        (project_id, project_id),
+        "   (SELECT id FROM project_file_versions WHERE project_id = ?)"
+        " UNION SELECT id, stored_path, size FROM attachments WHERE sealed_for = ?",
+        (project_id, project_id, project_id),
     ) as cursor:
         doomed = await cursor.fetchall()
     async with conn.execute(
@@ -190,6 +205,7 @@ async def _delete_project(conn: aiosqlite.Connection, uid: str, project_id: str)
             "DELETE FROM attachments WHERE id = ?", [(row["id"],) for row in doomed]
         )
     await conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    await sweep_removed_endpoints(conn)
     result.projects = 1
     result.chats = len(chat_ids)
     result.attachments = len(doomed)

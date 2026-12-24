@@ -1,4 +1,4 @@
-FROM node:18-alpine AS web
+FROM node:24-alpine AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -7,9 +7,10 @@ RUN npm run build
 
 FROM python:3.12-slim
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml constraints.txt README.md LICENSE ./
 COPY bungalow/ bungalow/
-RUN pip install --no-cache-dir .
+# The versions the suite ran on (constraints.txt), whatever is newest today.
+RUN pip install --no-cache-dir -c constraints.txt .
 # main.py resolves web/dist relative to the working directory.
 COPY --from=web /web/dist web/dist
 # M8.10: glibc keeps freed multi-megabyte blocks (the data URLs and JSON
@@ -28,7 +29,7 @@ EXPOSE 8000
 # generation task is hub-owned and survives to be drained); the accepted
 # trade-off is that clients attached at shutdown miss the `cancelled`
 # terminal event and refetch on reconnect — the drain guarantees DB
-# integrity, not delivery. Budget: 3s here + the 5s drain bound
-# (streamhub.WIND_DOWN_TIMEOUT_S) + client close must fit inside the
-# container stop grace — compose.yml sets stop_grace_period above that sum.
+# integrity, not delivery. Budget: 3s here + the 5s shutdown waits + the
+# 5s drain bound (streamhub.WIND_DOWN_TIMEOUT_S) + client close must fit
+# inside the container stop grace — compose.yml sets stop_grace_period above that sum.
 CMD ["uvicorn", "--factory", "bungalow.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "3"]

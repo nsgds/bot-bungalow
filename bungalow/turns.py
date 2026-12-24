@@ -30,7 +30,7 @@ from typing import Any
 
 import aiosqlite
 
-from bungalow import attachments, filestore, mail
+from bungalow import attachments, codec, filestore, keyring, mail
 from bungalow.log import logger
 
 # What happens to the mail a taken-back turn carried: ``returned`` (the
@@ -179,7 +179,12 @@ def _own_autosave(text: str, content: str, seen: str | None) -> bool:
 
 
 def unclaimed_draft(
-    stored: str | None, content: str, *, seen: str | None = None, swept: str | None = None
+    stored: str | None,
+    content: str,
+    *,
+    seen: str | None = None,
+    swept: str | None = None,
+    claim: bool = True,
 ) -> str | None:
     """What of the stored draft a send of ``content`` leaves in place. None
     when it is the send's own autosave: NULL, equal to ``seen`` (the
@@ -187,8 +192,13 @@ def unclaimed_draft(
     text. ``swept`` alone when the send's pre-flight sweep put that text
     back on top of such an autosave (``swept + "\n" + autosave``, the
     rollback's merge). Otherwise all of it: another device's draft, or text
-    a sweep put back."""
-    if stored is None or _own_autosave(stored, content, seen):
+    a sweep put back. ``claim`` False (a Regenerate's re-send, whose text was
+    never typed): never the send's own, only an empty one counts as none."""
+    if stored is None or (not claim and not stored.strip(_WS)):
+        return None
+    if not claim:
+        return stored
+    if _own_autosave(stored, content, seen):
         return None
     if (
         swept
@@ -210,10 +220,11 @@ async def return_to_draft(
     reason: str = "returned",
     seen: str | None = None,
     swept: str | None = None,
+    claim: bool = True,
 ) -> Returned:
-    """``return_turn`` with the start row's text as the draft. ``seen`` and
-    ``swept`` decide, when the start row was never persisted, which stored
-    draft is the send's own autosave (``unclaimed_draft``)."""
+    """``return_turn`` with the start row's text as the draft. ``seen``,
+    ``swept`` and ``claim`` decide, when the start row was never persisted,
+    which stored draft is the send's own autosave (``unclaimed_draft``)."""
     return await return_turn(
         conn,
         conversation_id,
@@ -224,7 +235,32 @@ async def return_to_draft(
         release=release,
         seen=seen,
         swept=swept,
+        claim=claim,
     )
+
+
+def _whole_lines(stored: str, content: str) -> int:
+    """Where ``content`` stands in a draft as whole lines, or -1."""
+    return f"\n{stored}\n".find(f"\n{content}\n")
+
+
+def holds_text(stored: str | None, content: str) -> bool:
+    """Whether a message put back into the draft is still there: on top of
+    it, or under what an Undo put back since."""
+    return stored is not None and _whole_lines(stored, content) >= 0
+
+
+def without_text(stored: str | None, content: str) -> str | None:
+    """The draft as it was before ``content`` was put back into it; as it is
+    when it no longer holds it (another device's, or edited since). Of two
+    such lines the first goes: the one put back is on top."""
+    if stored is None or stored == content:
+        return None
+    at = _whole_lines(stored, content)
+    if at < 0:
+        return stored
+    before, after = stored[: max(0, at - 1)], stored[at + len(content) + 1 :]
+    return "\n".join(part for part in (before, after) if part) or None
 
 
 async def return_turn(
@@ -240,6 +276,7 @@ async def return_turn(
     settle: Settle | None = None,
     seen: str | None = None,
     swept: str | None = None,
+    claim: bool = True,
 ) -> Returned:
     """THE rollback: take a turn back out of the conversation — its file
     changes, its mail, its starting row and every row of it — and hand
@@ -312,6 +349,7 @@ async def return_turn(
             settle,
             seen=seen,
             swept=swept,
+            claim=claim,
         )
         await conn.commit()
     except BaseException:
@@ -335,6 +373,7 @@ async def _return_rows(
     *,
     seen: str | None = None,
     swept: str | None = None,
+    claim: bool = True,
 ) -> tuple[
     list[dict[str, str]], list[str], filestore.RevertReport | None, MailBack | None, str | None
 ]:
@@ -419,14 +458,18 @@ async def _return_rows(
     if content is None:
         pass  # an automatic turn: no draft, never merged into another's
     elif persisted:
-        await conn.execute(
-            "UPDATE conversations SET draft = CASE"
-            " WHEN :content = '' THEN draft"
-            " WHEN draft IS NULL OR draft = :content THEN :content"
-            " ELSE :content || char(10) || draft END"
-            " WHERE id = :id",
-            {"content": content, "id": conversation_id},
-        )
+        if content:
+            cursor = await conn.execute(
+                "SELECT draft FROM conversations WHERE id = ?", (conversation_id,)
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                draft = row["draft"]
+                merged = content if draft is None or draft == content else f"{content}\n{draft}"
+                await conn.execute(
+                    "UPDATE conversations SET draft = ? WHERE id = ?",
+                    (await codec.seal_for(conn, conversation_id, merged), conversation_id),
+                )
     elif content:
         # What looks like this send's own autosave is overwritten
         # (``unclaimed_draft``); anything else may be newer — another device
@@ -438,11 +481,14 @@ async def _return_rows(
         )
         row = await cursor.fetchone()
         if row is not None:
-            left = unclaimed_draft(row["draft"], content, seen=seen, swept=swept)
+            if not claim and holds_text(row["draft"], content):
+                merged = row["draft"]
+            else:
+                left = unclaimed_draft(row["draft"], content, seen=seen, swept=swept, claim=claim)
+                merged = content if left is None or left == content else f"{content}\n{left}"
             await conn.execute(
                 "UPDATE conversations SET draft = ? WHERE id = ?",
-                (content if left is None or left == content else f"{content}\n{left}",
-                 conversation_id),
+                (await codec.seal_for(conn, conversation_id, merged), conversation_id),
             )
     stored: str | None = None
     if content is not None:
@@ -572,9 +618,14 @@ async def sweep_unfinished(
     lone: dict[str, bool | list[str]] = (
         {"lone_auto": True} if startup or lone_auto else {"lone_auto": pending} if pending else {}
     )
+    locked: list[str] = []
     for chat, turn_id in await unfinished_turns(
         conn, None if startup else [conversation_id], **lone
     ):
+        project_id = await codec.project_of(conn, chat)
+        if codec.is_encrypted(project_id) and not keyring.has_key(project_id or ""):
+            locked.append(chat)
+            continue
         cursor = await conn.execute(
             "SELECT content, origin FROM messages WHERE id = ? AND conversation_id = ?",
             (turn_id, chat),
@@ -630,6 +681,12 @@ async def sweep_unfinished(
             swept.files.add(returned.files)
     if swept.count:
         logger.info("unfinished turns swept back to their drafts: %d", swept.count)
+    if locked:
+        logger.info(
+            "unfinished turns left for their project's unlock: %d chats=%s",
+            len(locked),
+            ",".join(sorted(set(locked))),
+        )
     if (
         conversation_id is not None
         and not live(conversation_id)

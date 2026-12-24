@@ -139,11 +139,11 @@ describe("meterLabel / meterTitle", () => {
 
   it("measured: leads with the model's count, then names each estimated part", () => {
     expect(meterTitle(meterFigures(CONTEXT, 40))).toBe(
-      "12,000 tokens reported by the model at its last response, plus an estimated 400 for that response and 10 for your draft. Roughly 12,410 of 126,720.",
+      "12,000 tokens based on the model's count at its last response, plus an estimated 400 for that response and 10 for your draft. Roughly 12,410 of 126,720.",
     );
     /* No draft: the draft clause goes. */
     expect(meterTitle(meterFigures(CONTEXT, 0))).toBe(
-      "12,000 tokens reported by the model at its last response, plus an estimated 400 for that response. Roughly 12,400 of 126,720.",
+      "12,000 tokens based on the model's count at its last response, plus an estimated 400 for that response. Roughly 12,400 of 126,720.",
     );
     /* Attachments waiting in the composer are named, with or without a draft. */
     expect(meterTitle(meterFigures(CONTEXT, 0, 1000))).toContain(
@@ -154,7 +154,7 @@ describe("meterLabel / meterTitle", () => {
     );
     /* Nothing estimated at all: just the count and the total. */
     expect(meterTitle(meterFigures({ ...CONTEXT, added_estimate: 0 }, 0))).toBe(
-      "12,000 tokens reported by the model at its last response. Roughly 12,000 of 126,720.",
+      "12,000 tokens based on the model's count at its last response. Roughly 12,000 of 126,720.",
     );
   });
 
@@ -164,10 +164,10 @@ describe("meterLabel / meterTitle", () => {
     expect(figures.added).toBe(1210);
     expect(figures.used).toBe(13210);
     expect(meterTitle(figures)).toBe(
-      "12,000 tokens reported by the model at its last response, plus an estimated 400 for that response, 10 for your draft and 800 for the messages from other chats waiting here. Roughly 13,210 of 126,720.",
+      "12,000 tokens based on the model's count at its last response, plus an estimated 400 for that response, 10 for your draft and 800 for the messages from other chats waiting here. Roughly 13,210 of 126,720.",
     );
     expect(meterTitle(meterFigures({ ...CONTEXT, added_estimate: 0 }, 0, 0, 800))).toBe(
-      "12,000 tokens reported by the model at its last response, plus an estimated 800 for the messages from other chats waiting here. Roughly 12,800 of 126,720.",
+      "12,000 tokens based on the model's count at its last response, plus an estimated 800 for the messages from other chats waiting here. Roughly 12,800 of 126,720.",
     );
     expect(meterTitle(meterFigures({ ...CONTEXT, measured: null, source: "estimate" }, 0, 0, 800))).toBe(
       "Not yet counted by the model. Roughly 1,200 of 126,720, estimated, 800 of it for the messages from other chats waiting here.",

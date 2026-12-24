@@ -8,14 +8,17 @@ form of each call, and the estimators that count tools."""
 import asyncio
 import json
 import string
+from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx
 import pytest
 from fake_openai import FakeOpenAI
 from test_upstream import MESSAGES, client_for, endpoint_row, model_row
 
 from bungalow import upstream
 from bungalow.upstream import (
+    CUT,
     TOOL_ARGUMENTS_MAX_CHARS,
     TOOL_CALLS_ACCUMULATED_MAX,
     _request_body,
@@ -294,8 +297,8 @@ async def test_a_stream_that_just_ends_has_no_finish_raw(fake: FakeOpenAI) -> No
         done_frame=False,
     )
     done = await done_of(fake)
-    # What is persisted keeps its default; what the loop reads doesn't.
-    assert done["finish_reason"] == "stop"
+    # What is persisted says it was cut off; what the loop reads, nothing.
+    assert done["finish_reason"] == CUT
     assert done["finish_raw"] is None
     assert step_calls(done).cut
 
@@ -546,3 +549,58 @@ async def test_strict_replay_refuses_what_the_engines_refuse(fake: FakeOpenAI) -
                 assert not ok and exc.status == 400
             else:
                 assert ok
+
+
+# --- line ends, and what only looks like one ----------------------------------------
+
+
+class Pieces(httpx.AsyncByteStream):
+    def __init__(self, body: bytes, size: int) -> None:
+        self.body, self.size = body, size
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for at in range(0, len(self.body), self.size):
+            yield self.body[at : at + self.size]
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7, 4096])
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+async def test_a_reply_keeps_every_character_whatever_the_chunks(size: int, end: str) -> None:
+    said = "one\u2028two\u2029three\u0085four\x0bfive\x1csix — 王 😀"
+    frames = [
+        {"choices": [{"delta": {"content": part}}]} for part in (said[:9], said[9:20], said[20:])
+    ]
+    frames.append({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+    body = "".join(f"data: {json.dumps(f, ensure_ascii=False)}{end}{end}" for f in frames)
+    body += f"data: [DONE]{end}{end}"
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        headers = {"content-type": "text/event-stream"}
+        return httpx.Response(200, headers=headers, stream=Pieces(body.encode(), size))
+
+    async with client_for(httpx.MockTransport(respond)) as client:
+        events = [
+            event
+            async for event in chat_completion_stream(
+                endpoint_row(), model_row(), MESSAGES, client=client
+            )
+        ]
+    assert events[-1]["content"] == said
+    assert events[-1]["finish_reason"] == "stop"
+
+
+async def test_a_last_line_without_an_end_is_read() -> None:
+    body = b'data: {"choices": [{"delta": {"content": "whole"}, "finish_reason": "stop"}]}'
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        headers = {"content-type": "text/event-stream"}
+        return httpx.Response(200, headers=headers, stream=Pieces(body, 5))
+
+    async with client_for(httpx.MockTransport(respond)) as client:
+        events = [
+            event
+            async for event in chat_completion_stream(
+                endpoint_row(), model_row(), MESSAGES, client=client
+            )
+        ]
+    assert events[-1]["content"] == "whole"

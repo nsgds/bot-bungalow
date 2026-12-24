@@ -121,6 +121,24 @@ def test_write_file_leftovers_go_once_old(tmp_path: Path) -> None:
     assert young.exists() and stored.exists()
 
 
+def test_a_sealed_render_scratch_folder_goes_once_old(tmp_path: Path) -> None:
+    stored = attachments.write_file(tmp_path, "attachments/alice/a.pdf", b"kept")
+    old = stored.with_name(".tmp-old")
+    (old / "nested").mkdir(parents=True)
+    (old / "nested" / "page-1.png").write_bytes(b"pg")
+    (old / "page-2.png").write_bytes(b"pg2")
+    age(old, 2 * HOUR)
+    young = stored.with_name(".tmp-young")
+    young.mkdir()
+    (young / "page-1.png").write_bytes(b"pg")
+    stray = stored.with_name(".tmp-file")
+    stray.write_bytes(b"f")
+    age(stray, 2 * HOUR)
+    assert attachments.sweep_partials(tmp_path, filestore.PART_TTL_S) == {"count": 2, "bytes": 5}
+    assert not old.exists()
+    assert young.exists() and stray.exists() and stored.exists()
+
+
 # --- row-less blobs and the brake ---------------------------------------------------
 
 

@@ -653,7 +653,7 @@ async def test_a_chat_delete_takes_back_its_unfinished_turn_under_the_lock(
 # --- what later requests carry of a write --------------------------------------------------
 
 
-async def test_later_requests_replay_a_stand_in_for_written_content(
+async def test_later_replies_replay_a_stand_in_for_written_content(
     app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
 ) -> None:
     from pdf_fixtures import simple_pdf
@@ -690,20 +690,21 @@ async def test_later_requests_replay_a_stand_in_for_written_content(
     assert first_stand_in == (
         "[150 lines, 2.8 KB, saved as version 1 of a.md; read_file shows them]"
     )
-    assert replayed(requests[1])["w1"]["content"] == first_stand_in
+    # Within its own reply each part replays as sent.
+    assert replayed(requests[1])["w1"]["content"] == first
     last = replayed(requests[3])
-    assert last["w1"]["content"] == first_stand_in
-    assert last["w2"]["text"] == (
-        f"[150 lines, {size_of(len(second))}, saved as version 2 of a.md; read_file shows them]"
-    )
-    assert "first part line 3" not in json.dumps(requests[2])
+    assert last["w1"]["content"] == first
+    assert last["w2"]["text"] == second
     assert replayed(requests[3])["bad"]["content"] == first
-    # The next turn replays them alike; a refused write, whose result asks
-    # for its content again, and edit_file's texts go as stored.
+    # The next turn replays them as stand-ins; a refused write, whose result
+    # asks for its content again, and edit_file's texts go as stored.
     answer(fake_openai, "again")
     assert (await send(client, conversation_id, "more")).status_code == 201
     later = replayed(bodies(fake_openai)[-1])
     assert later["w1"]["content"] == first_stand_in
+    assert later["w2"]["text"] == (
+        f"[150 lines, {size_of(len(second))}, saved as version 2 of a.md; read_file shows them]"
+    )
     assert later["bad"]["content"] == first
     edited = next(v for v in later.values() if "old_text" in v)
     assert edited == {"path": "a.md", "old_text": "first part line 7\n", "new_text": "7\n"}

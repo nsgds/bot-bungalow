@@ -79,7 +79,7 @@ async def test_migration_009_adds_context_probes_with_cascade(tmp_path: Path) ->
     await run_migrations(db_file, MIGRATIONS_DIR)
     db = await connect(db_file)
     try:
-        assert int((await (await db.execute("PRAGMA user_version")).fetchone())[0]) == 25
+        assert int((await (await db.execute("PRAGMA user_version")).fetchone())[0]) == 33
         await db.execute(
             "INSERT INTO context_probes (endpoint_id, model, ran_at, result)"
             " VALUES ('e', 'm', 't1', '{}')"

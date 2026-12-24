@@ -90,7 +90,7 @@ async def test_migration_024_stamps_every_project_as_seen_at_the_deploy(tmp_path
     db, before, start, end = await _migrated(tmp_path)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         for table, rows in before.items():
             columns = {"projects": PROJECT_ROWS, "project_file_versions": VERSION_ROWS}[table]
             cursor = await db.execute(f"SELECT {columns} FROM {table} ORDER BY id")

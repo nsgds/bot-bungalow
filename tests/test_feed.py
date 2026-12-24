@@ -13,11 +13,13 @@ goes off, and all end at ``close``."""
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from conftest import as_user, seed_model, set_project_mode
+from conftest import app_with, as_user, seed_model, set_project_mode
+from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 from feed_fixtures import open_feed
 from mail_fixtures import answer_row, app_db, send_note, send_request, start_turn, step_row
@@ -204,6 +206,7 @@ async def test_an_automatic_turn_says_whom_it_answers_and_runs_in_its_project(
             "auto_paused": None,
             "paused": [],
             "needs_you": 0,
+            "key_until": None,
         }
         assert state["chats"][chat] == {
             "project": project,
@@ -366,6 +369,7 @@ async def test_a_projects_pauses_and_held_questions_reach_the_feed(
             "auto_paused": "stopped",
             "paused": paused,
             "needs_you": 1,
+            "key_until": None,
         }
         assert (await snapshot(client))["projects"][project] == {
             "running": None,
@@ -374,6 +378,7 @@ async def test_a_projects_pauses_and_held_questions_reach_the_feed(
             "auto_paused": "stopped",
             "paused": paused,
             "needs_you": 1,
+            "key_until": None,
         }
         await execute(app, "UPDATE projects SET auto_paused = NULL WHERE id = ?", project)
         await execute(app, "UPDATE mail_chains SET paused = NULL")
@@ -658,6 +663,7 @@ async def test_deleting_a_project_takes_its_pauses_and_held_questions_off_the_fe
             "auto_paused": None,
             "paused": [],
             "needs_you": 0,
+            "key_until": None,
         }
 
 
@@ -704,3 +710,28 @@ async def test_a_run_paused_at_its_shared_changes_says_what_allow_adds(
         ("ch", "changes", 32),  # one reply's file changes, the limit in force
         ("ch2", "restart", None),  # Resume lifts it: nothing to add
     ]
+
+
+async def test_shutdown_waits_for_a_re_read_under_way(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Left behind, its database thread would report to a loop that is gone."""
+    entered, finished = asyncio.Event(), []
+    real = feed_module.chat_marks
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await asyncio.sleep(0.1)
+        found = await real(*args, **kwargs)
+        finished.append(True)
+        return found
+
+    async with app_with(tmp_path, FakeOpenAI(models=["test-model"])) as (app, client):
+        project = await new_project(client)
+        async with open_feed(app) as stream:
+            assert (await stream.event())["type"] == "snapshot"
+            monkeypatch.setattr(feed_module, "chat_marks", slow)
+            feed.refresh("alice", project_id=project)
+            await asyncio.wait_for(entered.wait(), 5)
+    assert finished == [True]
+    assert not feed._workers

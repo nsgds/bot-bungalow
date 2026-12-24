@@ -99,7 +99,7 @@ async def test_migration_017_keeps_every_row_and_adds_an_empty_copy_dim(tmp_path
     db, before = await _migrated(tmp_path)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert (await cursor.fetchone())[0] == 25
+        assert (await cursor.fetchone())[0] == 33
         cursor = await db.execute(f"SELECT {COLUMNS} FROM attachments ORDER BY id")
         assert [tuple(row) for row in await cursor.fetchall()] == before
         cursor = await db.execute("SELECT COUNT(*), COUNT(copy_dim) FROM attachments")

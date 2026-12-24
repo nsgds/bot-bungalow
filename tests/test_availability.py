@@ -20,10 +20,21 @@ from conftest import app_with, as_admin, as_user, seed_model
 from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 
+from bungalow import availability as availability_module
 from bungalow import upstream
-from bungalow.availability import INCONCLUSIVE_REASONS, classify_listing_failure
+from bungalow.availability import (
+    INCONCLUSIVE_REASONS,
+    LISTED_NOTHING_TAIL_S,
+    classify_listing_failure,
+)
 from bungalow.db import connect, db_path
-from bungalow.upstream import UpstreamRejected, UpstreamTimeout, UpstreamUnreachable
+from bungalow.streamhub import hub
+from bungalow.upstream import (
+    UpstreamInterrupted,
+    UpstreamRejected,
+    UpstreamTimeout,
+    UpstreamUnreachable,
+)
 
 # The probe timeout the matrix runs under: a listing parked longer than this
 # is the read-timeout row, without a 5 s wait.
@@ -162,9 +173,16 @@ def test_classify_listing_failure_table() -> None:
         None,
         "upstream_error",
     )
+    assert classify_listing_failure(UpstreamInterrupted("reset")) == (None, "probe_interrupted")
     for status in (503, 500, 429, 404, 401, 400):
         assert classify_listing_failure(UpstreamRejected(status, "x")) == unreachable, status
-    assert INCONCLUSIVE_REASONS == {"probe_timeout", "upstream_timeout", "upstream_error"}
+    assert INCONCLUSIVE_REASONS == {
+        "probe_timeout",
+        "probe_interrupted",
+        "upstream_timeout",
+        "upstream_error",
+        "listed_nothing",
+    }
 
 
 # --- the mapping table, end to end -------------------------------------------
@@ -213,6 +231,13 @@ MATRIX = [
         id="connect_timeout",
     ),
     pytest.param(Scenario(_slow, None, "probe_timeout"), id="read_timeout"),
+    pytest.param(
+        Scenario(_down(httpx.ReadError), None, "probe_interrupted"), id="read_reset"
+    ),
+    pytest.param(
+        Scenario(_down(httpx.RemoteProtocolError), None, "probe_interrupted"),
+        id="protocol_error",
+    ),
     pytest.param(Scenario(_status(504), None, "upstream_timeout"), id="http_504"),
     pytest.param(Scenario(_status(502), None, "upstream_error"), id="http_502"),
     pytest.param(Scenario(_status(503), False, "endpoint_unreachable"), id="http_503"),
@@ -526,3 +551,257 @@ async def test_send_refuses_on_false_alone_and_proceeds_when_inconclusive(
     assert response.status_code == 201, response.text
     assert response.json()["assistant_message"]["content"] == "ok"
     assert len(fake_openai.completion_bodies()) == 1
+
+
+# --- M14: an empty listing while Bungalow's own request runs ------------------
+#
+# Some servers list NOTHING while busy with a prefill. An empty listing is
+# inconclusive only while Bungalow itself has a request open on the endpoint
+# (a hub generation of anyone's, a wizard run, a context probe) or ended one
+# within LISTED_NOTHING_TAIL_S; otherwise it stays definitive.
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(availability_module.activity, "_clock", fake)
+    return fake
+
+
+async def _hold_generation(uid: str = "bob", endpoint_id: str = "ep-1") -> asyncio.Event:
+    """Register a generation on the endpoint in the hub, for another person's
+    conversation, until the returned event is set."""
+    release = asyncio.Event()
+
+    async def run(_generation: object) -> None:
+        await release.wait()
+
+    hub.start(f"held-{uuid4().hex}", run, uid=uid, endpoint_id=endpoint_id)
+    await asyncio.sleep(0)
+    return release
+
+
+async def _settle(release: asyncio.Event) -> None:
+    release.set()
+    for _ in range(20):
+        if not any(g.conversation_id.startswith("held-") for g in hub.generations()):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("held generation did not end")
+
+
+async def test_empty_listing_with_nothing_in_flight_is_definitive(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+) -> None:
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+    fake_openai.models.clear()
+    assert await availability(client, conversation_id) == {
+        "available": False,
+        "reason": "model_not_listed",
+    }
+    assert await picker(client) == [("test-model", False)]
+
+
+async def test_empty_listing_while_another_persons_generation_runs_is_inconclusive(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+) -> None:
+    """Process-wide: bob's generation on the endpoint proves it running for
+    alice's picker and availability."""
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+    fake_openai.models.clear()
+    release = await _hold_generation(uid="bob")
+    try:
+        assert await availability(client, conversation_id) == {
+            "available": None,
+            "reason": "listed_nothing",
+        }
+        assert await picker(client) == [("test-model", None)]
+    finally:
+        await _settle(release)
+
+
+async def test_generation_on_another_endpoint_proves_nothing(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+) -> None:
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+    fake_openai.models.clear()
+    release = await _hold_generation(endpoint_id="ep-other")
+    try:
+        assert (await availability(client, conversation_id))["available"] is False
+    finally:
+        await _settle(release)
+
+
+async def test_empty_listing_during_a_wizard_or_probe_run_is_inconclusive(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+) -> None:
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+    fake_openai.models.clear()
+    assert (await availability(client, conversation_id))["available"] is False
+    for key in (("ep-1", "test-model"), ("ep-1", "test-model", "measure-context")):
+        app.state.wizard_progress[key] = {}
+        try:
+            assert await availability(client, conversation_id) == {
+                "available": None,
+                "reason": "listed_nothing",
+            }, key
+        finally:
+            del app.state.wizard_progress[key]
+
+
+async def test_tail_after_the_last_request_then_definitive(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI, clock: _Clock
+) -> None:
+    """A stopped prefill keeps the engine busy a few seconds: an empty
+    listing stays inconclusive for the tail after Bungalow's request ends,
+    and is definitive past it — a really stopped endpoint still hides."""
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+    fake_openai.models.clear()
+    release = await _hold_generation()
+    await _settle(release)
+    clock.now += LISTED_NOTHING_TAIL_S - 1
+    assert (await availability(client, conversation_id))["reason"] == "listed_nothing"
+    clock.now += 2
+    assert await availability(client, conversation_id) == {
+        "available": False,
+        "reason": "model_not_listed",
+    }
+
+
+async def test_a_non_empty_listing_does_not_end_the_tail(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI, clock: _Clock
+) -> None:
+    """A busy server's empty listings are intermittent: empty, full, empty
+    inside the tail stays inconclusive."""
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+    release = await _hold_generation()
+    await _settle(release)
+    fake_openai.models.clear()
+    assert (await availability(client, conversation_id))["reason"] == "listed_nothing"
+    fake_openai.models[:] = ["test-model"]
+    assert (await availability(client, conversation_id))["available"] is True
+    fake_openai.models.clear()
+    clock.now += 5
+    assert (await availability(client, conversation_id))["reason"] == "listed_nothing"
+
+
+async def test_wizard_and_probe_ends_start_the_tail(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI, clock: _Clock
+) -> None:
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+    fake_openai.models.clear()
+    availability_module.activity.ended("ep-1")
+    assert (await availability(client, conversation_id))["reason"] == "listed_nothing"
+
+
+async def test_send_proceeds_on_an_empty_listing_while_another_generation_runs(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+) -> None:
+    """The reported bug: a second chat's send while the endpoint lists
+    nothing mid-prefill goes out instead of 409. Control: the same empty
+    listing with nothing in flight refuses."""
+    await seed_model(app)
+    conversation_id = await make_conversation(client)
+    fake_openai.models.clear()
+    response = await client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"content": "hello?"},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 409
+    release = await _hold_generation(uid="bob")
+    try:
+        response = await client.post(
+            f"/api/conversations/{conversation_id}/messages",
+            json={"content": "hello?"},
+            headers=as_user("alice"),
+        )
+        assert response.status_code == 201, response.text
+    finally:
+        await _settle(release)
+
+
+async def test_admin_discovery_reports_the_raw_listing(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+) -> None:
+    """The admin endpoint page is not judged: an empty listing there reads
+    as not listed even while a generation runs."""
+    await seed_model(app)
+    fake_openai.models.clear()
+    release = await _hold_generation()
+    try:
+        response = await client.get("/api/admin/endpoints/ep-1", headers=as_admin())
+        assert response.status_code == 200
+        assert response.json()["reachable"] is True
+        statuses = {m["model"]: m["status"] for m in response.json()["models"]}
+        assert statuses["test-model"] == "not_listed"
+    finally:
+        await _settle(release)
+
+
+async def test_silent_endpoints_are_waited_for_together_and_one_that_raises_costs_only_itself(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bungalow.routes import models as models_routes
+
+    await seed_model(app)
+    for number in range(2, 6):
+        await seed_model(
+            app, endpoint_id=f"ep-{number}", model="m", base_url=f"http://host{number}/v1"
+        )
+    waiting = 0
+    together = asyncio.Event()
+
+    async def listing(endpoint: dict[str, str], *, client: httpx.AsyncClient) -> list[str]:
+        nonlocal waiting
+        waiting += 1
+        if waiting == 5:
+            together.set()
+        await asyncio.wait_for(together.wait(), 5)  # one after another never gets here
+        if "host3" in endpoint["base_url"]:
+            raise UnicodeEncodeError("ascii", "\u2026", 0, 1, "a pasted key")
+        return ["m", "test-model"]
+
+    monkeypatch.setattr(availability_module.upstream, "list_models", listing)
+    assert models_routes.probe_listing is availability_module.probe_listing
+    response = await client.get("/api/models", headers=as_user("alice"))
+    assert response.status_code == 200, response.text
+    live = {row["endpoint_id"]: row["live"] for row in response.json()}
+    assert live == {"ep-1": True, "ep-2": True, "ep-3": False, "ep-4": True, "ep-5": True}
+
+
+@pytest.mark.parametrize("key", ["sk-abc\u2026", "\u201csk\u201d", "sk\nabc", "sk\x7f"])
+async def test_a_key_no_header_carries_is_refused_and_a_stored_one_named(
+    app: FastAPI, client: httpx.AsyncClient, key: str
+) -> None:
+    body = {"name": "E", "base_url": "http://fake", "api_key": key}
+    refused = await client.post("/api/admin/endpoints", json=body, headers=as_admin())
+    assert refused.status_code == 422
+    assert "plain characters only" in refused.text
+    assert "input" not in refused.json()["detail"][0]  # the key isn't sent back
+    trimmed = body | {"api_key": "  sk-abc\n"}
+    made = await client.post("/api/admin/endpoints", json=trimmed, headers=as_admin())
+    assert made.status_code == 201, made.text
+    detail = f"/api/admin/endpoints/{made.json()['id']}"
+    assert (await client.get(detail, headers=as_admin())).json()["key_unusable"] is False
+    # One stored by an earlier version: that endpoint alone is out.
+    await seed_model(app, api_key=key)
+    shown = (await client.get("/api/admin/endpoints/ep-1", headers=as_admin())).json()
+    assert (shown["reachable"], shown["key_unusable"]) == (False, True)
+    models = await client.get("/api/models", headers=as_user("alice"))
+    assert [row["live"] for row in models.json()] == [False]

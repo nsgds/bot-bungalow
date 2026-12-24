@@ -92,6 +92,12 @@ export function pauseBanner(chain: PausedChain): PauseBanner {
       return { text: "Automatic replies paused by a restart.", go: "Resume", action: "resume" };
     case "mode_off":
       return { text: "Automatic replies paused while Project Mode was off.", go: "Resume", action: "resume" };
+    case "key":
+      return {
+        text: "Automatic replies paused — the project's key is no longer on the server. Resume to continue (for up to 30 minutes).",
+        go: "Resume",
+        action: "resume",
+      };
     default:
       return { text: `Automatic replies paused — ${since} wait until you resume them.`, go: "Resume", action: "resume" };
   }

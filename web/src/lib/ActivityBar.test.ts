@@ -383,7 +383,7 @@ describe("the activity bar", () => {
     expect(button("1 paused · Show")).not.toBeNull();
   });
 
-  it("everything a restart paused shares one banner and one Resume", async () => {
+  it("everything a restart (or the key leaving) paused shares one banner and one Resume", async () => {
     mountBar();
     deliverFeedEvent(
       snapshot({
@@ -391,6 +391,8 @@ describe("the activity bar", () => {
           budgetPause({ chain: "k1", reason: "restart" }),
           budgetPause({ chain: "k2", reason: "restart" }),
           budgetPause({ chain: "k3", reason: "mode_off" }),
+          budgetPause({ chain: "k4", reason: "key", first_words: "" }),
+          budgetPause({ chain: "k5", reason: "key", first_words: "" }),
         ],
       }),
     );
@@ -398,11 +400,12 @@ describe("the activity bar", () => {
     expect([...document.querySelectorAll(".activity-banner-text")].map(text)).toEqual([
       "Automatic replies paused by a restart.",
       "Automatic replies paused while Project Mode was off.",
+      "Automatic replies paused — the project's key is no longer on the server. Resume to continue (for up to 30 minutes).",
     ]);
     button("Resume")!.click();
     await until(() => state.calls.length === 2, "both resumed");
     expect(state.calls.sort()).toEqual(["resume p1 k1", "resume p1 k2"]);
-    await until(() => document.querySelectorAll(".activity-banner").length === 1, "one banner left");
+    await until(() => document.querySelectorAll(".activity-banner").length === 2, "two banners left");
   });
 
   it("a failure is said; a refusal that the state already moved (409) applies nothing, re-reads the feed, and says so", async () => {

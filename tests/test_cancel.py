@@ -676,6 +676,7 @@ async def test_a_stop_while_connecting_returns_the_merged_draft_another_tab_type
         assert (await cancel(client, conversation_id)).status_code == 200
     finally:
         release.set()
+    response = await task
     stored = (await get_detail(client, conversation_id))["draft"]
     assert stored == f"go\n{OTHER_TAB}"
-    assert sse_events((await task).text) == [{"type": "cancelled", "draft": stored, "steps": 0}]
+    assert sse_events(response.text) == [{"type": "cancelled", "draft": stored, "steps": 0}]

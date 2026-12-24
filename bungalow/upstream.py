@@ -15,7 +15,7 @@ import secrets
 import string
 import unicodedata
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -89,6 +89,13 @@ class UpstreamTimeout(UpstreamUnreachable):
     def __init__(self, message: str, *, connect: bool = False) -> None:
         super().__init__(message)
         self.connect = connect
+
+
+class UpstreamInterrupted(UpstreamUnreachable):
+    """The connection was made and then broke: a reset, a protocol error or a
+    write error. Raised only by ``list_models``, whose callers read it as
+    inconclusive (the host answered); a subclass so every
+    ``UpstreamUnreachable`` handler still applies."""
 
 
 class UpstreamRejected(Exception):
@@ -331,9 +338,20 @@ def _url(endpoint: Mapping[str, Any], path: str) -> str:
 
 def _headers(endpoint: Mapping[str, Any]) -> dict[str, str]:
     api_key = _field(endpoint, "api_key")
-    if api_key:
-        return {"Authorization": f"Bearer {api_key}"}
-    return {}
+    if not api_key:
+        return {}
+    if bad_key(api_key):
+        raise UpstreamUnreachable(BAD_KEY)
+    return {"Authorization": f"Bearer {api_key}"}
+
+
+BAD_KEY = "this endpoint's API key holds a character that can't be sent: enter it again"
+
+
+def bad_key(api_key: str) -> bool:
+    """A header carries printable ASCII alone: a pasted "…", a curly quote or
+    a line break can't be sent."""
+    return any(not " " <= char <= "~" for char in api_key)
 
 
 class _BodyStream:
@@ -593,7 +611,9 @@ async def list_models(
     instead — the host answered the TCP handshake and then took longer than
     ``PROBE_TIMEOUT_S`` to list, which a busy engine does; callers treat that
     as inconclusive, not as absence (before M4 it collapsed into
-    ``UpstreamUnreachable`` and a slow listing hid healthy models). Uses
+    ``UpstreamUnreachable`` and a slow listing hid healthy models). M14: a
+    reset, protocol or write error after connecting is
+    ``UpstreamInterrupted``, inconclusive the same way. Uses
     ``PROBE_TIMEOUT_S``, not the client's generation timeout: this is the
     availability probe.
     """
@@ -607,6 +627,8 @@ async def list_models(
         raise UpstreamUnreachable(str(exc)) from exc
     except httpx.TimeoutException as exc:
         raise UpstreamTimeout(str(exc), connect=False) from exc
+    except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
+        raise UpstreamInterrupted(str(exc)) from exc
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise UpstreamUnreachable(str(exc)) from exc
     if response.is_error:
@@ -737,16 +759,6 @@ def _request_body(
     return body
 
 
-def _parse_reasoning(message: Mapping[str, Any]) -> tuple[str, str | None]:
-    # Both field names checked (engines disagree), first non-empty wins;
-    # inline <think> is the fallback only when neither field carried anything.
-    content = message.get("content") or ""
-    reasoning = message.get("reasoning_content") or message.get("reasoning")
-    if reasoning:
-        return content, str(reasoning).strip() or None
-    return split_reasoning(content)
-
-
 async def chat_completion(
     endpoint: Mapping[str, Any],
     model_settings: Mapping[str, Any],
@@ -758,96 +770,32 @@ async def chat_completion(
     size: int | None = None,
     extra_body: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Non-streaming ``POST {base_url}/v1/chat/completions``.
-
-    ONE-SHOT ONLY: sends always stream (``chat_completion_stream``), so no
-    route calls this for a user message. Its caller is the compaction task
-    (``routes.conversations``), which needs one buffered summary rather
-    than a relayed stream; any future tool-ish one-shot call belongs here
-    too.
-
-    ``endpoint`` and ``model_settings`` are their table rows as mappings.
-    Sends ``model=model_settings['model']``, ``messages``, ``stream=False``,
-    and ALWAYS an explicit output cap — never relying on engine defaults —
-    under the parameter named by ``endpoint['output_cap_param']``, with value::
-
-        min(model_settings['max_output_tokens'],
-            model_settings['context_length'] - size - CLAMP_MARGIN_TOKENS)
-
-    floored at ``CLAMP_FLOOR_TOKENS``, where ``size`` is the caller's
-    ``prompt_size`` reckoning (``est_prompt_tokens`` of the messages, each
-    picture at the row's cost, when not given) — unless ``output_cap`` is
-    given (compaction's summary budget),
-    which is sent verbatim, below the floor included. One cap: the gates
-    reserve it plus the margin, so an admitted send gets the whole cap.
-
-    ``fragment_for_level(model_settings, reasoning_level)`` is shallow-merged
-    into the request body — fragment keys win, including over the cap param;
-    ``None`` is a plain request — and ``extra_body`` is merged LAST, over the
-    fragment (no current caller passes one; kept for a one-shot caller that
-    needs an arbitrary form). Sends no ``stream_options``: a buffered
-    completion carries ``usage`` unasked.
-
-    Reasoning is post-parsed from ``choices[0].message.reasoning_content`` OR
-    ``.reasoning`` (first non-empty wins, in that order), falling back to an
-    inline leading ``<think>`` block in content via ``split_reasoning`` —
-    whatever the level: responses carry reasoning wherever they like.
-
-    Returns ``{"content": str, "reasoning": str | None, "finish_reason":
-    str, "prompt_tokens": int | None}`` — content with any inline think block
-    already removed; ``prompt_tokens`` is the body's
-    ``usage.prompt_tokens`` when it is an int, else None (``_prompt_tokens``).
-
-    No wall-clock bound (removed in M1.5 with always-stream): only the shared
-    client's timeouts apply — the connect timeout, plus per-read timeouts
-    when ``upstream_timeout_s`` is positive. A byte-trickling body can
-    therefore run long; acceptable for a probe an admin is watching, which is
-    exactly why routes must not use this for sends.
-
-    Raises ``UpstreamUnreachable`` on transport/protocol errors and
-    unparseable base_urls — ``UpstreamTimeout`` (a subclass) on httpx
-    timeouts — and ``UpstreamRejected(status, scrubbed_detail)`` on non-2xx
-    responses.
-    """
-    body = _request_body(
-        endpoint,
-        model_settings,
-        messages,
-        stream=False,
-        reasoning_level=reasoning_level,
-        output_cap=output_cap,
-        size=size,
-        extra_body=extra_body,
-    )
-    stream = _BodyStream(body)
-    scrub = _scrub_shape(messages)
-    # M8.10: from here the encoder is the last holder of the images; they go
-    # as the body goes, not when the (possibly long) completion returns.
-    del body, messages
-    try:
-        response = await client.post(
-            _url(endpoint, "/v1/chat/completions"),
-            content=stream,
-            headers=stream.headers(endpoint),
+    """One completion, read whole: ``chat_completion_stream`` collected, for
+    a caller with no reader to show it to (Compact's summary). Streamed all
+    the same, so ``upstream_timeout_s`` stays what it says, a bound on the
+    gaps, and a long summary isn't cut at it. The arguments and what it
+    raises are the stream's; ``output_cap`` lowers the row's for this
+    request. Returns ``{"content", "reasoning", "finish_reason",
+    "prompt_tokens"}`` as the stream's ``done`` has them (``CUT`` for one
+    whose stream just ended)."""
+    async with aclosing(
+        chat_completion_stream(
+            endpoint,
+            model_settings,
+            messages,
+            client=client,
+            reasoning_level=reasoning_level,
+            output_cap=output_cap,
+            size=size,
+            extra_body=extra_body,
         )
-    except httpx.TimeoutException as exc:
-        raise UpstreamTimeout(str(exc), connect=isinstance(exc, httpx.ConnectTimeout)) from exc
-    except (httpx.HTTPError, httpx.InvalidURL) as exc:
-        raise UpstreamUnreachable(str(exc)) from exc
-    if response.is_error:
-        raise _rejected(response, scrub, endpoint)
-    try:
-        payload = response.json()
-        choice = payload["choices"][0]
-        content, reasoning = _parse_reasoning(choice["message"])
-        return {
-            "content": content,
-            "reasoning": reasoning,
-            "finish_reason": choice.get("finish_reason") or "stop",
-            "prompt_tokens": _prompt_tokens(payload),
-        }
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise UpstreamRejected(response.status_code, "malformed completion response") from exc
+    ) as events:
+        del messages  # the stream's alone, so their images go with its body
+        async for event in events:
+            if event["type"] == "done":
+                kept = ("content", "reasoning", "finish_reason", "prompt_tokens")
+                return {key: event[key] for key in kept}
+    raise UpstreamUnreachable("stream ended without done")
 
 
 def _idle_timeout(client: httpx.AsyncClient, idle_timeout_s: float) -> httpx.Timeout:
@@ -895,6 +843,30 @@ async def _open_stream(
         raise UpstreamUnreachable(str(exc)) from exc
 
 
+async def _lines(response: httpx.Response) -> AsyncIterator[str]:
+    """The body's lines, ended by a line feed (a carriage return before it
+    dropped) and by nothing else: httpx also ends them at U+2028, U+2029 and
+    U+0085, which engines send unescaped inside a reply's JSON. Split as
+    bytes, so neither a character nor a line end cut by a chunk is lost. A
+    carriage return alone, which the format allows, no engine sends; as a
+    line end it would cut a reply at one that stands in its text."""
+    rest = bytearray()
+    async for chunk in response.aiter_bytes():
+        start = len(rest)
+        rest += chunk
+        while (end := rest.find(b"\n", start)) >= 0:
+            yield rest[:end].removesuffix(b"\r").decode("utf-8", "replace")
+            del rest[: end + 1]
+            start = 0
+    if rest:
+        yield rest.decode("utf-8", "replace")
+
+
+# The ``finish_reason`` of a stream that closed without an error, a finish
+# reason or ``[DONE]``: a gateway or an engine went away partway.
+CUT = "cut"
+
+
 class _SSEChunks:
     """The SSE decoding both streamed callers share; each maps the chunks to
     its own output (the send path to our event vocabulary, the probe to a
@@ -914,7 +886,9 @@ class _SSEChunks:
     chunk that reports a failure (``_stream_error``: an ``error`` and no
     usable ``choices``, a ``finish_reason`` of ``error``, or vLLM's
     ``object: error``) raises ``UpstreamStreamFailed`` where it arrives:
-    what came before it is not a whole reply."""
+    what came before it is not a whole reply. ``whole``: ``[DONE]`` came."""
+
+    whole = False
 
     def __init__(
         self,
@@ -941,12 +915,13 @@ class _SSEChunks:
                 response.status_code,
                 "endpoint did not stream (non-SSE response to stream:true)",
             )
-        async for line in response.aiter_lines():
+        async for line in _lines(response):
             if not line.startswith("data:"):
                 continue
             self.frames += 1
             payload = line[len("data:") :].strip()
             if payload == "[DONE]":
+                self.whole = True
                 break
             try:
                 chunk = json.loads(payload)
@@ -1383,6 +1358,7 @@ async def chat_completion_stream(
     *,
     client: httpx.AsyncClient,
     reasoning_level: str | None = None,
+    output_cap: int | None = None,
     size: int | None = None,
     extra_body: Mapping[str, Any] | None = None,
     tools: Sequence[Mapping[str, Any]] | None = None,
@@ -1471,6 +1447,7 @@ async def chat_completion_stream(
         messages,
         stream=True,
         reasoning_level=reasoning_level,
+        output_cap=output_cap,
         size=size,
         include_usage=bool(_field(endpoint, "send_include_usage", True)),
         extra_body=extra_body,
@@ -1530,7 +1507,7 @@ async def chat_completion_stream(
         "type": "done",
         "content": "".join(content_parts),
         "reasoning": "".join(reasoning_parts).strip() or None,
-        "finish_reason": finish_reason or "stop",
+        "finish_reason": finish_reason or ("stop" if chunks.whole else CUT),
         "finish_raw": finish_reason,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,

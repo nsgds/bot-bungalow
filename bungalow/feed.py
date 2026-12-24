@@ -8,7 +8,8 @@ A stream's first frame is a ``snapshot``; deltas follow::
      "projects": {project_id: {"running": Running | None,
                                "queued": int, "cause": str | None,
                                "auto_paused": str | None,
-                               "paused": [Paused], "needs_you": int}},
+                               "paused": [Paused], "needs_you": int,
+                               "key_until": str | None}},
      "chats": {chat_id: {"project": project_id | None,
                          "busy": "user" | "auto" | None,
                          "generation_id": str | None,
@@ -25,10 +26,12 @@ A stream's first frame is a ``snapshot``; deltas follow::
      "error": str}             # error: only with outcome "error"
     {"type": "chat", "project", "chat", "unread", "waiting_requests",
      "waiting_answers"}        # a chat's marks, whole, when they change
-    {"type": "project", "project", "auto_paused", "paused", "needs_you"}
+    {"type": "project", "project", "auto_paused", "paused", "needs_you",
+     "key_until"}
                                # a project's pauses, whole, when they change
     {"type": "queue", "project", "queued", "cause"}
     {"type": "files", "project"}   # the project's files changed
+    {"type": "locked", "project"}  # every browser's unlock of it ended
     {"type": "resync"}         # the stream fell behind and ends: re-snapshot
 
 ``send_id`` on ``turn_started`` is the id the person's client gave that
@@ -45,7 +48,10 @@ chain: ``{chain, reason, first_words, used, budget, changes,
 changes_allowed, seconds, hidden, more}`` (``more``: what Allow adds —
 ``hop_budget`` at a ``budget`` pause, ``max_file_changes`` at a ``changes``
 one, else null). ``needs_you`` counts the questions held back for the
-person (failed or returned), waiting or taken up. ``queued`` and ``cause``
+person (failed or returned), waiting or taken up. ``key_until`` (ISO UTC):
+while an encrypted project's key is held on the server for its automatic
+replies, the latest deadline of its chain keys; else null. An encrypted
+project's ``first_words`` is null (the feed holds no key). ``queued`` and ``cause``
 (``project`` | ``server`` | ``held``) are the scheduler's, set with
 ``set_queue``. A snapshot lists only projects and chats with something to
 show; a chat or project it leaves out has the defaults (nothing running,
@@ -82,13 +88,13 @@ In-process, like the stream hub: one feed per process (``feed``).
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
-from bungalow import limits, mail, modes
+from bungalow import codec, keyring, limits, mail, modes
 from bungalow.config import Settings
 from bungalow.db import connect, db_path
 from bungalow.log import logger
@@ -103,7 +109,7 @@ _NO_MARKS: dict[str, Any] = {"unread": False, "waiting_requests": 0, "waiting_an
 
 
 def _no_pauses() -> dict[str, Any]:
-    return {"auto_paused": None, "paused": [], "needs_you": 0}
+    return {"auto_paused": None, "paused": [], "needs_you": 0, "key_until": None}
 
 
 _UNREAD = (
@@ -171,7 +177,7 @@ async def project_pauses(
     *,
     settings: Settings,
 ) -> dict[str, dict[str, Any]]:
-    """``{project_id: {auto_paused, paused, needs_you}}`` for the person's
+    """``{project_id: {auto_paused, paused, needs_you, key_until}}`` for the person's
     projects (all of them when ``projects`` is None); ``settings`` gives the
     limits in force, for what Allow adds (``more``)."""
     where = "owner_uid = ?"
@@ -187,7 +193,12 @@ async def project_pauses(
         f"SELECT id, auto_paused FROM projects WHERE {where.format(column='id')}", params
     ) as cursor:
         for row in await cursor.fetchall():
-            out[row["id"]] = {**_no_pauses(), "auto_paused": row["auto_paused"]}
+            armed = [found.until for found in keyring.armed(row["id"])]
+            out[row["id"]] = {
+                **_no_pauses(),
+                "auto_paused": row["auto_paused"],
+                "key_until": max(armed) if armed else None,
+            }
     async with conn.execute(
         "SELECT id, project_id, paused, first_words, used, budget, changes, changes_allowed,"
         " seconds, banner_hidden_at FROM mail_chains"
@@ -204,7 +215,9 @@ async def project_pauses(
             {
                 "chain": row["id"],
                 "reason": row["paused"],
-                "first_words": row["first_words"],
+                "first_words": None
+                if codec.is_encrypted(row["project_id"])
+                else row["first_words"],
                 "used": row["used"],
                 "budget": row["budget"],
                 "changes": row["changes"],
@@ -229,12 +242,26 @@ async def project_pauses(
     return out
 
 
+def holder_for(holder: Mapping[str, Any] | None, *, titled: bool) -> dict[str, Any] | None:
+    """Whom an automatic reply is for, as the detail, the feed and the
+    refusals name it: ``{id, number, title, kind}`` (``kind``: its work,
+    ``answering`` | ``continuing``), or None. ``titled`` False: the title is
+    null, for whoever holds no key to an encrypted project."""
+    holder = holder or {}
+    if holder.get("for") is None:
+        return None
+    out = {**holder["for"], "kind": holder.get("kind")}
+    if not titled:
+        out["title"] = None
+    return out
+
+
 def _holder_fields(generation: Generation) -> dict[str, Any]:
     holder = generation.holder or {}
-    for_chat = holder.get("for")
+    sealed = codec.is_encrypted(getattr(generation, "project_id", None))
     return {
-        "title": holder.get("title"),
-        "for": {**for_chat, "kind": holder.get("kind")} if for_chat is not None else None,
+        "title": None if sealed else holder.get("title"),
+        "for": holder_for(holder, titled=not sealed),
         "work": holder.get("kind"),
         "reply": holder.get("reply"),
     }
@@ -351,6 +378,8 @@ class Feed:
         data_dir = settings.data_dir
         subscriber = self.subscribe(uid, settings)
         try:
+            # At once, as a reply's stream: the page may then judge its silence.
+            yield ": ping\n\n"
             conn = await _open(data_dir)
             try:
                 first = await self.snapshot(conn, uid, settings, exclude=subscriber)
@@ -464,6 +493,10 @@ class Feed:
         """A project's pauses or held questions changed (and so may its
         chats' marks)."""
         self.refresh(uid, project_id=project_id)
+
+    def project_locked(self, uid: str, project_id: str) -> None:
+        """Every browser's unlock ended: each open page reads the project again."""
+        self.publish(uid, {"type": "locked", "project": project_id})
 
     async def _work(self, uid: str) -> None:
         try:

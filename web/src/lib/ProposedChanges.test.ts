@@ -222,6 +222,15 @@ describe("the proposals callout", () => {
     expect(applyAll()).toBeNull();
   });
 
+  it("a copied proposal says where to apply it, has no Apply, and isn't counted for Apply all", () => {
+    show([item("a"), item("b", { copied: true }), item("c")]);
+    expect(lines()[1]).toBe("Edit notes/b.md · Show change");
+    expect(document.querySelectorAll(".proposal-list > li")[1].querySelector(".proposal-said")?.textContent?.trim()).toBe(
+      "Copied from another chat — apply it there.",
+    );
+    expect(applyAll()!.textContent).toBe("Apply all 2 changes");
+  });
+
   it("two or more open: one Apply all, worded with the count of the open ones", () => {
     show([item("a"), item("b"), item("c", { applied: { version_id: "v", number: 2 } })]);
     expect(document.getElementById(callout().getAttribute("aria-labelledby")!)?.textContent?.trim()).toBe(
