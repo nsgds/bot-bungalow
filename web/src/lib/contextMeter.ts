@@ -55,21 +55,23 @@ export function draftTokens(chars: number): number {
 export interface MeterFigures {
   measured: number | null;
   /* Everything estimated on top of `measured`: the server's added_estimate,
-   * the draft, and any extra the caller charges (composer attachments). */
+   * the draft, any extra the caller charges (composer attachments), and the
+   * notes from other chats waiting to go with the next message. */
   added: number;
-  /* The three parts of `added`, kept apart for the title: the latest reply
+  /* The parts of `added`, kept apart for the title: the latest reply
    * itself (the server's added_estimate), the draft, the composer's
-   * attachments. */
+   * attachments, the waiting notes (the detail's waiting_mail_estimate). */
   replyEstimate: number;
   draftEstimate: number;
   attachmentEstimate: number;
+  mailEstimate: number;
   used: number;
   room: number;
   source: "usage" | "estimate";
 }
 
-/* used = (measured ?? 0) + added_estimate + ceil(draftChars/4) + extra;
- * room = context_length − reserved — the server's own reservation (M5.2:
+/* used = (measured ?? 0) + added_estimate + ceil(draftChars/4) + extra
+ * + mail; room = context_length − reserved — the server's own reservation (M5.2:
  * the one cap plus its clamp margin), the same line the send gate refuses
  * on and the compaction gate fits against. A meter that re-derived the
  * reservation itself once disagreed with the gate by the difference between
@@ -78,10 +80,12 @@ export function meterFigures(
   context: MeterContext,
   draftChars: number,
   extraTokens = 0,
+  mailTokens = 0,
 ): MeterFigures {
   const draftEstimate = draftTokens(draftChars);
   const attachmentEstimate = Math.max(0, extraTokens);
-  const added = context.added_estimate + draftEstimate + attachmentEstimate;
+  const mailEstimate = Number.isFinite(mailTokens) ? Math.max(0, mailTokens) : 0;
+  const added = context.added_estimate + draftEstimate + attachmentEstimate + mailEstimate;
   const measured = context.measured;
   return {
     measured,
@@ -89,6 +93,7 @@ export function meterFigures(
     replyEstimate: context.added_estimate,
     draftEstimate,
     attachmentEstimate,
+    mailEstimate,
     used: (measured ?? 0) + added,
     room: Math.max(context.context_length - context.reserved, 0),
     source: context.source,
@@ -112,12 +117,16 @@ export function meterLabel(figures: MeterFigures): string {
   return `${formatK(figures.used)} / ${formatK(figures.room)} tokens`;
 }
 
+/* The meter's part for what waits to go with the next message. */
+const MAIL_PART = "the messages from other chats waiting here";
+
 /* The exact figures and their sources, for the title / the menu's detail
  * line. Leads with the model's own count, then names each estimated part:
  * the latest reply (its tokens are not in its own prompt count, so it is
  * re-estimated from its text — only prompt_tokens is stored, and the
  * engine's completion count includes reasoning tokens a non-replaying row
- * never resends), then the draft and any attachments waiting to go. */
+ * never resends), then the draft and any attachments waiting to go, then
+ * the notes from other chats that would go with them. */
 export function meterTitle(figures: MeterFigures): string {
   const used = figures.used.toLocaleString();
   const room = figures.room.toLocaleString();
@@ -132,13 +141,16 @@ export function meterTitle(figures: MeterFigures): string {
     const parts: string[] = [];
     if (figures.replyEstimate > 0) parts.push(`${figures.replyEstimate.toLocaleString()} for that response`);
     if (pending > 0) parts.push(`${pending.toLocaleString()} for ${what}`);
-    const estimated = parts.length > 0 ? `, plus an estimated ${parts.join(" and ")}` : "";
+    if (figures.mailEstimate > 0) parts.push(`${figures.mailEstimate.toLocaleString()} for ${MAIL_PART}`);
+    const listed = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
+    const estimated = parts.length > 0 ? `, plus an estimated ${listed}` : "";
     return (
       `${figures.measured.toLocaleString()} tokens reported by the model at its last response` +
       `${estimated}. Roughly ${used} of ${room}.`
     );
   }
-  return `Not yet counted by the model. Roughly ${used} of ${room}, estimated.`;
+  const mail = figures.mailEstimate > 0 ? `, ${figures.mailEstimate.toLocaleString()} of it for ${MAIL_PART}` : "";
+  return `Not yet counted by the model. Roughly ${used} of ${room}, estimated${mail}.`;
 }
 
 /* GET /api/conversations/{id} → `compact`: the server's plan. */
@@ -199,3 +211,13 @@ export function compactConfirmText(plan: MeterCompactPlan | null): string | null
  * what the nudge means — the next turn will be refused, and Compact is the
  * remedy — rather than leaving the user to infer it. */
 export const RED_ADVICE = "The next message would not fit — compact older messages first.";
+
+/* Red only because of the waiting messages: the message itself fits (they
+ * never block a send; what doesn't fit keeps waiting). */
+export const MAIL_RED_ADVICE =
+  "The messages from other chats waiting here would not all fit with the next message — compact older messages, or use Don't send.";
+
+/* The red band's line for these figures. */
+export function redAdvice(figures: MeterFigures): string {
+  return figures.used - figures.mailEstimate <= figures.room && figures.room > 0 ? MAIL_RED_ADVICE : RED_ADVICE;
+}

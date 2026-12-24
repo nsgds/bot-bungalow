@@ -52,13 +52,25 @@ async def test_blank_uid_header_is_401(client: httpx.AsyncClient) -> None:
 async def test_header_identity(client: httpx.AsyncClient) -> None:
     response = await client.get("/api/me", headers=as_user("u-alice", "alice"))
     assert response.status_code == 200
-    assert response.json() == {"uid": "u-alice", "username": "alice", "is_admin": False}
+    assert response.json() == {
+        "uid": "u-alice",
+        "username": "alice",
+        "is_admin": False,
+        "may_create_projects": True,
+        "modes": {"project": True},
+    }
 
 
 async def test_username_defaults_to_uid(client: httpx.AsyncClient) -> None:
     response = await client.get("/api/me", headers={UID_HEADER: "u-bob"})
     assert response.status_code == 200
-    assert response.json() == {"uid": "u-bob", "username": "u-bob", "is_admin": False}
+    assert response.json() == {
+        "uid": "u-bob",
+        "username": "u-bob",
+        "is_admin": False,
+        "may_create_projects": True,
+        "modes": {"project": True},
+    }
 
 
 async def test_admin_via_group(client: httpx.AsyncClient) -> None:
@@ -127,14 +139,26 @@ async def test_single_user_pair(tmp_path: Path) -> None:
     async with client_for(on) as client:
         response = await client.get("/api/me")
         assert response.status_code == 200
-        assert response.json() == {"uid": "me", "username": "me", "is_admin": True}
+        assert response.json() == {
+            "uid": "me",
+            "username": "me",
+            "is_admin": True,
+            "may_create_projects": True,
+            "modes": {"project": False},
+        }
 
 
 async def test_single_user_ignores_headers(tmp_path: Path) -> None:
     settings = make_settings(tmp_path / "data", single_user="me")
     async with client_for(settings) as client:
         response = await client.get("/api/me", headers=as_user("u-mallory", "mallory"))
-        assert response.json() == {"uid": "me", "username": "me", "is_admin": True}
+        assert response.json() == {
+            "uid": "me",
+            "username": "me",
+            "is_admin": True,
+            "may_create_projects": True,
+            "modes": {"project": False},
+        }
         assert await fetch_user_row(settings, "me") is not None
         assert await fetch_user_row(settings, "u-mallory") is None
 
@@ -226,7 +250,13 @@ async def test_proxy_secret_right_value_resolves_identity(tmp_path: Path) -> Non
         headers = {**as_user("u-alice", "alice", ["admins"]), SECRET_HEADER: SECRET}
         response = await c.get("/api/me", headers=headers)
         assert response.status_code == 200
-        assert response.json() == {"uid": "u-alice", "username": "alice", "is_admin": True}
+        assert response.json() == {
+            "uid": "u-alice",
+            "username": "alice",
+            "is_admin": True,
+            "may_create_projects": True,
+            "modes": {"project": False},
+        }
         # The secret alone is not an identity: the uid rule still applies after it.
         assert (await c.get("/api/me", headers={SECRET_HEADER: SECRET})).status_code == 401
     assert await fetch_user_row(settings, "u-alice") is not None

@@ -8,37 +8,59 @@
    * (Content-Disposition: attachment). No pre-fetch of neighbours: the
    * attachment route is `no-store` (shared browsers), so a warm-up would
    * only download each page twice. This is what the model was sent, page by
-   * page — not the browser's rendering of the PDF. */
+   * page — not the browser's rendering of the PDF. For a project PDF the
+   * pages are the pictures the server made for the chat and Download PDF
+   * the original version, and its version line tops the body. A tool's
+   * pages may be only some of the PDF: the readout then gives each page's
+   * real number, the arrows walk the pages held, and one line says which
+   * pages were shown. */
   import { attachmentUrl, type Attachment } from "./api";
+  import { baseName, isCompletePageSet, pageNumbers, pageSetLabel } from "./attachments";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
+  import type { Route } from "./router";
+  import VersionLine from "./VersionLine.svelte";
 
   let {
     document: doc,
     pages,
     start = 1,
     onclose,
+    onnavigate = undefined,
   }: {
     document: Attachment;
     pages: Attachment[];
+    /* The real page number to open at. */
     start?: number;
     onclose: () => void;
+    onnavigate?: ((route: Route) => void) | undefined;
   } = $props();
 
-  /* 1-based, clamped to the pages there are. */
-  let current = $state(1);
+  const numbers = $derived(pageNumbers(pages));
+  const complete = $derived(isCompletePageSet({ document: doc, pages }));
+  const total = $derived(complete ? pages.length : (doc.page_total ?? null));
+
+  /* An index into the pages held: the first at or after `start`, else the
+   * last. */
+  let index = $state(0);
   $effect.pre(() => {
-    current = Math.min(Math.max(1, start), Math.max(1, pages.length));
+    const at = numbers.findIndex((n) => n >= start);
+    index = at < 0 ? Math.max(0, numbers.length - 1) : at;
   });
 
-  const page = $derived(pages[current - 1] ?? null);
-  const atFirst = $derived(current <= 1);
-  const atLast = $derived(current >= pages.length);
+  const page = $derived(pages[index] ?? null);
+  const readout = $derived(
+    total === null
+      ? `Page ${numbers[index]}`
+      : `Page ${numbers[index]} of ${complete ? total : total.toLocaleString()}`,
+  );
+  const atFirst = $derived(index <= 0);
+  const atLast = $derived(index >= pages.length - 1);
 
   function go(delta: number): void {
-    const next = current + delta;
-    if (next < 1 || next > pages.length) return;
-    current = next;
+    const next = index + delta;
+    if (next < 0 || next >= pages.length) return;
+    index = next;
   }
 
   function onkeydown(event: KeyboardEvent): void {
@@ -57,14 +79,20 @@
 
 <Dialog name="pdf" title={doc.filename} {onclose}>
   {#snippet actions()}
-    <a class="download" href={attachmentUrl(doc.id)} download={doc.filename}>
+    <a class="download" href={attachmentUrl(doc.id)} download={baseName(doc.filename)}>
       <Icon name="download" />
       <span>Download PDF</span>
     </a>
   {/snippet}
+  {#if doc.project}
+    <VersionLine project={doc.project} label={doc.filename} {onclose} {onnavigate} />
+  {/if}
   {#if page === null}
     <p class="state" role="status">This PDF has no pages to show.</p>
   {:else}
+    {#if !complete}
+      <p class="partial">Shown to the model: {pageSetLabel({ document: doc, pages })}.</p>
+    {/if}
     <div class="stage">
       <a
         class="sheet"
@@ -73,14 +101,14 @@
         rel="noopener noreferrer"
         title="Open this page in a new tab"
       >
-        <img src={attachmentUrl(page.id)} alt={`Page ${current} of ${pages.length}`} />
+        <img src={attachmentUrl(page.id)} alt={readout} />
       </a>
     </div>
     <div class="nav">
       <button type="button" class="arrow" aria-label="Previous page" disabled={atFirst} onclick={() => go(-1)}>
         ‹
       </button>
-      <span class="readout" aria-live="polite">Page {current} of {pages.length}</span>
+      <span class="readout" aria-live="polite">{readout}</span>
       <button type="button" class="arrow" aria-label="Next page" disabled={atLast} onclick={() => go(1)}>
         ›
       </button>
@@ -106,7 +134,8 @@
     background: var(--bg-hover);
   }
 
-  .state {
+  .state,
+  .partial {
     margin: 0;
     font-size: 0.9rem;
     color: var(--fg-dim);

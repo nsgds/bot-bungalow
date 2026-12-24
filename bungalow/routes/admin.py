@@ -1,22 +1,26 @@
 """Admin API: endpoints CRUD, model discovery merge, model_settings upsert
 (with the M3.5 per-model reasoning struct), the reasoning-preset catalogue,
 the configuration wizard (M3.5, replacing the M3 probe), the opt-in
-context-length probe and shared prompt presets.
+context-length probe, shared prompt presets, the upload limits and the
+Project Mode switch.
 
-Admins manage endpoints, model settings and the shared presets ONLY — no
-route here (or anywhere) reads another user's conversations or prompts. All
-routes gate on ``AdminUser`` (403). The reasoning config lives per model
-(five struct columns validated by ``bungalow.reasoning``); there is no
-endpoint-level default and no inheritance, and since M4 no bulk
-apply-a-preset-to-every-row either (M3.5 shipped one: a click that
-overwrote every row's Custom edits and un-badged them all, on a page whose
-point is per-model verification; the wizard makes per-row configuration a
-one-click job). Every model payload carries the DERIVED ``verified`` badge
-(``reasoning.derive_verified`` against the model's ``wizard_runs`` row);
-nothing is stored for it.
+Admins manage endpoints, model settings, the shared presets, the limits and
+the modes ONLY — no route here (or anywhere) reads another user's
+conversations or prompts. The disk page (``routes.admin_disk``) adds
+per-person sizes and the idle cleanups, which delete a person's chats or
+projects without reading them. All routes gate on ``AdminUser`` (403). The
+reasoning config lives per model (five struct columns validated by
+``bungalow.reasoning``); there is no endpoint-level default and no
+inheritance, and since M4 no bulk apply-a-preset-to-every-row either (M3.5
+shipped one: a click that overwrote every row's Custom edits and un-badged
+them all, on a page whose point is per-model verification; the wizard makes
+per-row configuration a one-click job). Every model payload carries the
+DERIVED ``verified`` badge (``reasoning.derive_verified`` against the
+model's ``wizard_runs`` row); nothing is stored for it.
 """
 
 import asyncio
+import dataclasses
 import json
 import uuid
 from datetime import UTC, datetime
@@ -25,13 +29,21 @@ from typing import Any, Literal
 import aiosqlite
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
-from bungalow import limits, memory, reasoning, upstream
+from bungalow import attachments, filestore, limits, memory, modes, reasoning, upstream
 from bungalow.contextprobe import PROGRESS_KEY_SUFFIX, measure_context
 from bungalow.db import DbConnection, connect, db_path
 from bungalow.identity import AdminUser
-from bungalow.log import logger
+from bungalow.log import PASSWORD_MASK, logger, mask_userinfo
 
 # One definition of the prompt write shape and its bounds — the user routes,
 # the conversation snapshot and the preset routes here must agree on them.
@@ -70,6 +82,8 @@ class EndpointUpdate(EndpointCreate):
 
 OUTPUT_CAP_DEFAULT_MAX = 16384
 OUTPUT_CAP_DEFAULT_MIN = 1024
+# A bound on the stored per-picture cost, far above any encoder's page.
+PICTURE_TOKENS_MAX = 1_000_000
 
 
 def default_output_cap(context_length: int) -> int:
@@ -105,6 +119,17 @@ class ModelSettingsUpsert(BaseModel):
     enabled: bool = False
     context_length: int = Field(gt=0)
     vision: bool = False
+    # Project chats on this model are offered the file tools. None (omitted)
+    # keeps the stored value — False on a new row — so an older admin tab or
+    # a headless recipe that doesn't know the key can't switch it off.
+    tools: bool | None = None
+    # The model reads pictures a tool returns, and what one costs it (the
+    # wizard's measured figure, never below the fixed estimate). Omitted or
+    # null keeps the stored value, as ``tools`` does.
+    tool_pictures: bool | None = None
+    picture_tokens: int | None = Field(
+        default=None, ge=attachments.IMAGE_TOKEN_ESTIMATE, le=PICTURE_TOKENS_MAX
+    )
     max_output_tokens: int | None = Field(default=None, gt=0)
     display_name: str | None = None
     reasoning_shape: str = "none"
@@ -158,11 +183,12 @@ def mask_api_key(api_key: str | None) -> str | None:
 def scrub_endpoint(row: aiosqlite.Row) -> dict[str, Any]:
     """Endpoint row → response dict. The full ``api_key`` is masked here, and
     upstream.py blanks an error body that echoes it (the wizard relays those
-    bodies to the admin's browser), so no admin route returns the key."""
+    bodies to the admin's browser), so no admin route returns the key. A
+    password in ``base_url`` is masked too (``mask_userinfo``)."""
     return {
         "id": row["id"],
         "name": row["name"],
-        "base_url": row["base_url"],
+        "base_url": mask_userinfo(row["base_url"]),
         "api_key": mask_api_key(row["api_key"]),
         "output_cap_param": row["output_cap_param"],
         "send_include_usage": bool(row["send_include_usage"]),
@@ -182,6 +208,9 @@ def _settings_dict(row: aiosqlite.Row, run: aiosqlite.Row | None) -> dict[str, A
         "enabled": bool(row["enabled"]),
         "context_length": row["context_length"],
         "vision": bool(row["vision"]),
+        "tools": bool(row["tools"]),
+        "tool_pictures": bool(row["tool_pictures"]),
+        "picture_tokens": row["picture_tokens"],
         "max_output_tokens": row["max_output_tokens"],
         "display_name": row["display_name"],
         **config.values(),
@@ -346,16 +375,24 @@ async def update_endpoint(
     identity: AdminUser,
     db: DbConnection,
 ) -> dict[str, Any]:
-    """Update per ``EndpointUpdate`` semantics; 404 on unknown id."""
+    """Update per ``EndpointUpdate`` semantics; 404 on unknown id. The
+    ``base_url`` the GET returned, its password masked, keeps the stored
+    one; any other URL with a masked password is 422 (the password must be
+    entered again)."""
     row = await _endpoint_row(db, endpoint_id)
     api_key = row["api_key"] if body.api_key is None else (body.api_key or None)
+    base_url = body.base_url
+    if f":{PASSWORD_MASK}@" in base_url:
+        if base_url != mask_userinfo(row["base_url"]):
+            raise HTTPException(status_code=422, detail="Enter the endpoint's password again.")
+        base_url = row["base_url"]
     await db.execute(
         """UPDATE endpoints
            SET name = ?, base_url = ?, api_key = ?, output_cap_param = ?, send_include_usage = ?
            WHERE id = ?""",
         (
             body.name,
-            body.base_url,
+            base_url,
             api_key,
             body.output_cap_param,
             int(body.send_include_usage),
@@ -411,23 +448,37 @@ async def upsert_model_settings(
     The model need not be currently listed: enabling ahead of a model coming
     up is legitimate. The response carries the derived ``verified`` badge:
     a row equal to the wizard's last proposal is verified at once, an edit
-    to a measured field un-badges it."""
+    to a measured field un-badges it. ``tools``, ``tool_pictures`` and
+    ``picture_tokens`` omitted (or null) keep the stored values (False,
+    False and NULL on a new row); every other field is replaced."""
     if not model:
         # The path convertor also matches an empty segment (``…/models/``).
         raise HTTPException(status_code=422, detail="model id required")
     await _endpoint_row(db, endpoint_id)
     columns = reasoning.validate_struct(body.struct_values()).columns()
+    # Named parameters: ``tools`` and ``tool_pictures`` may be None (keep),
+    # and their columns are NOT NULL — a bound None would fail the insert
+    # before the conflict resolves; ``picture_tokens`` None keeps it too.
     await db.execute(
         """INSERT INTO model_settings
-               (id, endpoint_id, model, enabled, context_length, vision,
-                max_output_tokens, display_name,
+               (id, endpoint_id, model, enabled, context_length, vision, tools,
+                tool_pictures, picture_tokens, max_output_tokens, display_name,
                 reasoning_shape, reasoning_levels, reasoning_default, reasoning_fragments,
                 resend_reasoning)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (:id, :endpoint_id, :model, :enabled, :context_length, :vision,
+                   COALESCE(:tools, 0), COALESCE(:tool_pictures, 0), :picture_tokens,
+                   :max_output_tokens, :display_name,
+                   :reasoning_shape, :reasoning_levels, :reasoning_default,
+                   :reasoning_fragments, :resend_reasoning)
            ON CONFLICT(endpoint_id, model) DO UPDATE SET
                enabled = excluded.enabled,
                context_length = excluded.context_length,
                vision = excluded.vision,
+               tools = CASE WHEN :tools IS NULL THEN model_settings.tools
+                            ELSE excluded.tools END,
+               tool_pictures = CASE WHEN :tool_pictures IS NULL THEN model_settings.tool_pictures
+                                    ELSE excluded.tool_pictures END,
+               picture_tokens = COALESCE(:picture_tokens, model_settings.picture_tokens),
                max_output_tokens = excluded.max_output_tokens,
                display_name = excluded.display_name,
                reasoning_shape = excluded.reasoning_shape,
@@ -435,21 +486,20 @@ async def upsert_model_settings(
                reasoning_default = excluded.reasoning_default,
                reasoning_fragments = excluded.reasoning_fragments,
                resend_reasoning = excluded.resend_reasoning""",
-        (
-            uuid.uuid4().hex,
-            endpoint_id,
-            model,
-            int(body.enabled),
-            body.context_length,
-            int(body.vision),
-            body.max_output_tokens,
-            body.display_name,
-            columns["reasoning_shape"],
-            columns["reasoning_levels"],
-            columns["reasoning_default"],
-            columns["reasoning_fragments"],
-            columns["resend_reasoning"],
-        ),
+        {
+            "id": uuid.uuid4().hex,
+            "endpoint_id": endpoint_id,
+            "model": model,
+            "enabled": int(body.enabled),
+            "context_length": body.context_length,
+            "vision": int(body.vision),
+            "tools": None if body.tools is None else int(body.tools),
+            "tool_pictures": None if body.tool_pictures is None else int(body.tool_pictures),
+            "picture_tokens": body.picture_tokens,
+            "max_output_tokens": body.max_output_tokens,
+            "display_name": body.display_name,
+            **columns,
+        },
     )
     await db.commit()
     return await _settings_out(db, endpoint_id, model)
@@ -618,6 +668,7 @@ async def run_model_wizard(
             dict(row) if row else None,
             client=request.app.state.http,
             on_step=lambda steps: progress.__setitem__(key, steps),
+            max_image_dim=request.app.state.settings.max_image_dim,
         )
         # The endpoint may have been deleted while the wizard ran; its runs
         # cascade away with it, and a row for a gone endpoint must not appear.
@@ -846,6 +897,14 @@ class LimitsIn(BaseModel):
 
     max_upload_mb: StrictInt | None = Field(default=None)
     pdf_max_pages: StrictInt | None = Field(default=None)
+    project_file_max_mb: StrictInt | None = Field(default=None)
+    project_quota_mb: StrictInt | None = Field(default=None)
+    min_free_disk_mb: StrictInt | None = Field(default=None)
+    max_tool_steps: StrictInt | None = Field(default=None)
+    max_file_changes: StrictInt | None = Field(default=None)
+    max_messages: StrictInt | None = Field(default=None)
+    hop_budget: StrictInt | None = Field(default=None)
+    auto_cap: StrictInt | None = Field(default=None)
 
     @model_validator(mode="after")
     def _within_bounds(self) -> "LimitsIn":
@@ -856,13 +915,55 @@ class LimitsIn(BaseModel):
         return self
 
 
+async def _with_storage(
+    report: dict[str, Any], request: Request, db: aiosqlite.Connection
+) -> dict[str, Any]:
+    """The report plus ``storage``: app-wide figures only, never a user's —
+    the project store's bytes, the preview cache (``cache_swept_at`` is when
+    it was last measured, by a sweep or a clear; null before the first) and
+    the janitor's brake, the data disk's free space and whether uploads are
+    paused below the floor. Per-person sizes are the disk page's
+    (``routes.admin_disk``). Plus ``integrity``: this start's database
+    check (``db.Integrity``), never stored."""
+    state = request.app.state
+    data_dir = state.settings.data_dir
+    async with db.execute("SELECT COALESCE(SUM(size), 0) FROM file_blobs") as cursor:
+        store_bytes = int((await cursor.fetchone())[0])
+    min_free = report["limits"]["min_free_disk_mb"]["value"] * filestore.MIB
+    janitor = state.store_janitor
+    return {
+        **report,
+        "storage": {
+            "store_bytes": store_bytes,
+            "cache_bytes": janitor["cache_bytes"],
+            "cache_swept_at": janitor["cache_measured_at"],
+            "data_free_bytes": filestore.free_bytes(data_dir),
+            "low_disk": not filestore.disk_ok(data_dir, state.store_uploads, min_free),
+            "janitor_brake": janitor["brake"],
+        },
+        **(
+            {"integrity": dataclasses.asdict(state.integrity)}
+            if getattr(state, "integrity", None) is not None
+            else {}
+        ),
+    }
+
+
 @router.get("/settings")
 async def get_limits(request: Request, identity: AdminUser, db: DbConnection) -> dict[str, Any]:
     """M8.7/M8.8: ``{limits: {max_upload_mb: {value, saved, default, floor,
-    ceiling, source, clamped}, pdf_max_pages: {…}}, memory: {limit_bytes, source}}``
-    — the caps in force, what was saved, the env defaults, the ceilings the
-    container's memory allows, and that memory."""
-    return await limits.effective(db, request.app.state.settings)
+    ceiling, source, clamped}, pdf_max_pages: {…}, project_file_max_mb: {…},
+    project_quota_mb: {…}, min_free_disk_mb: {…}, max_tool_steps: {…},
+    max_file_changes: {…}, max_messages: {…}},
+    memory: {limit_bytes,
+    source, send_budget_bytes, max_image_bytes}, storage: {store_bytes,
+    cache_bytes, cache_swept_at, data_free_bytes, low_disk, janitor_brake},
+    integrity: {ok, problems, checked_at}}``
+    — the caps in force, what was saved, the env defaults, the ceilings
+    (the container's memory for the first two, the hard cap for the disk
+    keys), that memory, and the file store's app-wide figures."""
+    report = await limits.effective(db, request.app.state.settings)
+    return await _with_storage(report, request, db)
 
 
 @router.put("/settings")
@@ -875,14 +976,49 @@ async def put_limits(
     changes = body.model_dump(exclude_unset=True)
     tops = limits.ceilings(memory.limit_bytes()[0])
     for key, value in changes.items():
-        if value is not None and value > tops[key]:
+        ceiling = limits.ceiling_of(key, tops)
+        if value is not None and value > ceiling:
             raise HTTPException(
                 status_code=422,
-                detail=f"{key} may be at most {tops[key]} at this container's memory",
+                detail=f"{key} may be at most {ceiling} at this container's memory",
             )
     await limits.write(db, changes)
     logger.info("admin limits updated by %s: %s", identity.uid, changes)
-    return await limits.effective(db, request.app.state.settings)
+    report = await limits.effective(db, request.app.state.settings)
+    # The automatic cap in force before this returns, and a look at once.
+    request.app.state.scheduler.set_cap(report["limits"]["auto_cap"]["value"])
+    return await _with_storage(report, request, db)
+
+
+class ModesIn(BaseModel):
+    """``PUT /api/admin/modes``: every switch, as a strict boolean."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project: StrictBool
+
+
+@router.get("/modes")
+async def get_modes(identity: AdminUser, db: DbConnection) -> dict[str, bool]:
+    """``{project}`` — Simple Mode has no switch."""
+    return await modes.current(db)
+
+
+@router.put("/modes")
+async def put_modes(
+    body: ModesIn, request: Request, identity: AdminUser, db: DbConnection
+) -> dict[str, bool]:
+    """Turn Project Mode on or off; returns ``{project}``. Nothing is
+    rewritten or deleted: off refuses new requests — and the scheduler,
+    woken here, stops the automatic replies running and pauses what waits —
+    and on brings everything back as it was, automatic replies waiting for
+    their Resume."""
+    await modes.write_project(db, body.project)
+    logger.info(
+        "admin modes updated by %s: project=%s", identity.uid, "on" if body.project else "off"
+    )
+    request.app.state.scheduler.wake()
+    return await modes.current(db)
 
 
 @router.get("/reasoning-presets")

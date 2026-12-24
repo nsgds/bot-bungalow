@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import {
     api,
     type AdminEndpoint,
@@ -7,6 +7,7 @@
     type AdminLimits,
     type LimitKey,
     type Me,
+    type Modes,
     type Prompt,
   } from "./api";
   import {
@@ -23,12 +24,27 @@
   import { describeApiError, promptExcerpt, sortByName } from "./format";
   import PromptEditor from "./PromptEditor.svelte";
   import { build, plainLeftClick } from "./router";
-  import { localTimeLabel } from "./time";
+  import { localTimeLabel, relativeTime } from "./time";
 
   /* '/admin': the endpoint list + create form, and the shared presets. The
    * server 403s every admin route for non-admins; the is_admin check here
    * only avoids rendering a page that would fail. */
-  let { me, navigate }: { me: Me; navigate: (path: string) => void } = $props();
+  let {
+    me,
+    navigate,
+    onmodes,
+  }: {
+    me: Me;
+    navigate: (path: string) => void;
+    /* The switch saved: the shell follows at once. */
+    onmodes?: (modes: Modes) => void;
+  } = $props();
+
+  let modes = $state<Modes | null>(null);
+  let modesLoadError = $state<string | null>(null);
+  let modesSaving = $state(false);
+  let modesOutcome = $state<string | null>(null);
+  let modesError = $state<string | null>(null);
 
   /* The list arrives first; each row's reachability and counts come from
    * its own GET afterwards — that call probes the endpoint (up to the
@@ -54,30 +70,125 @@
   );
   let presetError = $state<string | null>(null);
 
-  /* M8.7: the upload caps (see the section's hint for the semantics). */
+  /* M8.7, M9.2a: the runtime limits, in sections with a Save each (see
+   * each section's hint for the semantics). */
+  type LimitSection = "uploads" | "files" | "chats";
   let limits = $state<AdminLimits | null>(null);
-  let limitsError = $state<string | null>(null);
+  let limitsLoadError = $state<string | null>(null);
   /* A number input binds a number (or "" while empty); parsed on Save. */
-  let limitDraft = $state<Record<LimitKey, string | number>>({ max_upload_mb: "", pdf_max_pages: "" });
+  let limitDraft = $state<Partial<Record<LimitKey, string | number>>>({});
   let limitsSaving = $state(false);
-  let limitsSaved = $state(false);
+  const noOutcome = () => ({ saved: false, note: null as string | null, error: null as string | null });
+  let outcome = $state<Record<LimitSection, ReturnType<typeof noOutcome>>>({
+    uploads: noOutcome(),
+    files: noOutcome(),
+    chats: noOutcome(),
+  });
 
-  /* Each field's most is the server's ceiling for this container (the
-   * input's `max` comes from the response); the server's 422 is the rule. */
-  const LIMIT_FIELDS: ReadonlyArray<{ key: LimitKey; label: string; unit: string; hint: string }> = [
+  /* Each field's most is the server's ceiling (the input's `max` comes from
+   * the response): the container's memory for the upload caps, the hard cap
+   * for the project-file ones. The server's 422 is the rule. */
+  const LIMIT_FIELDS: ReadonlyArray<{
+    key: LimitKey;
+    section: LimitSection;
+    label: string;
+    unit: string;
+    hint: string;
+  }> = [
     {
       key: "max_upload_mb",
+      section: "uploads",
       label: "Largest upload",
       unit: "MB",
       hint: "Per file, any kind. An upload takes about twice its size in memory while it is checked, several at once; the most allowed follows the container's memory.",
     },
     {
       key: "pdf_max_pages",
+      section: "uploads",
       label: "PDF pages",
       unit: "pages",
       hint: "Each page is sent as an image on every later turn of its conversation; the cap bounds how slow a chat can get, not one upload. The most allowed follows the container's memory.",
     },
+    {
+      key: "project_file_max_mb",
+      section: "files",
+      label: "Largest file",
+      unit: "MB",
+      hint: "Per file uploaded to a project. Files are streamed to disk, so a higher cap costs no memory.",
+    },
+    {
+      key: "project_quota_mb",
+      section: "files",
+      label: "Storage per person",
+      unit: "MB",
+      hint: "Across all of one person's projects. Identical files count once; old versions count until they are deleted. Lowering it keeps what is stored and refuses new bytes.",
+    },
+    {
+      key: "min_free_disk_mb",
+      section: "files",
+      label: "Keep free on the data disk",
+      unit: "MB",
+      hint: "Uploads and new previews stop when the disk would drop below this, counting what uploads in progress still have to write. Chats keep working.",
+    },
+    {
+      key: "max_tool_steps",
+      section: "chats",
+      label: "Tool steps per reply",
+      unit: "steps",
+      hint: "Applies while Project Mode is on. A reply that needs more steps is stopped and removed, and the message goes back to the composer.",
+    },
+    {
+      key: "max_file_changes",
+      section: "chats",
+      label: "File changes per reply",
+      unit: "changes",
+      hint: "Past the limit the model is told to finish. If it tries to change more anyway, its reply ends there and the files it changed are kept.",
+    },
+    {
+      key: "max_messages",
+      section: "chats",
+      label: "Messages per reply",
+      unit: "messages",
+      hint: "Notes and questions one reply may send to the project's other chats. Past the limit a further one is refused and the reply carries on.",
+    },
+    {
+      key: "hop_budget",
+      section: "chats",
+      label: "Automatic replies in a row",
+      unit: "replies",
+      hint: "How many times chats may answer each other automatically after one message of a person's before the replies pause and ask them to continue. Continuing allows this many more.",
+    },
+    {
+      key: "auto_cap",
+      section: "chats",
+      label: "Automatic replies at once",
+      unit: "replies",
+      hint: "Across the whole server; each project runs one at a time, and people's own messages always go first. 0 puts every automatic reply on hold: one already running finishes, the rest wait until this is raised, and people can still answer and send as usual. To hold only one project's, use Stop automatic replies on its page.",
+    },
   ];
+
+  function fieldsOf(section: LimitSection) {
+    return LIMIT_FIELDS.filter((field) => field.section === section && limits?.limits[field.key] !== undefined);
+  }
+
+  /* The janitor's last measurement of the preview cache: none before its first sweep. */
+  function cacheLine(storage: AdminLimits["storage"]): string {
+    return storage.cache_swept_at === null
+      ? "not measured yet"
+      : `${formatSize(storage.cache_bytes)} (measured ${relativeTime(storage.cache_swept_at)})`;
+  }
+
+  /* The project-file keys are MB of disk: shown in GB beside the number. */
+  function inGb(key: LimitKey, mb: number): string {
+    return fieldsOf("files").some((field) => field.key === key) ? ` (${formatSize(mb * 1024 ** 2)})` : "";
+  }
+
+  function draftGb(key: LimitKey): string | null {
+    const raw = String(limitDraft[key] ?? "").trim();
+    const mb = Number.parseInt(raw, 10);
+    if (!Number.isFinite(mb) || String(mb) !== raw || mb < 1024) return null;
+    return `= ${formatSize(mb * 1024 ** 2)}`;
+  }
 
   /* "2.0 GB (the container's limit)" — what the ceilings were derived
    * from, and whether that was a real limit or a fallback. */
@@ -99,41 +210,98 @@
           : "assumed, no limit readable";
     return `${figure} (${source})`;
   }
-  let limitsNote = $state<string | null>(null);
   /* The keys the admin typed into since the last save. */
   let limitDirty = $state(new Set<LimitKey>());
 
   onMount(() => {
     if (!me.is_admin) return;
+    void loadModes();
     void loadEndpoints();
     void loadPresets();
     void loadLimits();
   });
 
+  /* The switch follows later changes of the shell's mode (a refusal
+   * elsewhere, a re-read on return) when it is not saving; the page's own
+   * read wins over what the shell held when it opened. */
+  let seenShell = untrack(() => me.modes?.project);
+  $effect(() => {
+    const shell = me.modes?.project;
+    if (shell === undefined || shell === seenShell) return;
+    seenShell = shell;
+    untrack(() => {
+      if (!modesSaving && modes !== null && modes.project !== shell) modes = { ...modes, project: shell };
+    });
+  });
+
+  async function loadModes() {
+    try {
+      modes = await api.admin.modes.get();
+      /* The shell may have heard otherwise (a refusal, a stale tab). */
+      onmodes?.(modes);
+    } catch (cause) {
+      modesLoadError = describeApiError(cause, "Could not load the modes");
+    }
+  }
+
+  /* Saved as soon as it changes; turning it off asks first. A change that
+   * is cancelled or fails puts the switch back. */
+  async function changeProjectMode(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    let saved = modes;
+    if (saved === null) return;
+    if (modesSaving) {
+      input.checked = saved.project;
+      return;
+    }
+    const wanted = input.checked;
+    modesOutcome = null;
+    modesError = null;
+    if (
+      !wanted &&
+      !confirm(
+        "Turn Project Mode off? Nobody will be able to open their projects until it's back on. Nothing is deleted. A reply that is reading project files is stopped and its message returned to the chat.",
+      )
+    ) {
+      input.checked = saved.project;
+      return;
+    }
+    modesSaving = true;
+    try {
+      saved = await api.admin.modes.put({ project: wanted });
+      modes = saved;
+      modesOutcome = saved.project ? "Project Mode is on." : "Project Mode is off.";
+      onmodes?.(saved);
+    } catch (cause) {
+      modesError = describeApiError(cause, "Could not change Project Mode");
+    } finally {
+      input.checked = saved.project;
+      modesSaving = false;
+    }
+  }
+
   async function loadLimits() {
     try {
       const fetched = await api.admin.limits.get();
       limits = fetched;
-      limitDraft = {
-        max_upload_mb: String(fetched.limits.max_upload_mb.value),
-        pdf_max_pages: String(fetched.limits.pdf_max_pages.value),
-      };
+      limitDraft = Object.fromEntries(
+        Object.entries(fetched.limits).map(([key, limit]) => [key, String(limit.value)]),
+      );
     } catch (cause) {
-      limitsError = describeApiError(cause, "Could not load the upload limits");
+      limitsLoadError = describeApiError(cause, "Could not load the limits");
     }
   }
 
-  async function saveLimits(event: SubmitEvent) {
+  async function saveLimits(event: SubmitEvent, section: LimitSection) {
     event.preventDefault();
     if (limits === null) return;
-    limitsError = null;
-    limitsNote = null;
+    outcome[section] = noOutcome();
     const changes: Partial<Record<LimitKey, number>> = {};
-    for (const field of LIMIT_FIELDS) {
+    for (const field of fieldsOf(section)) {
       const raw = String(limitDraft[field.key] ?? "").trim();
       const parsed = Number.parseInt(raw, 10);
       if (!Number.isFinite(parsed) || String(parsed) !== raw) {
-        limitsError = `${field.label} must be a whole number.`;
+        outcome[section].error = `${field.label} must be a whole number.`;
         return;
       }
       /* Only a key the admin edited to a new value goes (M8.13): a clamped
@@ -144,33 +312,29 @@
       if (edited) changes[field.key] = parsed;
     }
     if (Object.keys(changes).length === 0) {
-      limitsSaved = false;
-      limitsNote = "Nothing changed.";
+      outcome[section].note = "Nothing changed.";
       return;
     }
-    await pushLimits(changes);
+    await pushLimits(changes, section);
   }
 
-  async function resetLimit(key: LimitKey) {
-    await pushLimits({ [key]: null });
+  async function resetLimit(key: LimitKey, section: LimitSection) {
+    await pushLimits({ [key]: null }, section);
   }
 
-  /* Any edit retires the last outcome, so "Saved" never sits beside a
-   * dirty field. */
-  function onLimitInput(key: LimitKey) {
-    limitsSaved = false;
-    limitsNote = null;
+  /* Any edit retires its section's last outcome, so "Saved" never sits
+   * beside a dirty field. */
+  function onLimitInput(key: LimitKey, section: LimitSection) {
+    outcome[section] = noOutcome();
     limitDirty = new Set([...limitDirty, key]);
   }
 
   /* Only the keys sent come back into the draft, and only they leave the
    * dirty set: "Use default" on one cap must not discard an unsaved edit to
-   * the other, nor make the next Save skip it. */
-  async function pushLimits(changes: Partial<Record<LimitKey, number | null>>) {
+   * another, nor make the next Save skip it. */
+  async function pushLimits(changes: Partial<Record<LimitKey, number | null>>, section: LimitSection) {
     limitsSaving = true;
-    limitsError = null;
-    limitsNote = null;
-    limitsSaved = false;
+    outcome[section] = noOutcome();
     try {
       const fetched = await api.admin.limits.put(changes);
       limits = fetched;
@@ -178,9 +342,9 @@
         limitDraft[key] = String(fetched.limits[key].value);
       }
       limitDirty = new Set([...limitDirty].filter((key) => !(key in changes)));
-      limitsSaved = true;
+      outcome[section].saved = true;
     } catch (cause) {
-      limitsError = describeApiError(cause, "Save failed");
+      outcome[section].error = describeApiError(cause, "Save failed");
     } finally {
       limitsSaving = false;
     }
@@ -296,24 +460,127 @@
   }
 </script>
 
+{#snippet limitForm(section: LimitSection, limits: AdminLimits)}
+  {@const result = outcome[section]}
+  <form class="fields limits {section}" onsubmit={(event) => saveLimits(event, section)}>
+    {#each fieldsOf(section) as field (field.key)}
+      {@const limit = limits.limits[field.key]}
+      {@const gb = draftGb(field.key)}
+      <label>
+        {field.label}
+        <span class="limit-row">
+          <input
+            name={field.key}
+            type="number"
+            inputmode="numeric"
+            min={limit.floor}
+            max={limit.ceiling}
+            step="1"
+            bind:value={limitDraft[field.key]}
+            oninput={() => onLimitInput(field.key, section)}
+            disabled={limitsSaving}
+          />
+          <span class="unit">{field.unit}</span>
+          {#if section === "files"}
+            <span class="gb">{gb ?? ""}</span>
+          {/if}
+          <span class="source">
+            {#if limit.source === "admin"}
+              set here · default {limit.default}{inGb(field.key, limit.default)}
+              <button
+                type="button"
+                class="link"
+                aria-label="Use default: {field.label}"
+                disabled={limitsSaving}
+                onclick={() => resetLimit(field.key, section)}>Use default</button
+              >
+            {:else}
+              the default
+            {/if}
+            · up to {limit.ceiling}{inGb(field.key, limit.ceiling)}
+          </span>
+        </span>
+      </label>
+      {#if limit.clamped}
+        <!-- Only the upload caps follow the memory; a disk key's ceiling is its hard cap. -->
+        <p class="field-hint clamped" role="status">
+          {limit.source === "admin" ? "Saved" : "The default is"}
+          {limit.saved ?? limit.default}, in force {limit.value}: {limit.value > (limit.saved ?? limit.default)
+            ? `the least allowed is ${limit.floor}`
+            : section === "files"
+              ? `the most allowed is ${limit.ceiling}`
+              : `the container's memory allows up to ${limit.ceiling}`}.
+        </p>
+      {/if}
+      <p class="field-hint">{field.hint}</p>
+    {/each}
+    {#if result.error !== null}<p class="error" role="alert">{result.error}</p>{/if}
+    <div class="actions">
+      <button type="submit" class="primary" disabled={limitsSaving}>
+        {limitsSaving ? "Saving…" : "Save limits"}
+      </button>
+      {#if result.saved}<span class="status" role="status">Saved</span>{/if}
+      {#if result.note !== null}<span class="status note" role="status">{result.note}</span>{/if}
+    </div>
+  </form>
+{/snippet}
+
 <div class="page forms">
   <div class="inner">
-    <nav class="crumbs">
-      <a href={build({ kind: "new" })} onclick={(event) => go(event, build({ kind: "new" }))}>
-        ← Chat
-      </a>
-      <a
-        href={build({ kind: "settings" })}
-        onclick={(event) => go(event, build({ kind: "settings" }))}
-      >
-        Settings
-      </a>
-    </nav>
-    <h1>Admin</h1>
-
     {#if !me.is_admin}
       <p class="hint">Admins only.</p>
     {:else}
+      {#if limits?.integrity?.ok === false}
+        {@const integrity = limits.integrity}
+        <div class="integrity" role="alert">
+          <p>
+            <strong>The database failed its integrity check</strong> when Bungalow started ({localTimeLabel(
+              integrity.checked_at,
+            )}; {integrity.problems === 1 ? "1 problem" : `${integrity.problems} problems`} found). Bungalow is
+            running, but some data may be damaged.
+          </p>
+          <p>
+            Restore the latest good snapshot: stop the app, remove <code>bungalow.db-wal</code> and
+            <code>bungalow.db-shm</code>, restore the snapshot with its file copies, then start the app. The
+            server log has the details. See "Backup and restore" in the README.
+          </p>
+        </div>
+      {/if}
+      <section class="modes">
+        <div class="section-head">
+          <h2>Modes</h2>
+        </div>
+        <p class="hint">Simple Mode — Always on.</p>
+        {#if modesLoadError !== null}
+          <p class="error" role="alert">{modesLoadError}</p>
+        {:else if modes === null}
+          <p class="hint">Loading…</p>
+        {:else}
+          <label class="check">
+            <input
+              type="checkbox"
+              role="switch"
+              name="project_mode"
+              aria-describedby="project-mode-hint"
+              checked={modes.project}
+              onchange={changeProjectMode}
+              onclick={(event) => {
+                /* aria-disabled, not disabled: a disabled control drops focus. */
+                if (modesSaving) event.preventDefault();
+              }}
+              aria-disabled={modesSaving ? "true" : undefined}
+            />
+            Project Mode
+          </label>
+          <p class="field-hint" id="project-mode-hint">
+            Projects with their own files and chats. Turned off, it disappears for everyone and its
+            pages won't open; nothing is deleted, and turning it back on brings everything back.
+          </p>
+          {#if modesError !== null}<p class="error" role="alert">{modesError}</p>{/if}
+          {#if modesOutcome !== null}<p class="status" role="status">{modesOutcome}</p>{/if}
+        {/if}
+      </section>
+
       <section>
         <div class="section-head">
           <h2>Endpoints</h2>
@@ -407,8 +674,8 @@
           Limits on what users may attach. The environment sets the defaults; a value saved here
           overrides it for the next upload, no restart needed.
         </p>
-        {#if limitsError !== null && limits === null}
-          <p class="error" role="alert">{limitsError}</p>
+        {#if limitsLoadError !== null}
+          <p class="error" role="alert">{limitsLoadError}</p>
         {:else if limits === null}
           <p class="hint">Loading…</p>
         {:else}
@@ -418,58 +685,72 @@
             after room for {UPLOAD_READERS} uploads at the file cap in force — a higher cap leaves
             sends less.
           </p>
-          <form class="fields limits" onsubmit={saveLimits}>
-            {#each LIMIT_FIELDS as field (field.key)}
-              {@const limit = limits.limits[field.key]}
-              <label>
-                {field.label}
-                <span class="limit-row">
-                  <input
-                    name={field.key}
-                    type="number"
-                    inputmode="numeric"
-                    min={limit.floor}
-                    max={limit.ceiling}
-                    step="1"
-                    bind:value={limitDraft[field.key]}
-                    oninput={() => onLimitInput(field.key)}
-                    disabled={limitsSaving}
-                  />
-                  <span class="unit">{field.unit}</span>
-                  <span class="source">
-                    {#if limit.source === "admin"}
-                      set here · default {limit.default}
-                      <button
-                        type="button"
-                        class="link"
-                        disabled={limitsSaving}
-                        onclick={() => resetLimit(field.key)}>Use default</button
-                      >
-                    {:else}
-                      the default
-                    {/if}
-                    · up to {limit.ceiling}
-                  </span>
-                </span>
-              </label>
-              {#if limit.clamped}
-                <p class="field-hint clamped" role="status">
-                  {limit.source === "admin" ? "Saved" : "The default is"}
-                  {limit.saved ?? limit.default}, in force {limit.value}: the container's memory
-                  allows up to {limit.ceiling}.
-                </p>
-              {/if}
-              <p class="field-hint">{field.hint}</p>
-            {/each}
-            {#if limitsError !== null}<p class="error" role="alert">{limitsError}</p>{/if}
-            <div class="actions">
-              <button type="submit" class="primary" disabled={limitsSaving}>
-                {limitsSaving ? "Saving…" : "Save limits"}
-              </button>
-              {#if limitsSaved}<span class="status" role="status">Saved</span>{/if}
-              {#if limitsNote !== null}<span class="status note" role="status">{limitsNote}</span>{/if}
-            </div>
-          </form>
+          {@render limitForm("uploads", limits)}
+        {/if}
+      </section>
+
+      <section class="project-files">
+        <div class="section-head">
+          <h2>Project files</h2>
+          <a
+            class="disk-link"
+            href={build({ kind: "admin-disk" })}
+            onclick={(event) => go(event, build({ kind: "admin-disk" }))}
+            >Disk and cleanup <span aria-hidden="true">›</span></a
+          >
+        </div>
+        <p class="hint">
+          Files people keep in their projects, on the data disk. The environment sets the defaults;
+          a value saved here applies to the next upload, no restart needed.
+        </p>
+        {#if limitsLoadError !== null}
+          <p class="error" role="alert">{limitsLoadError}</p>
+        {:else if limits === null}
+          <p class="hint">Loading…</p>
+        {:else}
+          {@const storage = limits.storage}
+          {@const floor = limits.limits.min_free_disk_mb}
+          <p class="hint storage">
+            Stored across all users: {formatSize(storage.store_bytes)} · Preview cache: {cacheLine(storage)}
+          </p>
+          <p class="hint storage">
+            Free on the data disk: {formatSize(storage.data_free_bytes)}{floor === undefined
+              ? ""
+              : ` · uploads stop below ${formatSize(floor.value * 1024 ** 2)}`}
+          </p>
+          {#if storage.low_disk}
+            <p class="notice">
+              Low disk: uploads and new previews are refused until space is freed or the floor is
+              lowered.
+            </p>
+          {/if}
+          {#if storage.janitor_brake}
+            <p class="notice">
+              Janitor paused: stored files without a database row. Review them on the <a
+                href={build({ kind: "admin-disk" })}
+                onclick={(event) => go(event, build({ kind: "admin-disk" }))}>Disk page</a
+              >.
+            </p>
+          {/if}
+          {@render limitForm("files", limits)}
+        {/if}
+      </section>
+
+      <section class="project-chats">
+        <div class="section-head">
+          <h2>Project chats</h2>
+        </div>
+        <p class="hint">
+          A step is one model request that reads or changes the project's files or messages its other
+          chats; a reply takes the steps it needs, then answers. The environment sets the defaults; a value saved here applies
+          from the next reply, no restart needed.
+        </p>
+        {#if limitsLoadError !== null}
+          <p class="error" role="alert">{limitsLoadError}</p>
+        {:else if limits === null}
+          <p class="hint">Loading…</p>
+        {:else if fieldsOf("chats").length > 0}
+          {@render limitForm("chats", limits)}
         {/if}
       </section>
 
@@ -552,27 +833,6 @@
     margin: 0 auto;
   }
 
-  .crumbs {
-    display: flex;
-    gap: 1rem;
-    font-size: 0.85rem;
-  }
-
-  .crumbs a,
-  .endpoint {
-    color: var(--accent-text);
-    text-decoration: none;
-  }
-
-  .crumbs a:hover {
-    text-decoration: underline;
-  }
-
-  h1 {
-    margin: 0.5rem 0 1rem;
-    font-size: 1.3rem;
-  }
-
   h2 {
     margin: 0;
     font-size: 1.05rem;
@@ -620,8 +880,52 @@
     color: var(--accent-text);
   }
 
-  .memory {
+  .modes .field-hint {
+    margin-top: 0.3rem;
+  }
+
+  .modes .status {
+    margin: 0;
+  }
+
+  .memory,
+  .storage {
     margin-top: -0.3rem;
+  }
+
+  .gb {
+    min-width: 4.5rem;
+    font-size: 0.8rem;
+    color: var(--accent-text);
+  }
+
+  /* Not dismissible: it stands until a start finds the database whole. */
+  .integrity {
+    margin: 0 0 1rem;
+    padding: 0.6rem 0.8rem;
+    border: 1px solid var(--danger);
+    border-left-width: 0.25rem;
+    border-radius: 0.5rem;
+    background: var(--danger-tint);
+    color: var(--fg);
+    font-size: 0.9rem;
+  }
+
+  .integrity p {
+    margin: 0;
+  }
+
+  .integrity p + p {
+    margin-top: 0.4rem;
+  }
+
+  .notice {
+    margin: 0 0 0.75rem;
+    padding: 0.5rem 0.75rem;
+    border-radius: 8px;
+    background: var(--danger-tint);
+    color: var(--fg);
+    font-size: 0.9rem;
   }
 
   .status {
@@ -631,6 +935,20 @@
 
   .status.note {
     color: var(--fg-dim);
+  }
+
+  .disk-link,
+  .notice a {
+    color: var(--accent-text);
+  }
+
+  .disk-link {
+    font-size: 0.9rem;
+    text-decoration: none;
+  }
+
+  .disk-link:hover {
+    text-decoration: underline;
   }
 
   .section-head {
@@ -682,6 +1000,8 @@
     border: 1px solid var(--border);
     border-radius: 10px;
     background: var(--bg-elev);
+    color: var(--accent-text);
+    text-decoration: none;
   }
 
   .endpoint:hover {

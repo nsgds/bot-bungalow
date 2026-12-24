@@ -1,4 +1,4 @@
-/* Pre-paint colour scheme, body face, text size and sidebar width. A
+/* Pre-paint colour scheme, body face, text size and hidden sidebar. A
  * blocking classic script in
  * <head>: it must run
  * before the body paints, and the CSP is script-src 'self' with no inline
@@ -34,17 +34,16 @@
   } catch (error) {
     /* storage unavailable: paint the defaults */
   }
-  /* The desktop sidebar's collapsed state, the same kind of unscoped
+  /* Whether the desktop sidebar is hidden, the same kind of unscoped
    * hint (src/lib/sidebarState.ts, SIDEBAR_HINT_KEY): data-sidebar="collapsed"
-   * on <html>, which the app reads at init so the sidebar is CREATED at its
-   * final width (nothing paints from the attribute itself — #app is empty
-   * until the bundle mounts). Below the drawer breakpoint the app ignores
-   * the flag. */
+   * on <html>, which the app reads at init so the sidebar is CREATED hidden
+   * (nothing paints from the attribute itself — #app is empty until the
+   * bundle mounts). Below the drawer breakpoint the app ignores the flag. */
   try {
     if (localStorage.getItem("bungalow.sidebar") === "collapsed") {
       document.documentElement.setAttribute("data-sidebar", "collapsed");
     }
   } catch (error) {
-    /* storage unavailable: paint expanded */
+    /* storage unavailable: paint it shown */
   }
 })();

@@ -33,6 +33,8 @@
     modelPayload,
     modelRowId,
     parseLevels,
+    pictureCost,
+    picturesRefused,
     PROBE_ALREADY_RUNNING,
     RUN_ENDED_WITHOUT_RESULT,
     PROBE_COST_NOTE,
@@ -44,6 +46,7 @@
     reasoningSummary,
     REASONING_SHAPES,
     reshapeForm,
+    toolsRefused,
     validateEndpointForm,
     validateModelForm,
     verifiedBadge,
@@ -59,7 +62,7 @@
   import CapParamChips from "./CapParamChips.svelte";
   import { describeApiError } from "./format";
   import Panel from "./Panel.svelte";
-  import { build, plainLeftClick, samePanel, type AdminPanel } from "./router";
+  import { build, samePanel, type AdminPanel } from "./router";
   import { markRunViewed, runViewed } from "./runViews";
   import WizardReport from "./WizardReport.svelte";
 
@@ -74,6 +77,7 @@
     navigate,
     endpointId,
     panel = null,
+    onname = () => {},
   }: {
     me: Me;
     navigate: (path: string, mode?: "push" | "replace") => void;
@@ -81,6 +85,8 @@
     /* Which long-running panel the URL says is open (App parses it;
      * the page shows it only while a slot exists for that model). */
     panel?: AdminPanel | null;
+    /* The endpoint's name for the shell's header; null when it is not found. */
+    onname?: (id: string, name: string | null) => void;
   } = $props();
 
   let detail = $state<AdminEndpointDetail | null>(null);
@@ -141,7 +147,7 @@
     previousRanAt: string | null;
   }
   let wizards = $state<Record<string, WizardState>>({});
-  /* The POST answers only once all seven steps have run — minutes on a slow
+  /* The POST answers only once all eight steps have run — minutes on a slow
    * model — so the page polls the run's progress route meanwhile (cadence:
    * WIZARD_POLL_MS). Best-effort: a failed poll keeps the last snapshot and
    * never touches the run. */
@@ -211,6 +217,13 @@
     if (me.is_admin) void loadPresets();
   });
 
+  /* The load, a Re-check and a save that renames all land in `detail`. */
+  $effect(() => {
+    const id = endpointId;
+    const named = loadState === "missing" ? { id, name: null } : detail;
+    if (named !== null) untrack(() => onname(named.id, named.name));
+  });
+
   async function load(id: string) {
     loadState = "loading";
     loadError = null;
@@ -260,12 +273,6 @@
     } finally {
       refreshing = false;
     }
-  }
-
-  function go(event: MouseEvent, path: string) {
-    if (!plainLeftClick(event)) return;
-    event.preventDefault();
-    navigate(path);
   }
 
   async function saveEndpoint(event: SubmitEvent) {
@@ -423,7 +430,7 @@
     }
   }
 
-  /* One long POST per model; the server bounds each of its ~45 calls, so
+  /* One long POST per model; the server bounds each of its ~50 calls, so
    * a dead endpoint still answers. The run lands in wizard_runs server-side
    * whatever happens here; nothing touches the settings row. */
   /* The wizard and the probe render in ONE non-modal panel (Panel),
@@ -986,11 +993,20 @@
     delete modelErrors.context_length;
   }
 
+  /* The model's last stored report: the landed one, or while a re-run is in
+   * flight the one before it. */
+  function lastRun(model: string): WizardRun | null {
+    const slot = wizards[model];
+    return slot?.run ?? slot?.heldRun ?? null;
+  }
+
 </script>
 
 {#snippet settingsForm(model: string)}
   {@const probe = probes[model] ?? null}
   {@const pb = probeButton(model)}
+  {@const refused = toolsRefused(lastRun(model))}
+  {@const picturesFailed = picturesRefused(lastRun(model))}
   <form class="fields model-form" onsubmit={saveModel}>
     <h3>{model}</h3>
     <div class="context-row">
@@ -1072,6 +1088,49 @@
       <input type="checkbox" name="vision" bind:checked={modelForm.vision} />
       Vision — accepts image attachments
     </label>
+    <label class="check">
+      <input
+        type="checkbox"
+        name="tools"
+        bind:checked={modelForm.tools}
+        aria-describedby={refused ? `${modelRowId(model)}-tools-warning` : undefined}
+      />
+      Tools — project chats may read the project's files through tool calls
+    </label>
+    {#if refused}
+      <p class="hint tools-warning" id={`${modelRowId(model)}-tools-warning`}>
+        The last check found this model doesn't handle tool calls. Project chats on it may fail
+        or ignore files.
+      </p>
+    {/if}
+    {#if modelForm.tools}
+      <div class="pictures-row">
+        <label class="check">
+          <input
+            type="checkbox"
+            name="tool_pictures"
+            bind:checked={modelForm.tool_pictures}
+            aria-describedby={`${modelRowId(model)}-picture-cost${picturesFailed ? ` ${modelRowId(model)}-pictures-warning` : ""}`}
+          />
+          Tool pictures — project chats may also see the project's images and PDF pages
+          {#if !modelForm.vision}<span class="muted">(needs Vision)</span>{/if}
+        </label>
+        <span
+          class="badge cost"
+          class:unmeasured={modelForm.picture_tokens === null}
+          id={`${modelRowId(model)}-picture-cost`}
+          title="What one picture counts for in this model's window, as the wizard measured it; never less than 1,024 tokens."
+        >
+          {pictureCost(modelForm.picture_tokens)}
+        </span>
+      </div>
+      {#if picturesFailed}
+        <p class="hint pictures-warning" id={`${modelRowId(model)}-pictures-warning`}>
+          The last check found this model doesn't see pictures in tool results. Project chats on it
+          may misread or ignore the files it views.
+        </p>
+      {/if}
+    {/if}
     <label>
       Display name (optional)
       <input name="display_name" bind:value={modelForm.display_name} autocomplete="off" />
@@ -1207,23 +1266,15 @@
 
 <div class="page forms">
   <div class="inner">
-    <nav class="crumbs">
-      <a href={build({ kind: "admin" })} onclick={(event) => go(event, build({ kind: "admin" }))}>
-        ← Admin
-      </a>
-    </nav>
-
     {#if !me.is_admin}
       <p class="hint">Admins only.</p>
     {:else if loadState === "loading"}
       <p class="hint">Loading…</p>
     {:else if loadState === "missing"}
-      <h1>Endpoint not found</h1>
-      <p class="hint">It may have been deleted.</p>
+      <p class="hint">Endpoint not found — it may have been deleted.</p>
     {:else if loadState === "error"}
       <p class="error" role="alert">{loadError}</p>
     {:else if detail !== null}
-      <h1>{detail.name}</h1>
       <p class="reach" class:down={!detail.reachable}>
         {#if detail.reachable}
           Reachable — {listedCount} {listedCount === 1 ? "model" : "models"} listed.
@@ -1289,9 +1340,9 @@
             <input type="checkbox" name="send_include_usage" bind:checked={form.send_include_usage} />
             Send stream_options.include_usage
           </label>
-          <p class="hint">
+          <p class="hint usage-hint">
             Asks the engine to report token usage on streamed replies. Turn off only for a shim
-            that rejects the option.
+            that rejects the option. Models on this endpoint can't change project files while it is off.
           </p>
 
           {#if saveError}<p class="error" role="alert">{saveError}</p>{/if}
@@ -1308,8 +1359,8 @@
           What the endpoint lists now, merged with what has a settings row. Users see enabled rows
           only; a row is removed by "Delete row" (or with the endpoint), not because the model
           vanished from the listing. "Run wizard" measures a model's reasoning shape, replay
-          behaviour and vision and proposes its settings; a row whose measured fields match the
-          last run is badged verified (the default level is a preference, outside the
+          behaviour, vision and tool calls and proposes its settings; a row whose measured fields
+          match the last run is badged verified (the default level is a preference, outside the
           comparison).
         </p>
         {#if rowsError}<p class="error" role="alert">{rowsError}</p>{/if}
@@ -1324,6 +1375,7 @@
                 <th>Enabled</th>
                 <th>Context</th>
                 <th>Vision</th>
+                <th>Tools</th>
                 <th>Reasoning</th>
                 <th><span class="sr">Actions</span></th>
               </tr>
@@ -1349,6 +1401,7 @@
                     {row.settings === null ? "—" : row.settings.context_length.toLocaleString()}
                   </td>
                   <td data-label="Vision">{row.settings?.vision ? "yes" : "no"}</td>
+                  <td data-label="Tools">{row.settings?.tools ? "yes" : "no"}</td>
                   <td data-label="Reasoning">
                     {#if row.settings === null}
                       —
@@ -1374,7 +1427,7 @@
                         disabled={!wb.show && probes[row.model]?.phase === "running"}
                         title={wb.show
                           ? "Show the wizard"
-                          : "Measure this model's reasoning shape, replay behaviour and vision, and propose its settings (about 45 requests)"}
+                          : "Measure this model's reasoning shape, replay behaviour, vision, tool calls and tool pictures, and propose its settings (about 70 requests)"}
                         aria-haspopup={wb.show ? "dialog" : undefined}
                         aria-expanded={wb.show
                           ? shownPanel?.kind === "wizard" && shownPanel.model === row.model
@@ -1392,7 +1445,7 @@
                 </tr>
                 {#if editingModel === row.model}
                   <tr class="expand">
-                    <td colspan="7">{@render settingsForm(row.model)}</td>
+                    <td colspan="8">{@render settingsForm(row.model)}</td>
                   </tr>
                 {/if}
               {/each}
@@ -1598,25 +1651,6 @@
     margin: 0 auto;
   }
 
-  .crumbs {
-    font-size: 0.85rem;
-  }
-
-  .crumbs a {
-    color: var(--accent-text);
-    text-decoration: none;
-  }
-
-  .crumbs a:hover {
-    text-decoration: underline;
-  }
-
-  h1 {
-    margin: 0.5rem 0 0.25rem;
-    font-size: 1.3rem;
-    overflow-wrap: anywhere;
-  }
-
   h2 {
     margin: 0 0 0.25rem;
     font-size: 1.05rem;
@@ -1669,6 +1703,34 @@
   .muted {
     color: var(--fg-dim);
     font-weight: 400;
+  }
+
+  /* The last check's finding, right under the box it concerns. */
+  .hint.tools-warning {
+    margin-top: -0.2rem;
+    color: var(--danger);
+  }
+
+  /* The Tool pictures box, set in under Tools, with its measured cost
+   * beside it, and its own finding under it. */
+  .pictures-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.2rem 0.6rem;
+    margin-left: 1.4rem;
+  }
+
+  .hint.pictures-warning {
+    margin: -0.2rem 0 0.75rem 1.4rem;
+    color: var(--danger);
+  }
+
+  .badge.cost {
+    text-transform: none;
+    letter-spacing: normal;
+    font-weight: 400;
+    white-space: normal;
   }
 
   .error {

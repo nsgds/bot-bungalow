@@ -158,7 +158,7 @@ async def test_delete_mid_generation_settles_buffered_send_without_500(
 
     response = await task
     assert response.status_code == 200
-    assert response.json() == {"cancelled": True, "draft": "doomed"}
+    assert response.json() == {"cancelled": True, "draft": "doomed", "steps": 0}
     assert hub.get(conversation_id) is None
     assert (await delete(client, conversation_id)).status_code == 404  # already gone
 
@@ -249,7 +249,7 @@ async def test_lifespan_shutdown_drains_generation_to_draft(
             # (the pre-fix behavior) — this must fail, not hang.
             response = await asyncio.wait_for(task, timeout=WAIT_TIMEOUT_S)
             events = sse_events(response.text)
-            assert events[-1] == {"type": "cancelled", "draft": "stranded?"}
+            assert events[-1] == {"type": "cancelled", "draft": "stranded?", "steps": 0}
         finally:
             fake_openai.gate.set()  # on failure, let the parked stream unwind
 

@@ -8,12 +8,16 @@
   import {
     cellText,
     flagText,
+    matrixHeading,
+    pictureCost,
+    pictureRows,
     runningSteps,
     type RunningStep,
     stepExtras,
     stepMatrix,
+    stepNote,
     stepSeries,
-    unmeasuredLabel,
+    unmeasuredNote,
     wizardStepLabel,
     wizardSummary,
   } from "./adminModels";
@@ -168,7 +172,7 @@
         <button type="button" class="secondary small" disabled={rerunDisabled} onclick={onrerun}>
           Run again
         </button>
-        <span class="hint">About 45 requests, like the first run.</span>
+        <span class="hint">Up to about 70 requests, like the first run.</span>
       </p>
     {/if}
     {#if run.report.endpoint_flags.length > 0}
@@ -187,18 +191,21 @@
 
     <ol class="steps">
       {#each run.report.steps as step (step.id)}
-        {@const matrix = stepMatrix(step.data)}
+        {@const pictures = step.id === "tool_pictures" ? pictureRows(step.data) : null}
+        {@const matrix = step.id === "tool_pictures" ? null : stepMatrix(step.data)}
         {@const series = stepSeries(step.data)}
-        {@const extras = stepExtras(step.data)}
+        {@const extras = stepExtras(step.data, step.id)}
+        {@const note = stepNote(step.data, step.id)}
         <li class="step {step.status}">
           <span class="mark" aria-hidden="true">{MARKS[step.status] ?? "?"}</span>
           <span class="label">{wizardStepLabel(step.id)}</span>
           <span class="status">{step.status}</span>
           <span class="detail">{step.detail}</span>
+          {#if note !== null}<span class="detail note">{note}</span>{/if}
           {#if matrix !== null}
             <table class="evidence matrix">
               <thead>
-                <tr><th>Form</th><th>Cold</th><th>Warm</th><th>Outcome</th></tr>
+                <tr><th>{matrixHeading(step.id)}</th><th>Cold</th><th>Warm</th><th>Outcome</th></tr>
               </thead>
               <tbody>
                 {#each matrix as row (row.form)}
@@ -206,6 +213,22 @@
                     <td class="mono">{row.form}</td>
                     <td>{row.cold}</td>
                     <td>{row.warm}</td>
+                    <td>{row.outcome}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          {/if}
+          {#if pictures !== null}
+            <table class="evidence matrix">
+              <thead>
+                <tr><th>Level</th><th>Seen</th><th>Outcome</th></tr>
+              </thead>
+              <tbody>
+                {#each pictures as row (row.level)}
+                  <tr>
+                    <td class="mono">{row.level}</td>
+                    <td>{row.seen}</td>
                     <td>{row.outcome}</td>
                   </tr>
                 {/each}
@@ -270,12 +293,15 @@
           <dd>{cellText(proposal.resend_reasoning)}</dd>
           <dt>Vision</dt>
           <dd>{cellText(proposal.vision)}</dd>
+          <dt>Tools</dt>
+          <dd>{cellText(proposal.tools)}</dd>
+          <dt>Tool pictures</dt>
+          <dd>{cellText(proposal.tool_pictures)}</dd>
+          <dt>Cost per picture</dt>
+          <dd>{proposal.picture_tokens === undefined ? "—" : pictureCost(proposal.picture_tokens)}</dd>
         </dl>
         {#if run.unmeasured.length > 0}
-          <p class="unmeasured">
-            Not measurable this run: {run.unmeasured.map(unmeasuredLabel).join(", ")} — the
-            proposal carries a default there.
-          </p>
+          <p class="unmeasured">{unmeasuredNote(run.unmeasured)}</p>
         {/if}
         <div class="use">
           <button type="button" class="primary small" onclick={() => onuse?.(proposal)}>
@@ -448,6 +474,10 @@
 
   .detail {
     overflow-wrap: anywhere;
+  }
+
+  .detail.note {
+    grid-column: 2 / -1;
   }
 
   .evidence,

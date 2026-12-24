@@ -3,11 +3,15 @@
 import asyncio
 import sqlite3
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
 import aiosqlite
 from fastapi import Depends, Request
+
+from bungalow.log import logger
 
 DB_FILENAME = "bungalow.db"
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
@@ -69,7 +73,44 @@ def _split_statements(script: str, *, source: str) -> list[str]:
     return statements
 
 
-async def run_migrations(path: Path, migrations_dir: Path = MIGRATIONS_DIR) -> None:
+@dataclass(frozen=True)
+class Integrity:
+    """This start's ``PRAGMA integrity_check``: ``problems`` counts the lines
+    it reported (SQLite stops at 100), 0 when ``ok``; ``checked_at`` is UTC
+    ISO 8601. Held in memory only, so a restart after a restore re-checks."""
+
+    ok: bool
+    problems: int
+    checked_at: str
+
+
+INTEGRITY_FIRST_CHARS = 200
+
+
+async def _check_integrity(db: aiosqlite.Connection) -> Integrity:
+    """``integrity_check``, not ``quick_check``: only the full check compares
+    each index's entries with its table. A failure never stops the start;
+    one ERROR line says so. The check's lines name tables, indexes and
+    pages, never row content, and only the first is logged."""
+    checked_at = datetime.now(UTC).isoformat()
+    try:
+        async with db.execute("PRAGMA integrity_check") as cursor:
+            lines = [str(row[0]) for row in await cursor.fetchall()]
+    except sqlite3.DatabaseError as exc:
+        lines = [f"{type(exc).__name__}: {exc}"]
+    if lines == ["ok"]:
+        return Integrity(ok=True, problems=0, checked_at=checked_at)
+    first = lines[0] if lines else "no result"
+    logger.error(
+        "database failed its integrity check: %d problem(s), first: %s; restore a snapshot"
+        " (with the app stopped, remove bungalow.db-wal and -shm first)",
+        len(lines),
+        first[:INTEGRITY_FIRST_CHARS],
+    )
+    return Integrity(ok=False, problems=max(len(lines), 1), checked_at=checked_at)
+
+
+async def run_migrations(path: Path, migrations_dir: Path = MIGRATIONS_DIR) -> Integrity:
     """Apply numbered migrations (``NNN_name.sql``) newer than ``PRAGMA user_version``,
     in filename order, each inside one transaction that also bumps user_version —
     a failed migration leaves the version untouched. The database is user data:
@@ -82,7 +123,12 @@ async def run_migrations(path: Path, migrations_dir: Path = MIGRATIONS_DIR) -> N
     lock for switching INTO WAL mode among them), so two concurrent starters
     would see instant "database is locked" failures once there are two
     migration files' worth of write windows. The flock also releases on
-    process death, so a crashed migrator never wedges the next boot."""
+    process death, so a crashed migrator never wedges the next boot.
+
+    Before the first migration, under the same lock, the file is checked
+    (``Integrity``, returned). A failed check is logged and the migrations
+    still run: new code on an old schema would fail worse, and the way back
+    is a snapshot."""
     import fcntl  # POSIX-only, matching the shipped container; keep the dependency local
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,16 +137,17 @@ async def run_migrations(path: Path, migrations_dir: Path = MIGRATIONS_DIR) -> N
         # Blocking acquire in a worker thread — the event loop must keep
         # serving (in-process racers included; flock contends across fds).
         await asyncio.to_thread(fcntl.flock, lock_handle, fcntl.LOCK_EX)
-        await _apply_migrations(path, migrations_dir)
+        return await _apply_migrations(path, migrations_dir)
     finally:
         lock_handle.close()  # releases the flock
 
 
-async def _apply_migrations(path: Path, migrations_dir: Path) -> None:
+async def _apply_migrations(path: Path, migrations_dir: Path) -> Integrity:
     db = await aiosqlite.connect(path, isolation_level=None)
     try:
         await db.execute("PRAGMA busy_timeout=5000")
         await db.execute("PRAGMA journal_mode=WAL")
+        integrity = await _check_integrity(db)
         for file in sorted(migrations_dir.glob("[0-9]*.sql")):
             number = int(file.name.split("_", 1)[0])
             await db.execute("BEGIN IMMEDIATE")
@@ -136,5 +183,6 @@ async def _apply_migrations(path: Path, migrations_dir: Path) -> None:
                 f"database schema {version} is newer than this build's {newest}:"
                 " run the build that wrote it, or restore the snapshot taken before it migrated"
             )
+        return integrity
     finally:
         await db.close()

@@ -67,3 +67,23 @@ export function separatorLabel(iso: string, now: Date = new Date()): string {
     ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
   });
 }
+
+/* A short "when" for a list row: "just now", "5 min ago", "3 h ago",
+ * "Yesterday", a weekday within the week, else the local date (with the
+ * year when it is not `now`'s). `now` defaults to the server's clock. */
+export function relativeTime(iso: string, now: Date = new Date(serverNow())): string {
+  const then = parseTimestamp(iso);
+  const minutes = Math.floor((now.getTime() - then.getTime()) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (localDayKey(then) === localDayKey(now)) return `${Math.floor(minutes / 60)} h ago`;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (then >= yesterday) return "Yesterday";
+  const weekAgo = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+  if (then >= weekAgo) return then.toLocaleDateString(undefined, { weekday: "short" });
+  return then.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(then.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+}

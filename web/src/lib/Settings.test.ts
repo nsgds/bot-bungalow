@@ -31,7 +31,13 @@ vi.mock("./api", async (importOriginal) => {
     ...actual,
     api: {
       ...actual.api,
-      me: async () => ({ uid: "u1", username: "u1", is_admin: true }),
+      me: async () => ({
+        uid: "u1",
+        username: "u1",
+        is_admin: true,
+        may_create_projects: true,
+        modes: { project: true },
+      }),
       settings: {
         get: async () => {
           if (state.getFails) throw new actual.ApiError(502, "down", null);
@@ -129,7 +135,10 @@ async function mountSettings(isAdmin = true, fresh = true): Promise<ReturnType<t
   const navigate = vi.fn();
   component = svelte.mount(Settings, {
     target: document.body,
-    props: { me: { uid: "u1", username: "u1", is_admin: isAdmin }, navigate },
+    props: {
+      me: { uid: "u1", username: "u1", is_admin: isAdmin, may_create_projects: true, modes: { project: true } },
+      navigate,
+    },
   });
   /* Swatches unlock once the settings GET lands. */
   await until(() => swatch("Slate").disabled === false, "the settings to load");

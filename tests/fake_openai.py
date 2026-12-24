@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 from PIL import Image
 
+from bungalow.attachments import IMAGE_TOKEN_ESTIMATE
 from bungalow.upstream import est_prompt_tokens
 
 # The M4 context probe's needle sentence; the fake echoes the word back (the
@@ -50,6 +51,57 @@ class Reject:
 # rule exists for — or ``Reject``. 0 = no reasoning.
 FormSpec = int | tuple[int, int] | Reject
 SeriesSpec = Sequence[int | tuple[int, int]]
+
+
+@dataclass(frozen=True)
+class ToolsSpec:
+    """How the fake answers a request that carries ``tools`` — the wizard's
+    tools step. ``mode``: ``call`` (a call to the first tool; the answer to
+    the tool message is its content), ``prose`` (no call), ``bad_args``
+    (arguments that don't parse), ``no_answer`` (a call, then an answer
+    without the code word), ``stop_finish`` (a call with ``finish_reason:
+    stop``), ``cut`` (a call with ``finish_reason: length``). ``reject``
+    answers that status to every request carrying tools (a baseline without
+    them passes) — ``reject_body`` its JSON; ``split_args`` streams the
+    arguments in two fragments; ``call_id`` None sends the call with no id;
+    ``name`` calls that name instead of the tool's; ``no_usage`` withholds
+    usage on those requests; ``delay_s`` parks each of them (a hung model,
+    for the per-request timeout)."""
+
+    mode: str = "call"
+    reject: int | None = None
+    reject_body: dict[str, Any] | None = None
+    split_args: bool = False
+    call_id: str | None = "call_fake1"
+    no_usage: bool = False
+    # Below these caps a leg ends at "length" — the call cut, the answer
+    # saturated; at or above them it finishes (the retry at double the cap).
+    min_cap: int | None = None
+    answer_min_cap: int | None = None
+    name: str | None = None
+    delay_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class PicturesSpec:
+    """How the fake answers a request whose last message is a tool result
+    carrying pictures — the wizard's picture step: it names each picture's
+    colours (left, then right; picture by picture) unless ``sees`` is off
+    (a guess, "White.") or the request's form is in ``blind_forms``;
+    ``swapped`` names them in reverse, ``first_only`` only the first
+    picture's; ``reject`` answers that status (``reject_body`` its JSON);
+    below ``min_cap`` the answer is cut at "length"; ``no_usage`` withholds
+    usage on those requests; ``delay_s`` parks each of them."""
+
+    sees: bool = True
+    blind_forms: frozenset[str] = frozenset()
+    swapped: bool = False
+    first_only: bool = False
+    reject: int | None = None
+    reject_body: dict[str, Any] | None = None
+    min_cap: int | None = None
+    no_usage: bool = False
+    delay_s: float = 0.0
 
 
 @dataclass
@@ -86,6 +138,8 @@ class ReasoningPolicy:
     series_prompts: frozenset[str] = frozenset()
     content_by_prompt: dict[str, str] = dc_field(default_factory=dict)
     sees_images: bool = True
+    tools: ToolsSpec | None = None
+    pictures: PicturesSpec = PicturesSpec()
 
 
 @dataclass(frozen=True)
@@ -109,6 +163,45 @@ def _image_url(body: dict[str, Any]) -> str | None:
                 if isinstance(part, dict) and part.get("type") == "image_url":
                     return str((part.get("image_url") or {}).get("url") or "")
     return None
+
+
+def _tool_pictures(content: bytes) -> bool:
+    """A completion whose last message is a tool result carrying pictures."""
+    try:
+        messages = json.loads(content.decode()).get("messages") or []
+    except (ValueError, AttributeError):
+        return False
+    last = messages[-1] if messages else {}
+    return last.get("role") == "tool" and isinstance(last.get("content"), list)
+
+
+def _replay_ok(body: dict[str, Any]) -> bool:
+    """Every replayed tool call names a function and carries arguments that
+    parse to a JSON object, and is answered by exactly one tool message
+    before the next turn; no tool message answers a call that isn't there."""
+    waiting: set[str] = set()
+    for message in body.get("messages", []):
+        role = message.get("role")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if call_id not in waiting:
+                return False
+            waiting.discard(call_id)
+            continue
+        if waiting:
+            return False
+        for call in message.get("tool_calls") or ():
+            function = call.get("function") or {}
+            if not function.get("name") or call.get("type") != "function":
+                return False
+            try:
+                parsed = json.loads(function.get("arguments"))
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(parsed, dict) or call.get("id") in waiting:
+                return False
+            waiting.add(call.get("id"))
+    return not waiting
 
 
 def _form_of(body: dict[str, Any]) -> str:
@@ -153,10 +246,38 @@ def _colour_of(data_url: str) -> str:
     return "white"
 
 
+_NAMED_COLOURS: tuple[tuple[str, Callable[[int, int, int], bool]], ...] = (
+    ("yellow", lambda r, g, b: r > 150 and g > 150 and b < 100),
+    ("purple", lambda r, g, b: r > 90 and g < 80 and b > 120),
+    ("red", lambda r, g, b: r > 150 and g < 100 and b < 100),
+    ("blue", lambda r, g, b: b > 150 and r < 100 and g < 100),
+    ("green", lambda r, g, b: g > 120 and r < 100 and b < 100),
+)
+
+
+def _picture_colours(data_url: str) -> list[str]:
+    """What a model that sees a picture names: its left edge's colour, then
+    its right edge's when that differs."""
+    payload = data_url.split(",", 1)[1] if "," in data_url else ""
+    image = Image.open(io.BytesIO(base64.b64decode(payload))).convert("RGB")
+    names: list[str] = []
+    for x in (0, image.width - 1):
+        r, g, b = image.getpixel((x, 0))  # type: ignore[misc]
+        name = next((n for n, test in _NAMED_COLOURS if test(r, g, b)), "white")
+        if name not in names:
+            names.append(name)
+    return names
+
+
 def _filler(chars: int) -> str:
     # No whitespace: the relay strips a trace's ends, and a scripted length
     # must arrive exactly.
     return ("think" * (chars // 5 + 1))[:chars]
+
+
+# A delta ``{RAW_FRAME: payload}`` is sent as its own ``data:`` frame, as
+# is: an engine's error frame mid-stream (``{"error": {...}}``, no choices).
+RAW_FRAME = "__raw_frame__"
 
 
 class _SSEStream(httpx.AsyncByteStream):
@@ -218,7 +339,8 @@ class FakeOpenAI:
     Probe/wizard hooks: ``accept_images=False`` answers
     ``reject_images_status`` (400) to any completion whose messages carry an
     ``image_url`` content part; ``reject_when`` is a predicate over the
-    completion body returning a status to answer with (None = proceed);
+    completion body returning a status to answer with, or a ``(status,
+    body)`` pair (None = proceed);
     ``stream_usage=False`` withholds the usage chunk even when
     ``stream_options.include_usage`` was sent (a shim that ignores it);
     ``stream_usage_unsolicited=True`` is the opposite build, emitting it
@@ -237,6 +359,15 @@ class FakeOpenAI:
     Precedence per request: ``script``/``script_stream`` queues first, then
     the policy, then the default 'ok' reply.
 
+    Tool calls: a scripted stream takes raw ``{"tool_calls": [...]}`` delta
+    dicts; ``strict_replay`` answers 400 to any request whose history replays
+    a tool call with no name, with ``arguments`` that don't parse to a JSON
+    object, or without its one result (or a result with no call) — what
+    vLLM and llama.cpp effectively do — so a replay that would break on them
+    breaks in the suite. ``ReasoningPolicy.tools`` (``ToolsSpec``) answers
+    the wizard's tools step; ``count_tokens`` is how ``max_context_tokens``
+    counts a prompt.
+
     M4 context-probe hooks: ``max_context_tokens`` makes any completion whose
     ``est_prompt_tokens`` exceeds it answer 400 with vLLM's "maximum context
     length is N tokens" wording (before the scripted queues and the policy —
@@ -246,7 +377,8 @@ class FakeOpenAI:
     frame. The echo rule: a prompt containing "The secret word is X." gets
     content ``X`` wherever the default 'ok' would apply, unless
     ``truncate_head``. Usage reports ``prompt_tokens =
-    est_prompt_tokens(messages)`` (floored at 1) plus ``usage_extra``."""
+    est_prompt_tokens(messages)`` (floored at 1, plus the tools block's
+    characters over four when one was sent) plus ``usage_extra``."""
 
     def __init__(self, models: list[str] | None = None) -> None:
         self.models: list[str] = list(models or [])
@@ -259,7 +391,7 @@ class FakeOpenAI:
         self.models_delay_s: float = 0.0
         self.accept_images: bool = True
         self.reject_images_status: int = 400
-        self.reject_when: Callable[[dict[str, Any]], int | None] | None = None
+        self.reject_when: Callable[[dict[str, Any]], Any] | None = None
         self.stream_usage: bool = True
         self.stream_usage_unsolicited: bool = False
         self.usage_extra: dict[str, Any] | None = None
@@ -273,10 +405,19 @@ class FakeOpenAI:
         # False: the 400 says only "prompt too long" (an engine that does not name
         # its window), so the probe has no hint and falls back to the needle search.
         self.context_error_names_limit: bool = True
+        # ``error.type`` of that 400: vLLM's generic one, or llama.cpp's
+        # ``exceed_context_size_error``.
+        self.context_error_type: str = "BadRequestError"
         # A recall limit: prompts above it get a 200 WITHOUT the needle echo — a
         # model whose recall fades before its window ends (measured on gemma).
         self.recall_limit_tokens: int | None = None
         self.first_chunk_delay_s: float = 0.0
+        self.strict_replay: bool = False
+        # How the context check counts a prompt; a test modelling a real
+        # tokenizer (one token per CJK character) swaps it.
+        self.count_tokens: Callable[[list[dict[str, Any]]], int] = est_prompt_tokens
+        # What one picture costs in the usage the fake reports.
+        self.picture_tokens: int = IMAGE_TOKEN_ESTIMATE
         self.requests: list[httpx.Request] = []
         self._scripted: deque[dict[str, str]] = deque()
         self._scripted_streams: deque[dict[str, Any]] = deque()
@@ -293,6 +434,12 @@ class FakeOpenAI:
         await request.aread()
         if self.delay_s > 0 and request.url.path.endswith("/v1/chat/completions"):
             await asyncio.sleep(self.delay_s)
+        spec = self.reasoning_policy.tools if self.reasoning_policy is not None else None
+        if spec is not None and spec.delay_s > 0 and b'"tools"' in request.content:
+            await asyncio.sleep(spec.delay_s)
+        pictures = self.reasoning_policy.pictures if self.reasoning_policy is not None else None
+        if pictures is not None and pictures.delay_s > 0 and _tool_pictures(request.content):
+            await asyncio.sleep(pictures.delay_s)
         if self.models_delay_s > 0 and request.url.path.endswith("/v1/models"):
             read = (request.extensions.get("timeout") or {}).get("read")
             if read is not None and self.models_delay_s > read:
@@ -313,10 +460,13 @@ class FakeOpenAI:
     def script_stream(
         self,
         deltas: Sequence[StreamDelta],
-        finish_reason: str = "stop",
+        finish_reason: str | None = "stop",
         *,
         disconnect_after: int | None = None,
         timeout_after: int | None = None,
+        completion_tokens: int | None = None,
+        done_frame: bool = True,
+        first_delay_s: float | None = None,
     ) -> None:
         """Queue the next STREAMED completion (a ``stream: true`` request).
 
@@ -331,7 +481,11 @@ class FakeOpenAI:
         not) — the mid-stream-disconnect failure mode. ``timeout_after=N`` is
         its idle-gap twin: an ``httpx.ReadTimeout`` instead, the way the
         client's read timeout fires between chunks. Unscripted streamed
-        requests get a single content delta 'ok'.
+        requests get a single content delta 'ok'. ``finish_reason=None``
+        sends no finish chunk and ``done_frame=False`` no ``[DONE]`` — a
+        stream that just ends; ``completion_tokens`` is the usage chunk's
+        count (1 when not given); ``first_delay_s`` parks this stream before
+        its first frame (``first_chunk_delay_s`` for one request).
         """
         self._scripted_streams.append(
             {
@@ -339,6 +493,9 @@ class FakeOpenAI:
                 "finish_reason": finish_reason,
                 "disconnect_after": disconnect_after,
                 "timeout_after": timeout_after,
+                "completion_tokens": completion_tokens,
+                "done_frame": done_frame,
+                "first_delay_s": first_delay_s,
             }
         )
 
@@ -385,9 +542,15 @@ class FakeOpenAI:
                     json={"error": {"message": "image input is not supported"}},
                 )
             if self.reject_when is not None and (status := self.reject_when(body)) is not None:
+                if isinstance(status, tuple):  # (status, body): an engine's own words
+                    return httpx.Response(status[0], json=status[1])
                 return httpx.Response(status, json={"error": {"message": "rejected by predicate"}})
+            if self.strict_replay and not _replay_ok(body):
+                return httpx.Response(
+                    400, json={"error": {"message": "invalid tool call in the history"}}
+                )
             if self.max_context_tokens is not None:
-                prompt_tokens = est_prompt_tokens(body.get("messages", []))
+                prompt_tokens = self.count_tokens(body.get("messages", []))
                 if prompt_tokens > self.max_context_tokens:
                     return self._context_rejection(body, prompt_tokens)
             if body.get("stream"):
@@ -416,7 +579,7 @@ class FakeOpenAI:
                         f"messages, {cap} in the completion). Please reduce the length of the "
                         "messages or completion."
                     ),
-                    "type": "BadRequestError",
+                    "type": self.context_error_type,
                     "param": None,
                     "code": 400,
                 }
@@ -516,6 +679,14 @@ class FakeOpenAI:
 
     # --- responses ---------------------------------------------------------------
 
+    def _prompt_tokens(self, body: dict[str, Any]) -> int:
+        """What an engine counts: the messages (each picture at
+        ``picture_tokens``), and the tools block when sent."""
+        tools = body.get("tools")
+        extra = len(json.dumps(tools, sort_keys=True)) // 4 if tools else 0
+        messages = body.get("messages", [])
+        return max(1, est_prompt_tokens(messages, picture_tokens=self.picture_tokens) + extra)
+
     def _usage(self, prompt_tokens: int, completion_tokens: int) -> dict[str, Any]:
         usage: dict[str, Any] = {
             "prompt_tokens": prompt_tokens,
@@ -546,7 +717,7 @@ class FakeOpenAI:
             finish_reason = "stop"
         if completion_tokens is None:
             completion_tokens = max(1, len(str(message.get("content") or "")) // 4)
-        prompt_tokens = max(1, est_prompt_tokens(body.get("messages", [])))
+        prompt_tokens = self._prompt_tokens(body)
         return httpx.Response(
             200,
             json={
@@ -558,10 +729,92 @@ class FakeOpenAI:
             },
         )
 
+    def _tools_reply(
+        self, body: dict[str, Any], spec: ToolsSpec
+    ) -> dict[str, Any] | httpx.Response:
+        """The scripted stream for a request carrying tools (``ToolsSpec``)."""
+        if spec.reject is not None:
+            return httpx.Response(
+                spec.reject, json=spec.reject_body or {"error": {"message": "tools refused"}}
+            )
+        cap = next(
+            (body[name] for name in self.honoured_cap_params if isinstance(body.get(name), int)),
+            None,
+        )
+        def below(least: int | None) -> bool:
+            return least is not None and cap is not None and cap < least
+
+        short = below(spec.min_cap)
+        messages = body.get("messages", [])
+        last = messages[-1] if messages else {}
+        if last.get("role") == "tool" and isinstance(last.get("content"), list):
+            return self._pictures_reply(body, last["content"], below)
+        if messages and messages[-1].get("role") == "tool":
+            if spec.mode == "no_answer":
+                return {"deltas": ["I could not find it."], "finish_reason": "stop"}
+            if below(spec.answer_min_cap):
+                return {"deltas": ["Let me see"], "finish_reason": "length"}
+            return {"deltas": [str(messages[-1].get("content") or "")], "finish_reason": "stop"}
+        if spec.mode == "prose":
+            return {"deltas": ["The code word is probably blue."], "finish_reason": "stop"}
+        name = spec.name or str(((body["tools"][0] or {}).get("function") or {}).get("name") or "")
+        arguments = '{"reason": ' if spec.mode == "bad_args" else '{"reason": "to answer"}'
+        fragments = [arguments[:8], arguments[8:]] if spec.split_args else [arguments]
+        deltas: list[StreamDelta] = []
+        for number, fragment in enumerate(fragments):
+            call: dict[str, Any] = {"index": 0, "function": {"arguments": fragment}}
+            if number == 0:
+                call["type"] = "function"
+                call["function"]["name"] = name
+                if spec.call_id is not None:
+                    call["id"] = spec.call_id
+            deltas.append({"tool_calls": [call]})
+        finish = {"stop_finish": "stop", "cut": "length"}.get(spec.mode, "tool_calls")
+        return {"deltas": deltas, "finish_reason": "length" if short else finish}
+
+    def _pictures_reply(
+        self, body: dict[str, Any], parts: list[Any], below: Callable[[int | None], bool]
+    ) -> dict[str, Any] | httpx.Response:
+        """The answer to a tool result carrying pictures (``PicturesSpec``)."""
+        assert self.reasoning_policy is not None
+        spec = self.reasoning_policy.pictures
+        if spec.reject is not None:
+            return httpx.Response(
+                spec.reject, json=spec.reject_body or {"error": {"message": "pictures refused"}}
+            )
+        if below(spec.min_cap):
+            return {"deltas": ["Let me look"], "finish_reason": "length", "no_usage": spec.no_usage}
+        urls = [
+            str((part.get("image_url") or {}).get("url") or "")
+            for part in parts
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        ]
+        if not spec.sees or _form_of(body) in spec.blind_forms:
+            text = "White."
+        else:
+            seen = urls[:1] if spec.first_only else urls
+            colours = [colour for url in seen for colour in _picture_colours(url)]
+            if spec.swapped:
+                colours.reverse()
+            text = (", ".join(colours) + ".").capitalize()
+        return {"deltas": [text], "finish_reason": "stop", "no_usage": spec.no_usage}
+
     def _stream_response(self, body: dict[str, Any]) -> httpx.Response:
         completion_tokens = 1
+        spec = self.reasoning_policy.tools if self.reasoning_policy is not None else None
+        usage_off = False
+        if not self._scripted_streams and spec is not None and body.get("tools"):
+            reply = self._tools_reply(body, spec)
+            if isinstance(reply, httpx.Response):
+                return reply
+            usage_off = bool(reply.pop("no_usage", spec.no_usage))
+            self._scripted_streams.appendleft(
+                {**reply, "disconnect_after": None, "completion_tokens": None}
+            )
         if self._scripted_streams:
             scripted = self._scripted_streams.popleft()
+            if scripted.get("completion_tokens") is not None:
+                completion_tokens = scripted["completion_tokens"]
         elif self.reasoning_policy is not None:
             reply = self._policy_reply(body)
             if reply.status is not None:
@@ -597,16 +850,20 @@ class FakeOpenAI:
             if isinstance(delta, asyncio.Event):
                 chunks.append(delta)
                 continue
+            if isinstance(delta, dict) and RAW_FRAME in delta:
+                chunks.append(b"data: " + json.dumps(delta[RAW_FRAME]).encode() + b"\n\n")
+                continue
             fields = {"content": delta} if isinstance(delta, str) else delta
             chunks.append(chunk({"delta": fields, "finish_reason": None}))
-        chunks.append(chunk({"delta": {}, "finish_reason": scripted["finish_reason"]}))
+        if scripted["finish_reason"] is not None:
+            chunks.append(chunk({"delta": {}, "finish_reason": scripted["finish_reason"]}))
         # The usage chunk arrives only when stream_options asked for it (the
         # wizard's usage step does; since M4 a send does when the endpoint's
         # send_include_usage is set) and ``stream_usage`` is on — the OpenAI
         # shape: a final chunk with empty choices.
         asked = bool((body.get("stream_options") or {}).get("include_usage"))
-        if (self.stream_usage and asked) or self.stream_usage_unsolicited:
-            prompt_tokens = max(1, est_prompt_tokens(body.get("messages", [])))
+        if not usage_off and ((self.stream_usage and asked) or self.stream_usage_unsolicited):
+            prompt_tokens = self._prompt_tokens(body)
             frame = {
                 "id": "chatcmpl-fake",
                 "object": "chat.completion.chunk",
@@ -615,12 +872,16 @@ class FakeOpenAI:
                 "usage": self._usage(prompt_tokens, completion_tokens),
             }
             chunks.append(b"data: " + json.dumps(frame).encode() + b"\n\n")
-        chunks.append(b"data: [DONE]\n\n")
+        if scripted.get("done_frame", True):
+            chunks.append(b"data: [DONE]\n\n")
         fail_after, fail_exc = scripted["disconnect_after"], httpx.ReadError
         if scripted.get("timeout_after") is not None:
             fail_after, fail_exc = scripted["timeout_after"], httpx.ReadTimeout
+        delay = scripted.get("first_delay_s")
         return httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
-            stream=_SSEStream(chunks, fail_after, fail_exc, self.first_chunk_delay_s),
+            stream=_SSEStream(
+                chunks, fail_after, fail_exc, self.first_chunk_delay_s if delay is None else delay
+            ),
         )

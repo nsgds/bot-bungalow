@@ -631,7 +631,7 @@ async def test_compaction_over_the_budget_sends_the_images_as_notes(
     """The way out of an over-budget conversation: its compaction still runs,
     with the images as the non-vision notes, weighing nothing."""
     from bungalow import compaction
-    from bungalow.routes.conversations import IMAGE_OMITTED_NOTE
+    from bungalow.turnrun import IMAGE_OMITTED_NOTE
 
     await seed_model(app, vision=True, context_length=32768, max_output_tokens=2048)
     fixed_memory(monkeypatch, 4)
@@ -869,17 +869,17 @@ async def test_a_failure_that_lands_mid_wait_shows_no_line_during_its_rollback(
 ) -> None:
     """The timer expiring inside a failed send's rollback is not a wait: the
     error is the only event."""
-    from bungalow.routes import conversations
+    from bungalow import turnrun
 
     await seed_model(app)
     monkeypatch.setattr(sendgate, "MODEL_PENDING_AFTER_S", 0.05)
-    original = conversations._return_to_draft
+    original = turnrun._return_to_draft
 
     async def slow_return(*args: Any, **kwargs: Any) -> Any:
         await asyncio.sleep(0.2)
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(conversations, "_return_to_draft", slow_return)
+    monkeypatch.setattr(turnrun, "_return_to_draft", slow_return)
     fake_openai.fail_status = 400
     conversation_id = await start(client)
     response = await send(client, conversation_id, "refused", [], stream=True)

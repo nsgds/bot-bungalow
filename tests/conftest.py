@@ -1,13 +1,14 @@
 """Shared fixtures: app on a tmp data dir, injected fake upstream, header
-helpers, the seed_model and seed_prompt DB seeders, and small real
-image builders."""
+helpers, the seed_model and seed_prompt DB seeders, the Project Mode
+switch, and small real image builders."""
 
 import contextlib
 import io
+import shutil
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 import httpx
@@ -45,6 +46,9 @@ def make_settings(data_dir: Path, **overrides: object) -> Settings:
         "max_upload_mb": 20,
         "max_image_dim": 2048,
         "max_body_kb": 256,
+        # The floor's minimum; ``ample_disk`` keeps it from depending on
+        # the test host's free space.
+        "min_free_disk_mb": 4096,
     }
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]
@@ -214,6 +218,24 @@ def exif_rotated_jpeg(size: tuple[int, int] = (8, 4), orientation: int = 6) -> b
     return buffer.getvalue()
 
 
+class DiskUsage(NamedTuple):
+    total: int
+    used: int
+    free: int
+
+
+AMPLE_FREE_BYTES = 1 << 50
+
+
+@pytest.fixture(autouse=True)
+def ample_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test sees a data disk with ``AMPLE_FREE_BYTES`` free, so the
+    4 GB floor never meets the host's real free space; the low-disk tests
+    fake their own figure over it."""
+    usage = DiskUsage(2 * AMPLE_FREE_BYTES, AMPLE_FREE_BYTES, AMPLE_FREE_BYTES)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage)
+
+
 @pytest.fixture
 def fake_openai() -> FakeOpenAI:
     return FakeOpenAI(models=["test-model"])
@@ -224,11 +246,35 @@ def settings(tmp_path: Path) -> Settings:
     return make_settings(tmp_path / "data")
 
 
+async def set_project_mode(app: FastAPI, on: bool | None) -> None:
+    """Write the switch's row directly, as the deploy's pre-insert does:
+    ``True``/``False`` store ``on``/``off``, ``None`` deletes it (a fresh
+    install). The admin route itself is exercised in test_modes.py."""
+    db = await connect(db_path(app.state.settings.data_dir))
+    try:
+        if on is None:
+            await db.execute("DELETE FROM app_settings WHERE key = 'project_mode'")
+        else:
+            await db.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES ('project_mode', ?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                ("on" if on else "off", datetime.now(UTC).isoformat()),
+            )
+        await db.commit()
+    finally:
+        await db.close()
+
+
 @pytest.fixture
 async def app(settings: Settings, fake_openai: FakeOpenAI) -> AsyncIterator[FastAPI]:
-    """App with migrations run (lifespan entered) and the fake upstream injected."""
-    application = create_app(settings, transport=fake_openai.transport)
+    """App with migrations run (lifespan entered), the fake upstream injected
+    and Project Mode on (a new install starts with it off; the suites that
+    are about that build their app with ``app_with(project_mode=…)``). The
+    scheduler of automatic replies is not started: these suites are about
+    what a person does (``app_with(automatic=True)`` starts it)."""
+    application = create_app(settings, transport=fake_openai.transport, automatic=False)
     async with application.router.lifespan_context(application):
+        await set_project_mode(application, True)
         yield application
 
 
@@ -243,14 +289,25 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
 
 @contextlib.asynccontextmanager
 async def app_with(
-    tmp_path: Path, fake_openai: FakeOpenAI, **overrides: Any
+    tmp_path: Path,
+    fake_openai: FakeOpenAI,
+    *,
+    project_mode: bool | None = True,
+    automatic: bool = False,
+    **overrides: Any,
 ) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
     """App + client on non-default settings, for suites that need a cap other
-    than ``make_settings``'s defaults (settings are per-app and frozen)."""
+    than ``make_settings``'s defaults (settings are per-app and frozen).
+    ``project_mode`` as for ``set_project_mode``: on like the ``app``
+    fixture, ``False`` off, ``None`` a fresh install with no row;
+    ``automatic`` starts the scheduler of automatic replies."""
     application = create_app(
-        make_settings(tmp_path / "data", **overrides), transport=fake_openai.transport
+        make_settings(tmp_path / "data", **overrides),
+        transport=fake_openai.transport,
+        automatic=automatic,
     )
     async with application.router.lifespan_context(application):
+        await set_project_mode(application, project_mode)
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
             yield application, c

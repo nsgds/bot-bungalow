@@ -179,10 +179,11 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :focus-visible {
   box-shadow: 0 0 0 2px var(--bg) !important;
 }
 
-/* Inside an overflow-hidden parent (the turn navigator, the rename title)
- * an outer ring is clipped: an inset ring instead. The top bar is focused
- * by script on a route change and must not wear a ring. */
-html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.turn-nav .turn, h1 .title):focus-visible {
+/* Inside an overflow-hidden parent (the turn navigator, the rename title,
+ * a project's chat list, the header's trail) an outer ring is clipped: an
+ * inset ring instead. The top bar is focused by script on a route change
+ * and must not wear a ring. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.turn-nav .turn, h1 .title, .chat-list a, .trail-link):focus-visible {
   outline-offset: -3px !important;
   box-shadow: none !important;
 }
@@ -289,7 +290,7 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .step.state-queued :is(.sta
 
 /* ---- shadows and backdrops ----------------------------------------------------- */
 
-html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(dialog.panel, dialog, .menu, .turn-nav) {
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(dialog.panel, dialog, .menu, .mode-menu, .turn-nav, .entry-menu) {
   box-shadow: none;
 }
 
@@ -355,4 +356,637 @@ html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .shimmer {
   -webkit-text-fill-color: var(--fg);
   color: var(--fg);
   animation: none;
+}
+
+/* ---- Project Mode ------------------------------------------------------------- */
+
+/* The tint is plain paper here, so the mode is a rule down the sidebar's
+ * inner edge, and each project card carries a full outline. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .sidebar.project-mode {
+  box-shadow: inset -4px 0 0 var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .project-card {
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .project-card.active {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+  box-shadow: none;
+  font-weight: 700;
+}
+
+/* The drilled project's own page and the picker's current option: marked
+ * like the active row, not by colour alone. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"])
+  :is(.project-name.active, .mode-option[aria-current="true"]) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+  font-weight: 700;
+}
+
+/* ---- the project file store ---------------------------------------------------- */
+
+/* A project page's selected tab: its accent underline is --fg like the
+ * others' hover, so an inner rule and weight. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .tabs .tab[aria-selected="true"] {
+  box-shadow: inset 0 -2px 0 var(--fg);
+  font-weight: 700;
+}
+
+/* Upload progress: a hollow track (it was a grey) and a solid fill. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .upload-queue .bar {
+  background: var(--bg);
+  outline: 1px solid var(--fg);
+  outline-offset: -1px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .upload-queue .fill {
+  background: var(--fg);
+}
+
+/* The conflict strips, the viewer's old-version banner and the version on
+ * show were accent borders and tints: a full outline. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.upload-queue .strip, .move-picker .strip, .file-viewer .banner, .file-viewer .version.shown) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+/* The drop zone: a dashed outline on paper, its label heavier. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .drop-overlay {
+  border: 2px dashed var(--fg);
+  background: var(--bg);
+  color: var(--fg);
+  font-weight: 700;
+}
+
+/* A stored-only file's badge is dashed where a readable one's is solid. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .badge.stored {
+  outline-style: dashed;
+}
+
+/* An open "⋯" menu's button was a grey fill; the folder shown in the
+ * breadcrumb was --fg among accent links. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .entry .more[aria-expanded="true"] {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .crumb.current {
+  font-weight: 700;
+}
+
+/* A project card's upload line was accent text below its dim meta. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .card-uploads {
+  font-weight: 600;
+}
+
+/* Plain secondary lines that share the tinted notice's class name. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.upload-queue .notice, .file-browser .notice) {
+  outline: none;
+}
+
+/* A selected row was a tint: an inner rule down its leading edge. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .file-browser .entry.selected {
+  box-shadow: inset 4px 0 0 var(--fg);
+}
+
+/* The move picker's tree. Its rows are labels but primary text, not the
+ * forms' dim captions. The chosen row was a tint: an inner rule down its
+ * leading edge and a rule round it; hover an outline; the radio is hidden,
+ * so the focus ring is the row's, inset. A row that can't be chosen (a
+ * folder being moved, and all it holds) is lighter and dithered like the
+ * disabled buttons below, never faded. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .move-picker .tree label.node {
+  font-weight: 400;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .move-picker .node:hover:not(.blocked, .selected) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .move-picker .node.selected {
+  background: var(--bg);
+  box-shadow: inset 4px 0 0 var(--fg);
+  outline: 1px solid var(--fg);
+  outline-offset: -1px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .move-picker .node:has(input:focus-visible) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .move-picker .tree label.node.blocked {
+  font-weight: 300;
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
+}
+
+/* The current folder's tag was dim text in a pill. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .move-picker .tag {
+  font-weight: 300;
+}
+
+/* Move here at the items' own folder, the viewer's buttons while an
+ * action runs, the selection bar's while a delete runs, the Disk page's
+ * while one of its actions runs or nothing matches and the file picker's
+ * Attach with nothing picked (aria-disabled, so still focusable) are
+ * disabled like any control, with a dashed outline for the border they
+ * lack, never a fade. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.move-picker .primary, .file-viewer .danger, .file-viewer .secondary, .selection-bar button, .admin-disk button, .project-picker .primary)[aria-disabled="true"] {
+  opacity: 1;
+  font-weight: 300;
+  color: var(--fg);
+  background: var(--bg);
+  outline: 1px dashed var(--fg);
+  outline-offset: -1px;
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
+}
+
+/* Its mask clips everything outside its border box, the house ring
+ * included: an inset ring instead, dithered with the rest. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.move-picker .primary, .file-viewer .danger, .file-viewer .secondary, .selection-bar button, .admin-disk button, .project-picker .primary)[aria-disabled="true"]:focus-visible {
+  outline-offset: -3px !important;
+  box-shadow: none !important;
+}
+
+/* ---- project files in chats ----------------------------------------------------- */
+
+/* The paperclip's menu: its no-vision line was dim text. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .attach-menu .item-hint {
+  font-weight: 300;
+  font-size: 0.94em;
+}
+
+/* The composer's conflict strip was an accent border, like the queue's. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .strip.attach-strip {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+/* A chip's upload progress: a hollow track and a solid fill; "a newer
+ * version exists" was accent text in the dim meta. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .project-chip .bar {
+  background: var(--bg);
+  outline: 1px solid var(--fg);
+  outline-offset: -1px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .project-chip .fill {
+  background: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .chips .newer {
+  font-weight: 600;
+}
+
+/* A saved chip is neutral, not a failure (no outline, unlike .chip.failed):
+ * its border, and its sentence at full weight — it is the chip's point. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .chips .chip-saved {
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .chips .chip-saved .meta.note {
+  font-weight: 400;
+}
+
+/* The file picker. Its rows are labels but primary text, and a row's
+ * reason is what matters most about it, so neither is lightened; the cost
+ * and the picker's lines were dim. A row this model can't take is dashed
+ * round and lighter (its checkbox dithered with every disabled control). */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .project-picker .rows .picker-row label {
+  font-weight: 400;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .project-picker li.picker-row .why {
+  font-weight: 400;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.project-picker .cost, .project-picker .line:not(.error)) {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .project-picker .picker-row.blocked {
+  outline: 1px dashed var(--fg);
+  outline-offset: -1px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .project-picker .rows .picker-row.blocked label {
+  font-weight: 300;
+}
+
+/* A transcript attachment's caption was dim text; its link stays at full
+ * weight. The viewers' version line: an out-of-date one was an accent
+ * border, so a full outline; where the file is now was dim. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .attachments .caption {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .attachments .caption a {
+  font-weight: 400;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .version-line.newer {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .version-line .now {
+  font-weight: 300;
+}
+
+/* ---- file tools in project chats ------------------------------------------------ */
+
+/* A tool turn's fold line, its steps' rule and the live turn's plain chips
+ * were dim text on a grey rule: lighter, on a --fg rule. An open fold is
+ * told by its arrow, as in every scheme; hover is the buttons' outline. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.fold-toggle, .live-chip, .generating .steps) {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .fold-steps {
+  border-left-color: var(--fg);
+}
+
+/* A stored call: a rule round it, never a tint; its labels lighter. A
+ * failed call is the house dashed rule, lighter, never faded. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .tool-chip {
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .tool-chip .chip-body {
+  border-top-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .tool-chip.error {
+  border-style: dashed;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.tool-chip.error .chip-head, .tool-chip .arrow, .chip-label, .chip-note) {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .live-chip.error {
+  border-left-style: dashed;
+}
+
+/* The viewer's lines around the prompt and the tools were dim text. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .system-prompt :is(.intro, .none) {
+  font-weight: 300;
+}
+
+/* The Tools box's warning was danger-coloured: here it is heavier, not
+ * lighter like the hints it shares a class with (equal specificity with
+ * the de-emphasis list, so after it). */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .model-form p.hint.tools-warning {
+  font-weight: 600;
+}
+
+/* ---- pictures from project files ------------------------------------------------- */
+
+/* The Tool pictures warning is heavier, like the Tools one; a picture cost
+ * not yet measured is a dashed mark where a measured one is solid. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .model-form p.hint.pictures-warning {
+  font-weight: 600;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .badge.cost.unmeasured {
+  outline-style: dashed;
+}
+
+/* The PDF viewer's line naming the pages a tool showed was dim text. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .pdf .partial {
+  font-weight: 300;
+}
+
+/* ---- model writes to project files ------------------------------------------------ */
+
+/* The callout at the top of a reply that changed files was a tint inside
+ * an accent rule: paper inside a --fg rule, its leading edge heavier as
+ * before; its versions were dim text: lighter. Its Undo hovered is an
+ * outline; in use, dashed and dithered like any control in use, never
+ * faded, the ring inset. A call not run yet reads lighter, but its border
+ * stays solid — it didn't fail. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .changed-files {
+  background: var(--bg);
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .changed-files .version {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .callout-undo:hover {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .callout-undo[aria-disabled="true"] {
+  opacity: 1;
+  font-weight: 300;
+  color: var(--fg);
+  background: var(--bg);
+  outline: 1px dashed var(--fg);
+  outline-offset: -1px;
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .callout-undo[aria-disabled="true"]:focus-visible {
+  outline-offset: -3px !important;
+  box-shadow: none !important;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .tool-chip.deferred .chip-head {
+  font-weight: 300;
+}
+
+/* The before/after view's two tints are paper here: an added line is a
+ * solid rule down its edge and heavier, a removed one a dashed rule and
+ * lighter. The line numbers, the summary and a folded run were dim. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .diff-line.add {
+  background: var(--bg);
+  border-left: 0.2rem solid var(--fg);
+  font-weight: 600;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .diff-line.del {
+  background: var(--bg);
+  border-left: 0.2rem dashed var(--fg);
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.diff .no, .diff-summary, .changes-note) {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .diff-gap {
+  background: var(--bg);
+  border-block-color: var(--fg);
+  font-weight: 300;
+}
+
+/* ---- messages between a project's chats ---------------------------------------------- */
+
+/* A carried message's label and its "shown in part" line, the mentions line
+ * under the composer, the waiting line with its hint and Don't send, and a
+ * recent note's time and standing were dim text: lighter. The picker has
+ * no shadow; its active row is an inner rule and an outline, never a fill;
+ * a shared title's number (there, in the sidebar and in the Chats list) is
+ * lighter. Errors are heavier, never faded. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"])
+  :is(
+    .mail-label,
+    .mail-more,
+    .mention-echo,
+    .mention-head,
+    .mention-more,
+    .mention-number,
+    .chat-number,
+    .waiting-line,
+    .waiting-hint,
+    .dont-send,
+    .note-when,
+    .note-standing
+  ) {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .mail-block {
+  background: var(--bg);
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .mention-picker {
+  box-shadow: none;
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .mention-option.active {
+  background: var(--bg);
+  box-shadow: inset 4px 0 0 var(--fg);
+  outline: 1px solid var(--fg);
+  outline-offset: -1px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .mention-chip {
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .waiting-list {
+  border-left-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.waiting-error, .notes-error) {
+  font-weight: 600;
+}
+
+/* ---- questions between a project's chats ------------------------------------------ */
+
+/* A question waiting here, the answers-arrived line, the strip over the
+ * composer and the project page's lists were accent borders: a full
+ * outline. A question that can no longer be answered (dismissed, taken
+ * back) is dashed instead, never faded; the one the composer's next
+ * message answers carries an inner rule down its leading edge. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.inbox-item, .arrived, .answer-strip, .waits-list) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .inbox-item.closed {
+  outline: none;
+  border-style: dashed;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .inbox-item.noting {
+  box-shadow: inset 4px 0 0 var(--fg);
+}
+
+/* Their tags, the line under an answering reply and a waiting row's time
+ * were dim text: lighter, the links at full weight. The first choice of
+ * each (Answer, Send now, Open and answer) was an accent button among
+ * plain ones: heavier. Errors are heavier, never faded. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.inbox-tag, .answered-line, .waits-when, .waits-tag) {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.answered-open, .waits-chat, .waits-open) {
+  font-weight: 400;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.inbox-answer, .arrived-send, .waiting-send, .waits-answer) {
+  font-weight: 600;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.inbox-error, .waits-error, .waits-row-error) {
+  font-weight: 600;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .arrived-list ul {
+  border-left-color: var(--fg);
+}
+
+/* Their buttons while in use (aria-disabled, so still focusable) are
+ * disabled like any control: a dashed outline and a dither, never a fade.
+ * The mask clips the house ring: an inset one instead. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.inbox-actions button, .arrived-actions button, .waiting-send, .waits-actions button)[aria-disabled="true"] {
+  opacity: 1;
+  font-weight: 300;
+  color: var(--fg);
+  background: var(--bg);
+  outline: 1px dashed var(--fg);
+  outline-offset: -1px;
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.inbox-actions button, .arrived-actions button, .waiting-send, .waits-actions button)[aria-disabled="true"]:focus-visible {
+  outline-offset: -3px !important;
+  box-shadow: none !important;
+}
+
+/* ---- the live view ------------------------------------------------------------------ */
+
+/* A project card's automatic work was accent text below its dim meta, like
+ * its uploads: heavier. The mode menu's words beside Project Mode were dim
+ * text: lighter. A chat's unread dot and the mode button's count are
+ * already --fg on paper; the row spinners carry .spinner, so the ring rule
+ * above gives them their gap. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .card-activity {
+  font-weight: 600;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .mode-activity {
+  font-weight: 300;
+}
+
+/* ---- automatic replies ------------------------------------------------------------- */
+
+/* An automatic reply's starting row was a neutral surface beside the
+ * user's tinted ones: its outline is dashed, so the two never read alike.
+ * Its label, the line saying one waits its turn, the reason Send waits and
+ * the activity bar's figures and note were dim text: lighter. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .user-msg.auto {
+  outline-style: dashed;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.auto-label, .auto-wait, .hold-hint, .activity-meta, .activity-hint, .activity-note) {
+  font-weight: 300;
+}
+
+/* The activity bar's banners were accent borders: a full outline. Its
+ * links and Show were accent text: heavier, Show underlined. Its alert is
+ * heavier, never faded. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .activity-banner {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.activity-chat, .activity-needs, .activity-show, .activity-error) {
+  font-weight: 600;
+}
+
+/* A banner's first choice is black on white already; hovering it inverts,
+ * like the primary button. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .activity-go:hover {
+  opacity: 1;
+  background: var(--bg);
+  color: var(--fg);
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+/* Send greyed while an automatic reply holds the chat, and the bar's
+ * buttons in use (aria-disabled, so still focusable): dashed and
+ * dithered like any disabled control, never faded; the ring inset. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.send, .activity-stop, .activity-leave, .activity-go)[aria-disabled="true"] {
+  opacity: 1;
+  font-weight: 300;
+  color: var(--fg);
+  background: var(--bg);
+  outline: 1px dashed var(--fg);
+  outline-offset: -1px;
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.send, .activity-stop, .activity-leave, .activity-go)[aria-disabled="true"]:focus-visible {
+  outline-offset: -3px !important;
+  box-shadow: none !important;
+}
+
+/* ---- a reply carrying another chat's message; files changed since looked ---------- */
+
+/* The sentence saying replies in such a chat propose file changes for you
+ * to apply, under what waits, was dim text: lighter. A project card's changed-files line was accent text below
+ * its dim meta: heavier. A changed file's mark is an --fg dot already. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .relayed-hint {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .card-files {
+  font-weight: 600;
+}
+
+/* ---- proposed file changes ----------------------------------------------------------- */
+
+/* The callout at the top of a reply that proposed changes was a tint inside
+ * an accent rule, like the files callout: paper inside a --fg rule. Apply and
+ * Apply all were accent outlines: heavier; hovered, an outline; in use,
+ * dashed and dithered like any control in use, never faded, the ring inset.
+ * Why one can't apply was dim text: lighter; a refusal was danger text:
+ * heavier. */
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) .proposed-changes {
+  background: var(--bg);
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.apply-all, .proposal-apply) {
+  font-weight: 600;
+  border-color: var(--fg);
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.apply-all, .proposal-apply):hover {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.apply-all, .proposal-apply)[aria-disabled="true"] {
+  opacity: 1;
+  font-weight: 300;
+  color: var(--fg);
+  background: var(--bg);
+  outline: 1px dashed var(--fg);
+  outline-offset: -1px;
+  -webkit-mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  -webkit-mask-size: 2px 2px;
+  mask-image: repeating-conic-gradient(var(--fg) 0 25%, transparent 0 50%);
+  mask-size: 2px 2px;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.apply-all, .proposal-apply)[aria-disabled="true"]:focus-visible {
+  outline-offset: -3px !important;
+  box-shadow: none !important;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.proposal-said, .proposal-note) {
+  font-weight: 300;
+}
+
+html:is([data-scheme="bw"], [data-scheme="bw-dark"]) :is(.proposal-said.error, .proposal-note.error) {
+  font-weight: 600;
 }

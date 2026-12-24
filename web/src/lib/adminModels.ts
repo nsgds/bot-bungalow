@@ -242,11 +242,27 @@ export interface VerifiedLabel extends Badge {
 }
 
 /* Wire field ids the report and `unmeasured` name, in words. The server draws
- * that list from "reasoning" / "resend_reasoning" / "vision"; only the middle
- * one reads better as the step's name. An id from a later server passes
- * through as itself. */
+ * that list from "reasoning" / "resend_reasoning" / "vision" / "tools" /
+ * "tool_pictures". An id from a later server passes through as itself. */
 export function unmeasuredLabel(id: string): string {
-  return id === "resend_reasoning" ? "replay" : id;
+  if (id === "resend_reasoning") return "replay";
+  if (id === "tool_pictures") return "tool pictures";
+  return id;
+}
+
+/* Fields a run that couldn't measure them proposes at the row's value. */
+const CARRIED_WHEN_UNMEASURED: ReadonlySet<string> = new Set(["tools", "tool_pictures"]);
+
+/* The report's line under the proposal for what the run couldn't measure:
+ * tools and tool pictures carry the row's current setting, every other
+ * field a default. */
+export function unmeasuredNote(ids: readonly string[]): string {
+  const named = `Not measurable this run: ${ids.map(unmeasuredLabel).join(", ")}`;
+  const carried = ids.filter((id) => CARRIED_WHEN_UNMEASURED.has(id));
+  if (carried.length === 0) return `${named} — the proposal carries a default there.`;
+  if (carried.length === ids.length) return `${named} — the proposal keeps the current setting there.`;
+  const which = carried.map(unmeasuredLabel).join(" and ");
+  return `${named} — the proposal carries a default there (for ${which}, the current setting).`;
 }
 
 export function verifiedBadge(verified: VerifiedBadge | null | undefined): VerifiedLabel {
@@ -390,6 +406,12 @@ export interface ModelForm {
   /* Numeric fields are text here (free typing; validated on save). */
   context_length: string;
   vision: boolean;
+  tools: boolean;
+  /* Shown, and sent as set, only while `tools` is on. */
+  tool_pictures: boolean;
+  /* The measured cost per picture: the row's, or a proposal's once used;
+   * never typed. Null when not measured. */
+  picture_tokens: number | null;
   /* The ONE cap — blank means the server's default (a quarter of the
    * window, at most 16,384 and at least 1,024, then bounded to half the
    * window). */
@@ -451,6 +473,9 @@ export function modelFormFrom(settings: ModelSettings | null): ModelForm {
       enabled: false,
       context_length: "",
       vision: false,
+      tools: false,
+      tool_pictures: false,
+      picture_tokens: null,
       max_output_tokens: "",
       display_name: "",
       ...formFieldsOf(ALWAYS_ON),
@@ -460,6 +485,9 @@ export function modelFormFrom(settings: ModelSettings | null): ModelForm {
     enabled: settings.enabled,
     context_length: String(settings.context_length),
     vision: settings.vision,
+    tools: settings.tools ?? false,
+    tool_pictures: settings.tool_pictures ?? false,
+    picture_tokens: settings.picture_tokens ?? null,
     max_output_tokens: String(settings.max_output_tokens),
     display_name: settings.display_name ?? "",
     ...formFieldsOf(settings),
@@ -472,10 +500,18 @@ export function fillReasoning(form: ModelForm, struct: ReasoningStruct): ModelFo
   return { ...form, ...formFieldsOf(struct) };
 }
 
-/* "Use proposal": the wizard's measured fields, `vision` included;
- * context length and the output cap are the admin's assertions and stay. */
+/* "Use proposal": the wizard's measured fields, `vision`, `tools`, `tool_pictures`
+ * and the picture cost included; context length and the output cap are
+ * the admin's assertions and stay. A run older than a step proposes none of
+ * its fields: the form's stand. */
 export function applyProposal(form: ModelForm, proposal: WizardProposal): ModelForm {
-  return { ...fillReasoning(form, proposal), vision: proposal.vision };
+  return {
+    ...fillReasoning(form, proposal),
+    vision: proposal.vision,
+    tools: proposal.tools ?? form.tools,
+    tool_pictures: proposal.tool_pictures ?? form.tool_pictures,
+    picture_tokens: proposal.picture_tokens === undefined ? form.picture_tokens : proposal.picture_tokens,
+  };
 }
 
 /* The levels a shape can validly hold, seeded from what is typed: a switch
@@ -520,8 +556,9 @@ export function withFragmentTexts(
   return next;
 }
 
-/* The reserved key a fragment sets, worded; null when it sets none. Call
- * after validateFragment has said the text parses to an object. */
+/* The reserved key a fragment sets (at its top level, or a tools key inside
+ * chat_template_kwargs), worded; null when it sets none. Call after
+ * validateFragment has said the text parses to an object. */
 function reservedKeyProblem(text: string): string | null {
   let parsed: unknown;
   try {
@@ -531,9 +568,14 @@ function reservedKeyProblem(text: string): string | null {
   }
   if (!isPlainObject(parsed)) return null;
   const reserved = RESERVED_FRAGMENT_KEYS.find((key) => key in parsed);
-  return reserved === undefined
+  if (reserved !== undefined) {
+    return `must not set "${reserved}" — a fragment is merged over the whole request, and that key names the pinned model, the conversation, the transport, the output cap or the tools.`;
+  }
+  const kwargs = parsed.chat_template_kwargs;
+  const nested = isPlainObject(kwargs) ? TEMPLATE_RESERVED_KEYS.find((key) => key in kwargs) : undefined;
+  return nested === undefined
     ? null
-    : `must not set "${reserved}" — a fragment is merged over the whole request, and that key names the pinned model, the conversation, the transport or the output cap.`;
+    : `must not set "chat_template_kwargs.${nested}" — the chat template reads it as the tools, which only the app sets.`;
 }
 
 /* A fragment must be a JSON object: the server 422s arrays and scalars
@@ -554,8 +596,9 @@ export const LEVEL_ID_MAX = 64;
 
 /* Mirrors reasoning.RESERVED_FRAGMENT_KEYS: a fragment is merged OVER the
  * outgoing request body, so these keys — the pinned model, the conversation,
- * the transport and the output cap the context-fit clamp computes — are a 422
- * server-side. Reported inline here rather than as a form-level error. */
+ * the transport, the output cap the context-fit clamp computes and the tools
+ * (the legacy function-calling pair too) — are a 422 server-side. Reported
+ * inline here rather than as a form-level error. */
 export const RESERVED_FRAGMENT_KEYS: readonly string[] = [
   "model",
   "messages",
@@ -564,6 +607,22 @@ export const RESERVED_FRAGMENT_KEYS: readonly string[] = [
   "n",
   "max_tokens",
   "max_completion_tokens",
+  "tools",
+  "tool_choice",
+  "parallel_tool_calls",
+  "functions",
+  "function_call",
+];
+
+/* Mirrors reasoning.TOOL_KEYS, refused inside a fragment's
+ * chat_template_kwargs as well: a template renders them as tool
+ * definitions, even in a Simple chat. */
+export const TEMPLATE_RESERVED_KEYS: readonly string[] = [
+  "tools",
+  "tool_choice",
+  "parallel_tool_calls",
+  "functions",
+  "function_call",
 ];
 
 /* Mirrors the server's struct rules (a 422 otherwise): the default is one
@@ -674,7 +733,8 @@ function requireInt(text: string, field: string): number {
 /* Wire body for PUT …/models/{model}. Call after validateModelForm came
  * back empty — an unparseable number or struct throws here rather than
  * being sent. The struct is sent explicitly (omitted, the server would
- * write *Always on*). */
+ * write *Always on*). Tool pictures are off whenever tools are; an
+ * unmeasured picture cost is omitted, which keeps the row's. */
 export function modelPayload(form: ModelForm): ModelSettingsInput {
   const displayName = form.display_name.trim();
   const struct = formStruct(form);
@@ -683,6 +743,9 @@ export function modelPayload(form: ModelForm): ModelSettingsInput {
     enabled: form.enabled,
     context_length: requireInt(form.context_length, "context_length"),
     vision: form.vision,
+    tools: form.tools,
+    tool_pictures: form.tools && form.tool_pictures,
+    ...(form.picture_tokens === null ? {} : { picture_tokens: form.picture_tokens }),
     /* Blank: omitted, and the server fills its default. */
     ...(form.max_output_tokens.trim() === ""
       ? {}
@@ -699,7 +762,7 @@ export function modelPayload(form: ModelForm): ModelSettingsInput {
  * `data` as unknown and show what they recognise — the keys are the
  * server's, and an unrecognised one still renders as a key: value line. */
 
-/* The seven steps in run order; the running state lists them before any
+/* The nine steps in run order; the running state lists them before any
  * status exists. */
 export const WIZARD_STEP_IDS: readonly WizardStepId[] = [
   "reachability",
@@ -708,6 +771,8 @@ export const WIZARD_STEP_IDS: readonly WizardStepId[] = [
   "shape",
   "vision",
   "replay",
+  "tools",
+  "tool_pictures",
   "context_length",
 ];
 
@@ -718,6 +783,8 @@ const WIZARD_STEP_LABELS: Record<WizardStepId, string> = {
   shape: "Reasoning shape",
   vision: "Vision",
   replay: "Replay prior reasoning",
+  tools: "Tool calls",
+  tool_pictures: "Tool pictures",
   context_length: "Context length",
 };
 
@@ -731,9 +798,10 @@ export function wizardStepLabel(id: string): string {
 export function wizardConfirmText(model: string): string {
   return (
     `Run the configuration wizard on ${model}?\n\n` +
-    "About 45 requests of up to 1,024 output tokens each — 4–8 minutes on a slow local " +
-    "model, and real token cost on a metered endpoint. Nothing is written until you " +
-    "accept the proposal and save."
+    "About 70 requests of up to 1,024 output tokens each (a cut answer is retried once at " +
+    "twice that), up to 20 of them with page-sized pictures when the model has vision and " +
+    "tools — 4–8 minutes on a slow local model, a little longer with the pictures, and real " +
+    "token cost on a metered endpoint. Nothing is written until you accept the proposal and save."
   );
 }
 
@@ -888,6 +956,86 @@ export function stepSeries(data: unknown): SeriesRow[] | null {
 }
 
 const STRUCTURED_KEYS = new Set(["matrix", "C", "R"]);
+/* The tools step's measured overhead is kept for the record, not shown;
+ * whether usage arrived is worded by stepNote. */
+const UNRENDERED_KEYS = new Set(["overhead", "usage_seen"]);
+/* The picture step's cost is the proposal's and the detail's to say; its
+ * picture size and rounds are the detail's. */
+const PICTURE_KEYS = new Set(["cost", "size", "rounds", "usage_seen"]);
+
+/* The matrix's first column: the shape step's rows are request forms, the
+ * tools step's the levels it tried. */
+export function matrixHeading(stepId: string): string {
+  return stepId === "tools" ? "Level" : "Form";
+}
+
+/* The counted cost of one picture, in words. */
+export function pictureCost(tokens: number | null | undefined): string {
+  return typeof tokens === "number"
+    ? `about ${tokens.toLocaleString()} tokens per picture`
+    : "not measured, counted as 1,024 tokens per picture";
+}
+
+const ACCEPTED_OUTCOMES: ReadonlySet<unknown> = new Set(["absent", "present", "saturated"]);
+
+/* Whether usage arrived on any request of the picture step that the engine
+ * accepted: its `usage_seen` when it says, else read from the requests its
+ * matrix reports (each level's control, and each trial's request and
+ * retry). Null when no request was accepted — nothing to judge by. */
+export function pictureUsageSeen(data: unknown): boolean | null {
+  const record = asRecord(data);
+  if (record === null) return null;
+  if (typeof record.usage_seen === "boolean") return record.usage_seen;
+  const matrix = asRecord(record.matrix);
+  if (matrix === null) return null;
+  const samples: unknown[] = [];
+  for (const cell of Object.values(matrix)) {
+    const entry = asRecord(cell);
+    if (entry === null) continue;
+    samples.push(entry.control);
+    for (const trial of Array.isArray(entry.trials) ? entry.trials : []) {
+      samples.push(asRecord(trial)?.request, asRecord(trial)?.retry);
+    }
+  }
+  const accepted = samples.map(asRecord).filter((sample) => sample !== null && ACCEPTED_OUTCOMES.has(sample.outcome));
+  if (accepted.length === 0) return null;
+  return accepted.some((sample) => sample !== null && sample.usage !== null && sample.usage !== undefined);
+}
+
+/* A caveat a step's data carries; the server's detail leaves it out. */
+export function stepNote(data: unknown, stepId = ""): string | null {
+  if (stepId === "tool_pictures") {
+    return pictureUsageSeen(data) === false
+      ? "What a picture costs can't be measured on this endpoint (no usage)."
+      : null;
+  }
+  return asRecord(data)?.usage_seen === false
+    ? "Truncation can't be detected on this endpoint (no usage)."
+    : null;
+}
+
+export interface PictureRow {
+  level: string;
+  seen: string;
+  outcome: string;
+}
+
+/* The picture step's levels, as wizard.py reports them under `matrix`:
+ * level -> {control, trials, seen, outcome}, the trials stopping at the
+ * first picture not seen. "Seen" is the trials seen of those run. */
+export function pictureRows(data: unknown): PictureRow[] | null {
+  const matrix = asRecord(asRecord(data)?.matrix);
+  if (matrix === null) return null;
+  const rows = Object.entries(matrix).flatMap(([level, cell]) => {
+    const entry = asRecord(cell);
+    if (entry === null) return [];
+    const run = Array.isArray(entry.trials) ? entry.trials.length : null;
+    const seen =
+      typeof entry.seen !== "number" ? "—" : run === null ? String(entry.seen) : `${entry.seen} of ${run}`;
+    return [{ level, seen, outcome: cellText(entry.outcome) }];
+  });
+  return rows.length > 0 ? rows : null;
+}
 
 /* `cold` and `saturated` are the replay step's per-series lists, which
  * stepSeries has already rendered — but the usage step uses `cold` for a
@@ -900,13 +1048,15 @@ function isSeriesMap(value: unknown): boolean {
 /* Everything else in a step's data, as key: value lines. A sample object
  * (the usage step carries its cold/warm samples here) reads as its one cell
  * rather than as raw JSON. */
-export function stepExtras(data: unknown): Array<[string, string]> {
+export function stepExtras(data: unknown, stepId = ""): Array<[string, string]> {
   const record = asRecord(data);
   if (record === null) return [];
   return Object.entries(record)
     .filter(
       ([key, value]) =>
         !STRUCTURED_KEYS.has(key) &&
+        !UNRENDERED_KEYS.has(key) &&
+        !(stepId === "tool_pictures" && PICTURE_KEYS.has(key)) &&
         !((key === "cold" || key === "saturated") && isSeriesMap(value)),
     )
     .map(([key, value]) => [key, isSample(value) ? sampleText(value) : cellText(value)]);
@@ -915,6 +1065,27 @@ export function stepExtras(data: unknown): Array<[string, string]> {
 function isSample(value: unknown): boolean {
   const record = asRecord(value);
   return record !== null && typeof record.outcome === "string" && typeof record.chars === "number";
+}
+
+/* The last check found the model doesn't handle tool calls: the run
+ * proposed `tools: false` and measured it (a refusal after an accepted
+ * control, or a reply that never honoured the tool). A run that could not
+ * measure it, or one older than the tools step, says nothing. */
+export function toolsRefused(run: WizardReport | null | undefined): boolean {
+  if (run === null || run === undefined || run.proposed === null) return false;
+  return run.proposed.tools === false && !run.unmeasured.includes("tools");
+}
+
+/* The last picture check ran and found the model doesn't see pictures in
+ * tool results: its step failed (or was accepted but not honoured) and the
+ * run proposed `tool_pictures: false` as measured. A step skipped (no
+ * vision or no tools), unmeasured, or missing from an older run says
+ * nothing. */
+export function picturesRefused(run: WizardReport | null | undefined): boolean {
+  if (run === null || run === undefined || run.proposed === null) return false;
+  const step = run.report.steps.find((item) => item.id === "tool_pictures");
+  if (step === undefined || (step.status !== "fail" && step.status !== "info")) return false;
+  return run.proposed.tool_pictures === false && !run.unmeasured.includes("tool_pictures");
 }
 
 /* An endpoint flag as one line: a string as-is; an object by its `detail`,

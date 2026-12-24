@@ -1,12 +1,27 @@
 /* Icon: the inline-SVG replacement for emoji glyphs. Every name renders
- * an aria-hidden svg drawn in currentColor, and the four glyphs are distinct
+ * an aria-hidden svg drawn in currentColor, and the glyphs are distinct
  * paths — a name falling through to the wrong branch would show the wrong
  * picture with no other symptom. */
 import { afterEach, describe, expect, it } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import Icon from "./Icon.svelte";
+import source from "./Icon.svelte?raw";
 
-const NAMES = ["paperclip", "file", "close", "download"] as const;
+const NAMES = [
+  "paperclip",
+  "file",
+  "close",
+  "download",
+  "chat",
+  "folder",
+  "upload",
+  "new-folder",
+  "trash",
+  "history",
+  "pencil",
+  "move",
+  "mail",
+] as const;
 
 let component: Record<string, unknown> | null = null;
 
@@ -29,6 +44,13 @@ function paths(svg: SVGSVGElement): string[] {
 }
 
 describe("Icon", () => {
+  it("tests every name of the type, thirteen of them", () => {
+    const start = source.indexOf("export type IconName");
+    const union = source.slice(start, source.indexOf(";", start));
+    expect([...union.matchAll(/"([a-z-]+)"/g)].map((match) => match[1])).toEqual([...NAMES]);
+    expect(NAMES).toHaveLength(13);
+  });
+
   for (const name of NAMES) {
     it(`renders ${name} as an aria-hidden currentColor svg`, () => {
       const svg = render(name);

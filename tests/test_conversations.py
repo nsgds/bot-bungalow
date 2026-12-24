@@ -34,8 +34,8 @@ from fastapi import FastAPI
 
 from bungalow import reasoning
 from bungalow.db import connect, db_path, run_migrations
-from bungalow.routes.conversations import TITLE_MAX_CHARS
 from bungalow.routes.prompts import BODY_MAX_CHARS, NAME_MAX_CHARS
+from bungalow.turnrun import TITLE_MAX_CHARS
 
 JSON = {"Content-Type": "application/json"}
 SYSTEM = {"name": "House style", "body": "Answer briefly.\nUse British spelling."}
@@ -156,12 +156,25 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "user_settings",
         "wizard_runs",
         "app_settings",
+        "projects",
+        "file_blobs",
+        "project_entries",
+        "project_file_versions",
+        "mail",
+        "mail_chains",
+        "mail_waits",
     } <= tables
-    # A fresh DB lands at the newest migration (012: app_settings; 011 PDF pages;
-    # 010 the text settings;
-    # 009 the context_probes
-    # table); 008 is the one migration that drops columns.
-    assert version == 12
+    assert not {"project_instructions", "system_prefixes"} & tables  # dropped by 015
+    # A fresh DB lands at the newest migration (025: how a reply's answer
+    # ended; 024: when the Files tab was
+    # seen; 023: seen chats, automatic turns, budgets and pauses; 022:
+    # chains and what a request waits on; 021: mail between chats; 020:
+    # tool writes; 019: tool pictures; 018: tool turns; 017: the attachment
+    # copy size; 016: the project file store; 015: no project instructions;
+    # 014: projects; 013: title_origin; 012: app_settings; 011: PDF pages;
+    # 010: the text settings; 009: the context_probes table); 006, 008 and
+    # 015 drop columns.
+    assert version == 25
     # 005 drops the M2 partial index the janitor's query never used; the
     # message_id index it does use stays.
     assert "idx_attachments_message" in attachment_indexes
@@ -176,6 +189,7 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "endpoint_id",
         "model",
         "title",
+        "title_origin",
         "system_prompt",
         "system_prompt_name",
         "draft",
@@ -183,8 +197,11 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "summary",
         "summary_upto_message_id",
         "summary_created_at",
+        "project_id",
+        "project_number",
         "created_at",
         "updated_at",
+        "seen_at",
     } == conv_cols
     assert await _columns(db_file, "prompts") == {
         "id",
@@ -217,6 +234,18 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "long_response",
         "prompt_tokens",
         "created_at",
+        "turn_id",
+        "tool_calls",
+        "tool_call_id",
+        "tool_name",
+        "tool_status",
+        "tool_summary",
+        "tools_hash",
+        "tools_est",
+        "turn_end",
+        "chain_id",
+        "origin",
+        "finish_reason",
     }
     # The M1 fragment pair is gone from both tables (per-model struct instead).
     endpoint_cols = await _columns(db_file, "endpoints")
@@ -244,6 +273,9 @@ async def test_migrations_create_m35_schema(tmp_path: Path) -> None:
         "reasoning_default",
         "reasoning_fragments",
         "resend_reasoning",
+        "tools",
+        "tool_pictures",
+        "picture_tokens",
     }
     assert await _columns(db_file, "wizard_runs") == {
         "endpoint_id",
@@ -515,6 +547,107 @@ async def test_title_from_first_message_truncated(app: FastAPI, client: httpx.As
     assert response.json()["title"] == title
 
 
+async def _title_origin(app: FastAPI, conversation_id: str) -> str:
+    db = await connect(db_path(app.state.settings.data_dir))
+    try:
+        cursor = await db.execute(
+            "SELECT title_origin FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        return (await cursor.fetchone())["title_origin"]
+    finally:
+        await db.close()
+
+
+async def _create_titled(client: httpx.AsyncClient, title: str | None) -> httpx.Response:
+    return await client.post(
+        "/api/conversations",
+        json={"endpoint_id": "ep-1", "model": "test-model", "title": title},
+        headers=as_user("alice"),
+    )
+
+
+async def test_typed_title_at_creation_survives_the_first_reply(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    await seed_model(app)
+    response = await _create_titled(client, "  Soup ideas  ")
+    assert response.status_code == 201, response.text
+    conversation = response.json()
+    assert conversation["title"] == "Soup ideas"
+    assert await _title_origin(app, conversation["id"]) == "user"
+    response = await client.post(
+        f"/api/conversations/{conversation['id']}/messages",
+        json={"content": "what goes with leeks?"},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 201
+    assert (await detail_of(client, conversation["id"]))["title"] == "Soup ideas"
+
+
+async def test_blank_or_omitted_title_is_automatic(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    await seed_model(app)
+    for title in (None, "", "   "):
+        response = await _create_titled(client, title)
+        assert response.status_code == 201, response.text
+        conversation = response.json()
+        assert conversation["title"] == "New conversation"
+        assert await _title_origin(app, conversation["id"]) == "auto"
+        await client.post(
+            f"/api/conversations/{conversation['id']}/messages",
+            json={"content": "first words"},
+            headers=as_user("alice"),
+        )
+        assert (await detail_of(client, conversation["id"]))["title"] == "first words"
+
+
+async def test_typed_title_bound_at_creation(app: FastAPI, client: httpx.AsyncClient) -> None:
+    await seed_model(app)
+    longest = "t" * TITLE_MAX_CHARS
+    response = await _create_titled(client, f" {longest} ")
+    assert response.status_code == 201, response.text
+    assert response.json()["title"] == longest
+    response = await _create_titled(client, longest + "!")
+    assert response.status_code == 422
+    assert f"at most {TITLE_MAX_CHARS} characters" in response.json()["detail"][0]["msg"]
+
+
+async def test_a_title_typed_as_the_placeholder_is_never_auto_titled(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    """The guard reads title_origin, not the text: a user may name a chat
+    "New conversation" and keep that name."""
+    await seed_model(app)
+    conversation = (await _create_titled(client, "New conversation")).json()
+    assert await _title_origin(app, conversation["id"]) == "user"
+    await client.post(
+        f"/api/conversations/{conversation['id']}/messages",
+        json={"content": "hello there"},
+        headers=as_user("alice"),
+    )
+    assert (await detail_of(client, conversation["id"]))["title"] == "New conversation"
+
+
+async def test_rename_marks_the_title_typed(app: FastAPI, client: httpx.AsyncClient) -> None:
+    await seed_model(app)
+    conversation = await create_conversation(client)
+    assert await _title_origin(app, conversation["id"]) == "auto"
+    response = await client.put(
+        f"/api/conversations/{conversation['id']}",
+        json={"title": "New conversation"},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 200
+    assert await _title_origin(app, conversation["id"]) == "user"
+    await client.post(
+        f"/api/conversations/{conversation['id']}/messages",
+        json={"content": "does not retitle"},
+        headers=as_user("alice"),
+    )
+    assert (await detail_of(client, conversation["id"]))["title"] == "New conversation"
+
+
 # --- send --------------------------------------------------------------------
 
 
@@ -718,6 +851,7 @@ async def test_send_read_timeout_is_upstream_timeout_not_unreachable(
         "code": None,
         "detail": "the model was reached but did not answer in time",
         "draft": "Never answered",
+        "steps": 0,
     }
     response = await client.get(
         f"/api/conversations/{conversation['id']}", headers=as_user("alice")
@@ -748,6 +882,7 @@ async def test_send_connect_timeout_stays_upstream_unreachable(
         "code": None,
         "detail": "timed out connecting to the endpoint",
         "draft": "Never connected",
+        "steps": 0,
     }
     assert (await detail_of(client, conversation["id"]))["messages"] == []
 

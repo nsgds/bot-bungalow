@@ -1,33 +1,90 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import {
     api,
     ApiError,
     isContextOverflow,
     isImagesOverBudget,
+    isProjectModeOff,
     isSendCancelled,
+    noteProjectModeOff,
     reattachStream,
     saveDraft,
     sendMessage,
+    type AnsweringRequest,
+    type AutoFor,
+    type AutomaticBusy,
+    type AutomaticWait,
     type Availability,
     type ContextInfo,
+    type Conversation,
+    type ComposerPrefs,
     type ConversationDetail,
     type CompactPlan,
     type ConversationSummary,
+    type DroppedAttachment,
+    type FeedEvent,
+    type MailParty,
+    type MailPiece,
     type Message,
+    type Notice,
+    type ProposalRef,
     type ReasoningConfig,
+    type RevertReport,
     type SendCancelled,
     type SendResult,
     type StreamEvent,
+    type ToolChange,
+    type ToolDefinition,
+    type UndoMail,
     type UploadResult,
+    type WaitCause,
+    automaticBusyOf,
   } from "./api";
+  import AnsweredLine from "./AnsweredLine.svelte";
+  import {
+    AUTO_FINISHED_BEFORE_STOP,
+    autoBubbleLabel,
+    autoMeta,
+    automaticFailedText,
+    automaticStoppedText,
+    automaticStopQuestion,
+    autoWaitLine,
+    busyRefusal,
+    holdHint,
+    type AutoParties,
+  } from "./automatic";
   import AttachmentList from "./AttachmentList.svelte";
   import { advanceSegments, openFenceTail } from "./blocks";
+  import ChangedFiles from "./ChangedFiles.svelte";
   import Composer from "./Composer.svelte";
   import ContextMeter from "./ContextMeter.svelte";
   import { compactConfirmText, compactDisabledReason } from "./contextMeter";
-  import { MAX_ATTACHMENTS } from "./attachments";
+  import { baseName, MAX_ATTACHMENTS, PICTURE_TOKENS_FLOOR, type ProjectAttach } from "./attachments";
+  import MailBlock from "./MailBlock.svelte";
+  import { answerable, answersArrived, nameText, partyName, possessive, sentLabel } from "./mail";
+  import {
+    answerLaterNotice,
+    answerStripText,
+    askedFor,
+    closingSentences,
+    hasUndoMail,
+    MAIL_UNAVAILABLE_NOTICE,
+    mailDoesNotFit,
+    mailNoun,
+    RELAYED_CONTEXT_HINT,
+    RELAYED_SHORT_HINT,
+    RELAYED_SOON_HINT,
+    REQUEST_UNAVAILABLE_NOTICE,
+    stopMailSentences,
+    stopQuestionSentence,
+    undoMailSentences,
+    type ClosingPiece,
+    type NoteTarget,
+  } from "./mailNotices";
   import Markdown from "./Markdown.svelte";
+  import { messagingOf, SEND_MESSAGE, type MentionContext } from "./mentions";
+  import MentionText from "./MentionText.svelte";
   import Reasoning from "./Reasoning.svelte";
   import {
     reasoningMetaLabel,
@@ -39,14 +96,75 @@
     describeImagesOverBudget,
     describeSendError,
     describeStreamError,
+    droppedNotice,
+    droppedOf,
+    EARLIER_REPLY_BUSY,
+    earlierOf,
+    filesOf,
+    filesPendingOf,
     formatTokenCount,
+    isBusy,
+    isMailUnavailable,
     isReasoningLevelRejection,
+    isRequestUnavailable,
+    isTurnEnd,
+    mailDoesNotFitAnswering,
+    mailDoesNotFitOf,
+    relayedRefusalsOf,
+    stoppedNotice,
+    stoppedParts,
+    turnEndOf,
+    turnEndParts,
     unavailableReasonFromSendError,
     unavailableReasonFromStreamError,
+    withFileParts,
+    type TurnEnd,
   } from "./sendFailure";
+  import {
+    earlierIn,
+    earlierReplyNotice,
+    earlierTextOnly,
+    hasFileReport,
+    joinNotice,
+    appliedKeptText,
+    keptEndText,
+    noticeOf,
+    noticeText,
+    revertedChips,
+    stopQuestion,
+    turnNoticeTexts,
+    undoFileSentences,
+    type NoticeText,
+  } from "./fileNotice";
   import StreamCode from "./StreamCode.svelte";
+  import ToolChip from "./ToolChip.svelte";
+  import {
+    foldKey,
+    foldLabel,
+    groupTranscript,
+    landedTurn,
+    lastTurn,
+    pairCalls,
+    replyKey,
+    slashParts,
+    stepProgress,
+    transcriptItems,
+    turnFiles,
+    type TranscriptItem,
+    type TurnFile,
+  } from "./turns";
+  import { filesChanged } from "./uploads.svelte";
+  import { activity, holderText, markSeen, onFeedEvent, setViewing, viewing, waitCause } from "./projectFeed.svelte";
+  import { ProposalBoard, type AppliedRef } from "./proposalBoard.svelte";
+  import ProposedChanges from "./ProposedChanges.svelte";
+  import { isProposal, proposalVerb, turnProposals, unappliedLine } from "./proposals";
+  import RevealedText from "./RevealedText.svelte";
+  import WaitingMail from "./WaitingMail.svelte";
+  import WaitingQuestions from "./WaitingQuestions.svelte";
+  import { changeOf, isWriteTool, liveFileCounts, liveFileLines, type LiveChange } from "./writeCalls";
   import { COPIED_MS, COPY_LABEL, copyText, type CopyOutcome } from "./copy";
   import Icon from "./Icon.svelte";
+  import { build, plainLeftClick, type Route } from "./router";
   import SummaryDialog from "./SummaryDialog.svelte";
   import SystemPromptViewer, { systemPromptLabel } from "./SystemPromptViewer.svelte";
   import TextAttachmentViewer from "./TextAttachmentViewer.svelte";
@@ -61,7 +179,9 @@
     loadStoredToggles,
     loadToggles,
     prefsToToggles,
+    readScopedItem,
     togglesToPrefs,
+    writeScopedItem,
     type Toggles,
   } from "./toggles";
 
@@ -70,7 +190,13 @@
     pendingSend,
     pendingAttachments = [],
     pendingReasoningLevel = null,
+    pendingAnswer = undefined,
     onupdated,
+    onnavigate = undefined,
+    isAdmin = false,
+    chats = null,
+    chatsFailed = false,
+    onrefreshchats = undefined,
   }: {
     id: string;
     /* First message of a just-created conversation; sent on mount. */
@@ -84,60 +210,192 @@
      * explicitly because the fresh row has no composer_prefs for the seed
      * below to find. null = the row's default. */
     pendingReasoningLevel?: string | null;
+    /* A question waiting here to answer as soon as the chat opens (the
+     * project page's Open and answer): its mail id. */
+    pendingAnswer?: string | undefined;
     onupdated: () => void;
+    /* In-app navigation (the shell's), for links into the project's files. */
+    onnavigate?: ((route: Route) => void) | undefined;
+    /* Admins get a link to the step limit when a reply is stopped at it. */
+    isAdmin?: boolean;
+    /* A project chat's project's chats, newest first (the shell's list):
+     * the @ picker lists them, and mentions and messages name them by
+     * their current titles. null while unknown, and for a Simple chat. */
+    chats?: readonly Conversation[] | null;
+    /* That list's last load failed (then `chats` is null if none ever came). */
+    chatsFailed?: boolean;
+    /* Asks the shell for that list afresh (the picker opening). */
+    onrefreshchats?: (() => void) | undefined;
   } = $props();
 
-  /* The in-progress assistant turn. `closed` blocks are FROZEN — rendered via
-   * a keyed each and never mutated after being pushed, so selection in
-   * finished text survives chunks; only `tail` re-renders. */
-  interface Live {
+  /* One call of a live tool step: plain text, the call's summary until its
+   * result is stored, then the result's (a message a send stored reads as
+   * its stored chip will). `name`, `change` (the file a write changed, and
+   * how) and `sent` are what Stop's question counts from. A deferred result
+   * was not run, and a write kept as a proposal (or proposed already) was
+   * not made: muted, never a failure. */
+  interface LiveCall {
+    callId: string;
+    name: string;
+    summary: string;
+    change: LiveChange | null;
+    /* `sent`: the message a send_message call stored (absent from an older
+     * server; null when it stored none). */
+    result: {
+      ok: boolean;
+      summary: string;
+      rowId: string;
+      deferred: boolean;
+      sent?: MailPiece | null;
+      proposal: ProposalRef | null;
+      duplicate: boolean;
+    } | null;
+  }
+
+  /* One model request of the in-progress turn: a tool step, or the answer
+   * (the last one, until a `tool_call` makes it a step). `closed` blocks are
+   * FROZEN — rendered via a keyed each and never mutated after being pushed,
+   * so selection in finished text survives chunks; only `tail` re-renders. */
+  interface LiveStep {
     reasoning: string;
     reasoningLive: boolean;
     reasoningStarted: number | null;
     /* Streaming OFF (M2 two-chunk) buffers reasoning and withholds the strip
-     * until the first content event; ON shows it from the first delta.
-     * Sticky within a generation: once true it is not set back to false — a
-     * reasoning event arriving after the reveal (interleaved reasoning, a
-     * late summary) appends to the visible strip instead of tearing it down. */
+     * until the first content event (or the step's results); ON shows it
+     * from the first delta. Sticky within a step: once true it is not set
+     * back to false — a reasoning event arriving after the reveal
+     * (interleaved reasoning, a late summary) appends to the visible strip
+     * instead of tearing it down. */
     reasoningShown: boolean;
-    /* Per-turn advisories from the relay's `notice` events (details only),
-     * shown above the reply; moved to `turnNotices` when the turn persists. */
-    notices: string[];
-    /* The wait line (`queued` at the send gate, `model_pending` at the
-     * model — each its own sentence, M8.14): true only while the wait
-     * lasts, so it is its own field, cleared by the first reply event and
-     * never filed with the turn (it stayed on screen for the session
-     * before). The code drives the indicator too: while queued nothing has
-     * been sent, so it must not say "Generating…". */
-    waiting: { code: string; detail: string } | null;
     content: string;
     closed: string[];
     tail: string;
+    calls: LiveCall[];
+    /* Whether the step's text and chips are drawn: from the start with
+     * Streaming on; with it off, when the step's results are stored (the
+     * answer's text waits for done). */
+    revealed: boolean;
+  }
+
+  interface Live {
+    /* Never empty; the current request is the last. */
+    steps: LiveStep[];
+    /* From the `step` events: tool steps stored, and the most allowed. */
+    stepCount: number | null;
+    limit: number | null;
+    /* Per-turn advisories from the relay's `notice` events (their words),
+     * shown above the reply; moved to `turnNotices` when the turn persists.
+     * `noticeCodes`: every code those events had, so a terminal's own
+     * `notices` adds only the rest. */
+    notices: string[];
+    noticeCodes: string[];
+    /* The wait line (`queued` at the send gate, `model_pending` at the
+     * model — each its own sentence, M8.14): true only while the wait
+     * lasts, so it is its own field, cleared by the first reply or tool
+     * event and never filed with the turn (it stayed on screen for the
+     * session before); it may return before each later step. The code drives
+     * the indicator too: while queued nothing has been sent, so it must not
+     * say "Generating…". */
+    waiting: { code: string; detail: string; step: number | null } | null;
+    /* The `mail_left_waiting` notice's count: notes that waited but didn't
+     * fit this send. */
+    mailLeft: number;
   }
 
   type Outcome = "done" | "error" | "cancelled" | "closed";
 
-  const CANCELLED_NOTICE = "Cancelled — your message is back in the composer.";
+  const CANCELLED_NOTICE = "Stopped — your message is back in the composer.";
   const UNDONE_NOTICE = "Undone — your message is back in the composer.";
+  /* A send of waiting notes alone: nothing goes back to the composer. */
+  const UNDONE_BARE_NOTICE = "Undone.";
   const UNDO_STALE_NOTICE =
     "The conversation changed on another device — nothing was undone.";
   const UNDO_BUSY_NOTICE = "Undo refused — a reply is generating.";
-  /* A cancelled compaction writes nothing, so there is no draft to mention. */
-  const COMPACTION_CANCELLED_NOTICE = "Compaction cancelled — nothing was changed.";
+  /* The reply's files changed after the question was worded: nothing was
+   * undone, and the conversation is as it was, so nothing resyncs. */
+  const UNDO_FILES_CHANGED_NOTICE =
+    "One of the files this reply changed was changed again meanwhile, so nothing was undone. Press Undo again to see what it will do now.";
+  const UNDO_LOCKED_NOTICE = "Undo couldn't run just now; try again.";
+  const UNDO_CHECK_FAILED_NOTICE = "Undo couldn't check what it would do to the reply's files; try again.";
+  const UNDO_MAIL_CHECK_FAILED_NOTICE =
+    "Undo couldn't check what it would do to the messages this reply sent or carried; try again.";
+  /* A message the turn sent or carried moved on after the question was
+   * worded (read, or taken by another reply): nothing was undone. */
+  const UNDO_MAIL_CHANGED_NOTICE =
+    "A message this reply sent or carried changed meanwhile, so nothing was undone. Press Undo again to see what it will do now.";
+  /* A stopped compaction writes nothing, so there is no draft to mention. */
+  const COMPACTION_CANCELLED_NOTICE = "Compaction stopped — nothing was changed.";
+  /* Stop was confirmed, but the outcome had already landed. Undo cannot
+   * reach a compaction, so only the reply's notice points at it. */
+  const FINISHED_BEFORE_STOP_NOTICE = "The reply finished before you stopped it. Use Undo to remove it.";
+  const COMPACTION_FINISHED_BEFORE_STOP_NOTICE = "Compaction finished before you stopped it.";
+  /* Both stay true after the reply ends, so neither needs clearing. */
+  const STOP_UNREACHED_NOTICE =
+    "Stop may not have reached the server — press Stop again if the reply is still going.";
+  const COMPACTION_STOP_UNREACHED_NOTICE =
+    "Stop may not have reached the server — press Stop again if compaction is still running.";
+  const STOP_AMBIGUOUS_NOTICE =
+    "Another of your devices is also sending here. Stop it from that device, or try again in a moment.";
+  const STOP_TOO_EARLY_NOTICE =
+    "The reply hadn't started yet, so nothing was stopped — press Stop again if it's still going.";
+  const COMPACTION_STOP_TOO_EARLY_NOTICE =
+    "Compaction hadn't started yet, so nothing was stopped — press Stop again if it's still running.";
   const NOTHING_TO_COMPACT_NOTICE = "Nothing to compact right now.";
+  /* How many of the latest replies with proposals have theirs read, and
+   * how many proposals at most. */
+  const PROPOSALS_CHECKED_REPLIES = 3;
+  const PROPOSALS_CHECKED_MAX = 24;
+  /* The wait line once a reply is continuing after a tool step: the same
+   * causes as before the first request, worded for a reply under way. */
+  const CONTINUE_WAIT: Record<string, string> = {
+    queued: "Waiting to continue — another large message is going out first.",
+    model_pending:
+      "Waiting for the model to continue. This can take a while on a long conversation, or when it's handling other requests.",
+  };
+  const RELOAD = "Your next reply will take longer: the model re-reads the whole conversation once.";
+  const TOOLS_CHANGED_NOTICE: Record<string, string> = {
+    gained: `This chat can now read the project's files. ${RELOAD}`,
+    lost: `This chat's model can no longer read the project's files; what it read before is sent to it as text. ${RELOAD}`,
+    changed: `This chat's tools changed (an update or a setting). ${RELOAD}`,
+    messaging: `This chat can now send notes and questions to other chats in this project. ${RELOAD}`,
+  };
+  const TOOLS_GAINED_WRITES_NOTICE = `This chat can now read and change the project's files. ${RELOAD}`;
+  const TOOLS_GAINED_MESSAGING_NOTICE = `This chat can now read and change the project's files, and send notes and questions to other chats in this project. ${RELOAD}`;
+  const LIMIT_LINK_TEXT = "An admin can raise the limit in Admin › Project chats.";
 
   let messages = $state<Message[]>([]);
   let model = $state("");
   let endpointId = $state("");
+  /* The project a project chat belongs to; null for a Simple chat. */
+  let projectId = $state<string | null>(null);
+  /* This chat's title and number as the detail last gave them (the
+   * project's list may know a newer title): automatic replies' words name it. */
+  let chatTitle = $state<string | null>(null);
+  let chatNumber = $state<number | null>(null);
   /* The conversation model's vision flag (false once its row is gone): gates
    * the composer's image button; the server re-checks at upload and send. */
   let vision = $state(false);
+  /* What one picture counts for on it, for the project picker's prices. */
+  let pictureTokens = $state(PICTURE_TOKENS_FLOOR);
   /* The system prompt pinned at creation (text + name), from the detail
    * — the header's button opens it in a dialog, showing exactly what is
    * sent upstream; the dialog sits outside the transcript's scroll
    * container, so viewing it cannot move the reader. */
   let systemPrompt = $state<string | null>(null);
   let systemPromptName = $state<string | null>(null);
+  /* The tool definitions the next request carries (null without tools); a
+   * project chat's viewer shows them under the prompt. */
+  let chatTools = $state<ToolDefinition[] | null>(null);
+  /* Whether they let the model change the project's files. */
+  const chatWrites = $derived((chatTools ?? []).some((tool) => isWriteTool(tool.function.name)));
+  /* The chat holds another chat's words: its replies propose file changes. */
+  let relayedContext = $state(false);
+  /* Its replies' proposed changes in flight, shared by their chips and callouts. */
+  const proposals = new ProposalBoard({
+    conversationId: () => id,
+    onapplied: proposalApplied,
+    onrefresh: () => void resyncMessages(),
+  });
   let promptOpen = $state(false);
   /* The id-only stub whose viewer is open (kind unknown until the
    * refetch — the viewer refuses an image itself). */
@@ -166,6 +424,9 @@
   let reasoningLevel = $state<string | null>(null);
   /* The one-time notice when the stored level was stale on open. */
   let staleNotice = $state<string | null>(null);
+  /* The one-time notice when a message kept while Project Mode was off
+   * comes back without the files it had attached. */
+  let keptNotice = $state<string | null>(null);
   let pendingUser = $state<string | null>(null);
   /* Attachments travel like the draft text: out of the composer into the
    * pending bubble at send, back into the composer on a rollback. The
@@ -178,11 +439,82 @@
    * server-side, but the Composer cannot render them (no metadata), so they
    * sit beside it as generic chips and ride the next send from here. */
   let carriedStubs = $state<string[]>([]);
+  /* Messages from other chats waiting for this chat's next message (the
+   * detail's), and the ones that were waiting when this page's send went:
+   * the pending bubble draws them, as the server carries every one that
+   * fits, until the refetch draws the turn as stored. */
+  let waitingMail = $state<MailPiece[]>([]);
+  let pendingMail = $state<MailPiece[]>([]);
+  /* Questions from other chats waiting here (the detail's `inbox`), the
+   * ones this page dismissed (they stay, marked, until a message of this
+   * chat's lands), and the questions this chat is answering that wait on
+   * other chats (`answering`). */
+  let inbox = $state<MailPiece[]>([]);
+  let dismissedHere = $state<MailPiece[]>([]);
+  let answering = $state<AnsweringRequest[]>([]);
+  /* The detail's word on an automatic reply queued for this chat (absent
+   * from a server that doesn't say: the feed and what waits here tell). */
+  let autoWaiting = $state<AutomaticWait | null | undefined>(undefined);
+  /* The question the composer's next message answers: its strip is up. */
+  let noteTarget = $state<NoteTarget | null>(null);
+  const stripSaid = $derived(noteTarget === null ? "" : answerStripText(noteTarget.asker, noteTarget.answers));
+  const stripId = `answer-strip-${++stripCount}`;
+  const relayedHintId = `relayed-hint-${stripCount}`;
+  /* The questions this page's send in flight answers (hidden meanwhile),
+   * their askers for Stop's question, and what of `pendingMail` was waiting
+   * for any message rather than coming with them. */
+  let carryOut = $state<string[]>([]);
+  let carryNames: string[] = [];
+  let ridingMail: MailPiece[] = [];
+  /* This page's send landed (as a reply, not taken back); it landed with
+   * no refetch (buffered) after carrying messages, so what waits is stale. */
+  let sendLanded = false;
+  let refetchWaiting = false;
   let generating = $state(false);
   let cancelling = $state(false);
-  let sendError = $state<string | null>(null);
-  /* The user's Cancel landed: neutral notice, NOT an error. */
-  let cancelNotice = $state<string | null>(null);
+  /* Stop was confirmed for the generation in flight. Set before the cancel
+   * request goes out: the terminal can be processed before that request's
+   * answer arrives, and it is the terminal that words the outcome. */
+  let stopRequested = false;
+  /* The stream delivered this generation's terminal; a Stop from here on
+   * could only reach whatever generation holds the conversation next. */
+  let terminalSeen = false;
+  /* The cancel request for this generation came back 200. */
+  let stopLanded = false;
+  /* Its request failed in transit: the server may or may not have acted, so
+   * a missed terminal is worded from what landed. */
+  let stopUncertain = false;
+  /* This generation is known to be registered server-side: an event arrived,
+   * the compaction's POST answered, or the page attached to one in flight. */
+  let registered = false;
+  /* A stop refused before any event: whatever lands next words it. */
+  let stopRefused = false;
+  /* Bumped when a generation ends: a cancel answer that arrives after its
+   * generation ended must not touch the next one. */
+  let generationSeq = 0;
+  let sendError = $state<NoticeText | null>(null);
+  /* The step-limit notice this admin link belongs to; shown while that
+   * notice is the one in the alert slot. */
+  let limitLinkFor = $state<NoticeText | null>(null);
+  /* Which way the chat's tools changed since its latest reply (the
+   * detail's), and the direction a dismiss hid. */
+  let toolsChanged = $state<string | null>(null);
+  let toolsNoticeDismissed = $state<string | null>(null);
+  /* Each tool turn's fold line, open or not, by the fold's key: collapsed
+   * on open; a landing sets it by where the reader was. */
+  let foldOpen = $state<Record<string, boolean>>({});
+  let root = $state<HTMLElement | undefined>(undefined);
+  let liveTurn = $state<HTMLElement | undefined>(undefined);
+  /* A buffered send's rollback cleared the live turn while it held focus;
+   * the catch that words the failure hands focus on. */
+  let removalHadFocus = false;
+  /* Neutral outcome notices (Stop, Undo), never errors. */
+  let cancelNotice = $state<NoticeText | null>(null);
+  /* A send took back this chat's earlier, unfinished reply first. */
+  let earlierNotice = $state<NoticeText | null>(null);
+  /* Undo is asking (its file check, the question, the request): a second
+   * press is ignored. */
+  let undoBusy = $state(false);
   let availability = $state<Availability | null>(null);
   /* The availability probe in flight — Retry reads "Checking…" meanwhile. */
   let checking = $state(false);
@@ -198,33 +530,141 @@
   /* The server's compaction plan (which rung, or why blocked). */
   let compactPlan = $state<CompactPlan | null>(null);
   let generatingKind = $state<"send" | "compaction">("send");
+  /* An automatic reply holds the chat: whom it is for (the indicator names
+   * them); null for the user's own replies and Compact. */
+  let automaticHold = $state<{ for: AutoFor | null } | null>(null);
+  /* The running generation's id when this page knows it (a reply it
+   * follows, or its own once the feed reported it): Stop names it. */
+  let generationId: string | null = null;
+  /* This page's own send or Compact in flight: the id its request named,
+   * which the feed's start echoes; null while following another's. */
+  let sendId: string | null = null;
+  /* A send's pre-flight put the earlier message's text back into the
+   * server's draft: the next read of the detail brings it to the composer. */
+  let earlierTextBack = false;
+  /* A reply started in this chat while the page was busy (loading, its own
+   * reply ending, an Undo asking): followed once that is over. */
+  let startedMeanwhile = false;
+  /* The project's files changed (another device's Apply, another chat's
+   * reply, an Undo): the rows are read again once the page is free, so the
+   * proposals and the replies' changed files show it. */
+  let filesStale = false;
+  let filesTimer: ReturnType<typeof setTimeout> | null = null;
+  const FILES_RESYNC_MS = 250;
+  /* The followed automatic turn's starting row was asked for (see
+   * readStartRow). */
+  let startRowAsked = false;
+  let followingFeed = false;
+  /* The waiting counts the feed last gave this chat: what waits here is
+   * read again only when they move. */
+  let feedWaiting: string | null = null;
   let summaryOpen = $state(false);
   /* The fit-check 422 in words, shown with a Compact action instead of a
    * raw error; the draft is already back in the composer by then. */
-  let overflowNotice = $state<string | null>(null);
+  let overflowNotice = $state<NoticeText | null>(null);
   /* The quiet outcome of a Compact the server found nothing for (422). */
   let compactNotice = $state<string | null>(null);
   let scroller = $state<HTMLElement | undefined>(undefined);
   let messagesColumn = $state<HTMLElement | undefined>(undefined);
   let atBottom = $state(true);
-  /* The reasoning strip's open state: the live reply's while it streams,
-   * handed to the persisted row's id when it lands, so landing does not
-   * close a strip the reader opened. Per message, never persisted. */
-  let liveReasoningOpen = $state(false);
+  /* The reasoning strips' open state: the live steps' while they stream (by
+   * step), handed to the persisted rows' ids when they land, so landing
+   * does not close a strip the reader opened. Per message, never persisted. */
+  let liveReasoningOpen = $state<boolean[]>([]);
   let reasoningOpen = $state<Record<string, boolean>>({});
 
   /* Landing, on any path (done, a missed terminal's refetch, the local
-   * fallback): the live strip's state goes to the row that replaces it,
-   * then resets so the next reply's strip starts collapsed. */
-  function carryReasoningOpen(rows: ReadonlyArray<{ id: string; role: string }>): void {
-    if (!liveReasoningOpen) return;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      if (rows[i].role === "assistant") {
-        reasoningOpen[rows[i].id] = true;
-        break;
+   * fallback): each live strip's state goes to the row that replaces it —
+   * a step's to its step row, the last one's to the answer — then resets so
+   * the next reply's strips start collapsed. */
+  function carryReasoningOpen(rows: readonly Message[]): void {
+    const open = liveReasoningOpen;
+    liveReasoningOpen = [];
+    if (!open.some(Boolean)) return;
+    const turn = groupTranscript(rows).at(-1);
+    if (turn === undefined) return;
+    turn.steps.forEach((step, i) => {
+      if (step.row !== null && open[i]) reasoningOpen[step.row.id] = true;
+    });
+    if (turn.final !== null && open[turn.steps.length]) reasoningOpen[turn.final.id] = true;
+  }
+
+  function liveHasFocus(): boolean {
+    return liveTurn?.contains(document.activeElement) ?? false;
+  }
+
+  /* The turn just removed held focus: the composer, which now holds the
+   * message, takes it — once the generation has ended and unlocked it. */
+  let refocusComposer = $state(false);
+
+  function focusComposer(hadFocus: boolean): void {
+    if (hadFocus) refocusComposer = true;
+  }
+
+  $effect(() => {
+    if (!refocusComposer || generating) return;
+    refocusComposer = false;
+    void tick().then(() => root?.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus());
+  });
+
+  /* Answer and Send now take their button away as the send goes: focus it
+   * held goes to Stop while the reply runs (the composer is locked), and
+   * once the reply ends, focus dropped with Stop goes to the composer —
+   * never taken from wherever the reader moved it meanwhile. */
+  let refocusIfDropped = $state(false);
+
+  function focusInWaiting(): boolean {
+    const active = document.activeElement;
+    if (active === null || root === undefined) return false;
+    return [...root.querySelectorAll(".waiting-questions, .waiting-mail")].some((list) => list.contains(active));
+  }
+
+  function answeringStarted(hadFocus: boolean): void {
+    refocusIfDropped = true;
+    if (!hadFocus) return;
+    void tick().then(() => {
+      const active = document.activeElement;
+      if (!generating || (active !== null && active !== document.body && active.isConnected)) return;
+      root?.querySelector<HTMLButtonElement>(".composer button.send.cancel")?.focus();
+    });
+  }
+
+  $effect(() => {
+    if (!refocusIfDropped || generating) return;
+    refocusIfDropped = false;
+    void tick().then(() => {
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        root?.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
       }
-    }
-    liveReasoningOpen = false;
+    });
+  });
+
+  /* Where the reader was when a reply lands: a tool turn's fold collapses
+   * only for a reader following the reply with focus outside it; otherwise
+   * it lands open, and focus that was in the live turn goes to the fold's
+   * button (the control it was on is gone with the live view). */
+  interface Landing {
+    following: boolean;
+    focusInLive: boolean;
+  }
+
+  function landingState(): Landing {
+    return { following: atBottom, focusInLive: liveHasFocus() };
+  }
+
+  function landFold(rows: readonly Message[], landing: Landing, turnId?: string): void {
+    const turn = landedTurn(rows, turnId);
+    if (turn === undefined || turn.steps.length === 0) return;
+    const key = foldKey(turn);
+    foldOpen[key] = !(landing.following && !landing.focusInLive);
+    if (!landing.focusInLive) return;
+    void tick().then(() => {
+      const fold = [...(root?.querySelectorAll<HTMLElement>("[data-fold]") ?? [])].find(
+        (node) => node.dataset.fold === key,
+      );
+      fold?.querySelector<HTMLElement>(".fold-toggle")?.focus();
+    });
   }
   let live = $state<Live | null>(null);
   /* Elapsed-timer anchor (epoch ms, on the SERVER's clock):
@@ -237,10 +677,14 @@
   /* finish_reason is not part of the stored Message shape — it arrives with
    * the send result / done event, so the truncation footer is session-local. */
   let finishReasons = $state<Record<string, string>>({});
-  /* Notice details per assistant message id (the `notice` events of the turn
-   * that produced it, or the buffered SendResult's `notices`) — session-local
-   * like finishReasons, dismissible per line. */
+  /* Notice words per reply, by its `replyKey` (the `notice` events of the
+   * turn that produced it and its `done`'s `notices`, or the buffered
+   * SendResult's) — session-local like finishReasons, dismissible per line. */
   let turnNotices = $state<Record<string, string[]>>({});
+  /* The fold of the turn this send's pre-flight took back (a reply that
+   * never finished): its files line goes at once, the turn with the
+   * refetch. */
+  let sweptFold = $state<string | null>(null);
 
   /* What a send carries besides the text: the reasoning level and the
    * streaming toggle as the composer showed them at that moment. */
@@ -248,8 +692,18 @@
     reasoning_level: string | null;
   }
 
-  let lastSavedDraft = "";
+  /* The draft as the server last had it from this page. */
+  let lastSavedDraft = $state("");
   let lastSavedPrefs = "";
+  /* A draft PUT on its way: its text, the saved draft before it, and
+   * whether it landed. A send waits for it, so it can never land after the
+   * send and put the sent text back, and names what the server then holds. */
+  let draftPut: { value: string; before: string; landed: Promise<boolean> } | null = null;
+  /* Bumped by each send: a PUT that settles after one no longer says what
+   * the server holds. */
+  let draftEpoch = 0;
+  const DRAFT_PUT_WAIT_MS = 2000;
+  const LATE = Symbol("late");
   let lastSendSnapshot: SendSnapshot | null = null;
   let disposed = false;
   let activeGen: AsyncGenerator<StreamEvent, void, void> | null = null;
@@ -265,20 +719,32 @@
    * generation and we must follow it, not roll back. */
   let sawStreamEvent = false;
 
+  let stopFeedEvents: () => void = () => {};
+
   onMount(() => {
     document.addEventListener("visibilitychange", onHidden);
     document.addEventListener("keydown", onNavKey);
+    setViewing(id);
+    stopFeedEvents = onFeedEvent(onFeed);
     void init();
   });
 
   onDestroy(() => {
     document.removeEventListener("visibilitychange", onHidden);
     document.removeEventListener("keydown", onNavKey);
+    stopFeedEvents();
+    if (viewing.chat === id) setViewing(null);
     disposed = true;
     if (copyTimer !== null) clearTimeout(copyTimer);
+    if (filesTimer !== null) clearTimeout(filesTimer);
     /* A pending debounced draft save dies with the component; the keystrokes
-     * from the last second must not. */
-    flushDraft();
+     * from the last second must not. A save's refusal says whether Project
+     * Mode went off; with nothing to save, a project chat left with chips
+     * asks with a read instead, so the chips' names are kept too. */
+    if (flushDraft() && projectId !== null && attachments.length > 0) {
+      const value = draft;
+      void api.conversations.meta(id).catch((cause) => keepUnsent(cause, value));
+    }
     /* Detaches this viewer only — the server-side generation runs on and
      * persists regardless; stopping it is the explicit Cancel button, never
      * a disconnect. */
@@ -286,22 +752,80 @@
     if (activeGen !== null) void activeGen.return(undefined);
   });
 
-  function freshLive(): Live {
+  /* `render`: Streaming on — a step's text and chips show as they come. */
+  function freshStep(render: boolean): LiveStep {
     return {
       reasoning: "",
       reasoningLive: false,
       reasoningStarted: null,
       reasoningShown: false,
-      notices: [],
-      waiting: null,
       content: "",
       closed: [],
       tail: "",
+      calls: [],
+      revealed: render,
     };
+  }
+
+  function freshLive(render = true): Live {
+    return {
+      steps: [freshStep(render)],
+      stepCount: null,
+      limit: null,
+      notices: [],
+      noticeCodes: [],
+      waiting: null,
+      mailLeft: 0,
+    };
+  }
+
+  function currentStep(state: Live): LiveStep {
+    return state.steps[state.steps.length - 1];
+  }
+
+  /* Streaming off: a tool step shows whole once its results are stored. */
+  function revealStep(step: LiveStep): void {
+    if (step.revealed) return;
+    step.revealed = true;
+    step.reasoningLive = false;
+    step.reasoningShown = true;
+    const next = advanceSegments({ closed: [], tail: "" }, step.content);
+    step.closed = next.closed;
+    step.tail = next.tail;
+  }
+
+  function stepVisible(step: LiveStep): boolean {
+    return (
+      (step.reasoningShown && step.reasoning !== "") ||
+      (step.revealed && (step.closed.length > 0 || step.tail.trim() !== "" || step.calls.length > 0))
+    );
+  }
+
+  /* A send's own id; a page served without a secure context has no
+   * randomUUID. */
+  function newSendId(): string {
+    if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    return [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   }
 
   function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /* Whether an automatic reply holds the chat, and for whom: the detail's
+   * word, else the feed's, else what this page already knew of this
+   * generation (a refused send named it). */
+  function holdOf(detail: ConversationDetail): { for: AutoFor | null } | null {
+    if (!detail.generating || detail.generating_kind === "compaction") return null;
+    const entry = activity.chats[id];
+    if (detail.generating_kind === "automatic") {
+      return { for: detail.generating_for ?? (entry?.busy === "auto" ? entry.for : null) };
+    }
+    if (entry?.busy === "auto") return { for: entry.for };
+    if (automaticHold !== null && (detail.generation_id == null || detail.generation_id === generationId)) {
+      return automaticHold;
+    }
+    return null;
   }
 
   /* Every refetch of the detail lands through here — init, done, the
@@ -310,31 +834,104 @@
    * to show only after reopen). */
   function applyDetail(detail: ConversationDetail): void {
     messages = detail.messages;
+    sweptFold = null;
     model = detail.model;
     endpointId = detail.endpoint_id;
+    projectId = detail.project_id ?? null;
+    chatTitle = detail.title ?? null;
+    chatNumber = detail.project_number ?? null;
     vision = detail.vision;
+    pictureTokens = detail.picture_tokens ?? PICTURE_TOKENS_FLOOR;
     systemPrompt = detail.system_prompt ?? null;
     systemPromptName = detail.system_prompt_name ?? null;
+    chatTools = detail.tools ?? null;
     reasoning = detail.reasoning ?? null;
     context = detail.context ?? null;
     summary = detail.summary ?? null;
     compactPlan = detail.compact ?? null;
+    toolsChanged = detail.tools_changed ?? null;
+    relayedContext = detail.relayed_context === true;
+    if (!detail.generating) proposals.landed();
+    applyWaiting(detail);
     generatingKind = detail.generating_kind === "compaction" ? "compaction" : "send";
+    automaticHold = holdOf(detail);
+    generationId = detail.generating ? (detail.generation_id ?? activity.chats[id]?.generation_id ?? generationId) : null;
     /* A refetch after init: the composer's level stays unless the row was
      * reclassified underneath it (an admin edit, a wizard run) and no longer
      * has it — then the default, as the server would resolve it. Init seeds
      * from the detail itself (below), so this cannot revert a fresh pick. */
     if (loaded) reasoningLevel = resolveLevel(reasoning, reasoningLevel);
+    seedEnds(detail.messages);
+    if (loaded && earlierTextBack) {
+      /* Once read, whatever the draft: one cleared meanwhile has nothing to
+       * bring, and a later draft is not that text. */
+      earlierTextBack = false;
+      if (detail.draft !== null) takeServerDraft(detail.draft);
+      else reconcileDraft(detail);
+    } else if (loaded) {
+      reconcileDraft(detail);
+    }
+  }
+
+  /* The earlier message's text a send's pre-flight put back is in the
+   * server's draft: an unchanged composer, or one whose text the draft
+   * holds, takes it; any other gets it above. */
+  function takeServerDraft(serverDraft: string): void {
+    if (draft === lastSavedDraft || holdsLines(serverDraft, draft)) {
+      draft = serverDraft;
+      lastSavedDraft = serverDraft;
+    } else if (!holdsLines(draft, serverDraft)) {
+      draft = `${serverDraft}\n${draft}`;
+    }
+  }
+
+  /* What the rows say of how replies ended, for a page that didn't see
+   * them land: an answer's finish reason (its footer), and a kept end's
+   * words, unless this page already filed notices for that reply. */
+  function seedEnds(rows: readonly Message[]): void {
+    for (const row of rows) {
+      if (row.role === "assistant" && row.finish_reason != null && !(row.id in finishReasons)) {
+        finishReasons[row.id] = row.finish_reason;
+      }
+    }
+    for (const turn of groupTranscript(rows)) {
+      const end = turn.rows.at(-1)?.turn_end;
+      const key = replyKey(turn);
+      if (end == null || key in turnNotices) continue;
+      turnNotices[key] = [
+        keptEndText(end, { automatic: turn.user?.origin === "auto", proposed: turnProposals(turn.steps).length > 0 }),
+      ];
+    }
+  }
+
+  /* The server holds no draft while this composer still shows the one it
+   * last saved (this page's own send settles its draft itself). The server
+   * clears a draft only when the sender saw it or sent text it begins, so
+   * the person's latest message beginning with it means it was sent from
+   * another device, and it goes here too; otherwise it was cleared on
+   * purpose elsewhere, and is left as it is. */
+  function reconcileDraft(detail: ConversationDetail): void {
+    if (detail.draft !== null || pendingUser !== null || sendId !== null) return;
+    if (draft.trim() === "" || draft !== lastSavedDraft) return;
+    const latest = [...detail.messages].reverse().find((row) => row.role === "user" && row.origin !== "auto");
+    if (latest !== undefined && latest.content.trim().startsWith(draft.trim())) {
+      draft = "";
+      lastSavedDraft = "";
+    }
   }
 
   async function init() {
     /* The uid-scoped defaults arrive async; fetch them in
      * parallel with the conversation. */
     const seedPromise = loadStoredToggles();
+    const unsentPromise = readScopedItem(unsentKey()).catch(() => null);
     let detail;
     try {
       detail = await api.conversations.get(id);
     } catch (cause) {
+      /* A project chat with Project Mode off: the shell is about to show its
+       * off page, so no error in the meantime. */
+      if (isProjectModeOff(cause)) return;
       loadError =
         cause instanceof ApiError
           ? `Could not load this conversation (HTTP ${cause.status}).`
@@ -360,26 +957,45 @@
       draft = detail.draft;
       lastSavedDraft = detail.draft;
     }
+    /* Text kept while Project Mode was off goes back above the draft (the
+     * next debounced save stores it); a draft that already holds it is left.
+     * The files it had attached are named, to be attached again. */
+    const stored = await unsentPromise;
+    if (stored !== null && pendingSend === undefined) {
+      const unsent = parseUnsent(stored);
+      if (!draft.includes(unsent.text)) draft = draft.trim() === "" ? unsent.text : `${unsent.text}\n${draft}`;
+      if (unsent.files.length > 0) {
+        keptNotice =
+          `Your message came back without its attachments (${unsent.files.join(", ")}). ` +
+          "Attach them again from the project's files.";
+      }
+      void writeScopedItem(unsentKey(), null);
+    }
     loaded = true;
+    reportSeen();
     void check();
     if (detail.generating) {
-      /* In flight (possibly started on another device): reattach — buffered
-       * events replay from the start, then live ones follow. The elapsed
-       * timer anchors to the server's generating_since, not our attach time. */
-      const anchor =
-        detail.generating_since === undefined
-          ? NaN
-          : parseTimestamp(detail.generating_since).getTime();
-      generatingSince = Number.isNaN(anchor) ? serverNow() : anchor;
-      generating = true;
-      try {
-        await watchLive(null, generatingKind === "compaction" ? true : toggles.stream);
-      } finally {
-        generating = false;
-        cancelling = false;
+      /* In flight (possibly started on another device, or an automatic
+       * reply): followed from the start. */
+      if (pendingAnswer !== undefined) {
+        /* Open and answer onto a chat already replying: nothing is sent; the
+         * question waits here to be answered once this reply ends. */
+        const target = inbox.find((piece) => piece.id === pendingAnswer && answerable(piece));
+        cancelNotice =
+          target === undefined ? REQUEST_UNAVAILABLE_NOTICE : answerLaterNotice(nameText(partyName(target.from, chats)));
       }
+      await followIdle(detail);
+    } else if (startedMeanwhile && pendingSend === undefined && pendingAttachments.length === 0 && pendingAnswer === undefined) {
+      /* A reply started here after the detail was read. */
+      startedMeanwhile = false;
+      await followFromFeed();
     } else if (pendingSend !== undefined || pendingAttachments.length > 0) {
       await sendContent(pendingSend ?? "", [], pendingAttachments);
+    } else if (pendingAnswer !== undefined) {
+      /* Open and answer: the answer is written here, where it can be watched. */
+      const target = inbox.find((piece) => piece.id === pendingAnswer && answerable(piece));
+      if (target === undefined) cancelNotice = REQUEST_UNAVAILABLE_NOTICE;
+      else await sendContent("", [], [], { carry: [target.id], keepDraft: true });
     }
   }
 
@@ -425,41 +1041,120 @@
 
   const composerDisabled = $derived(availability !== null && availability.available === false);
 
-  /* M8.2 Undo: the latest exchange — the last user message and its reply
-   * when there is one — offered only when nothing is in flight, the model is
-   * available, and the exchange sits after the compaction seam (removing a
-   * summarised message would make the summary stop applying; the server
-   * refuses the same way). One level, never history editing. */
+  /* M8.2 Undo: the latest exchange — the last turn: the message that
+   * started it and every row of its reply, tool steps included — offered
+   * only when nothing is in flight, the model is available, and the exchange
+   * sits after the compaction seam (removing a summarised message would make
+   * the summary stop applying; the server refuses the same way). The request
+   * names the turn's start and its last row. One level, never history
+   * editing. */
   const undoTarget = $derived.by((): { userId: string; replyId: string | null } | null => {
     /* Not gated on the model being available: the server needs no model,
      * and rephrasing while it is down is a fair thing to want. */
     if (generating || live !== null || pendingUser !== null) return null;
-    if (messages.length === 0) return null;
-    const last = messages[messages.length - 1];
-    const userIndex = last.role === "assistant" ? messages.length - 2 : messages.length - 1;
-    const user = messages[userIndex];
-    if (user === undefined || user.role !== "user") return null;
+    const turn = lastTurn(messages);
+    if (turn === null) return null;
     if (summary !== null) {
       const cutoffIndex = messages.findIndex((m) => m.id === summary.upto_message_id);
-      if (cutoffIndex >= userIndex) return null;
+      if (cutoffIndex >= turn.startIndex) return null;
     }
-    return { userId: user.id, replyId: last.role === "assistant" ? last.id : null };
+    return { userId: turn.start.id, replyId: turn.last.id === turn.start.id ? null : turn.last.id };
   });
 
+  /* Whether the turn Undo would take changed files: its tool rows' refs. */
+  function turnChangedFiles(userId: string): boolean {
+    const turn = groupTranscript(messages).find((item) => item.user?.id === userId);
+    return turn !== undefined && turnFiles(turn.steps).length > 0;
+  }
+
+  /* Whether it carried messages from other chats (its starting row's) or
+   * called send_message (whatever came of the call). */
+  function turnHasMail(userId: string): boolean {
+    const turn = groupTranscript(messages).find((item) => item.user?.id === userId);
+    if (turn === undefined) return false;
+    if ((turn.user?.mail?.length ?? 0) > 0 || (turn.user?.answers?.length ?? 0) > 0) return true;
+    return turn.steps.some((step) => step.row?.tool_calls?.some((call) => call.name === SEND_MESSAGE) ?? false);
+  }
+
+  /* When the reply changed files, what Undo will do to them is asked from
+   * the server first (who changed what since is its knowledge), and the
+   * digest of that answer goes with the request: if the files changed
+   * after the question was worded, nothing is undone (409 files_changed).
+   * `undoBusy` is set before any wait, so a second press meanwhile is
+   * ignored. */
   async function undoLast(): Promise<void> {
     const target = undoTarget;
-    if (target === null) return;
-    const what =
-      target.replyId === null
-        ? "Return your message to the composer?"
-        : "Remove this reply and return your message to the composer?";
-    const question =
-      draft.trim() === "" ? what : `${what} It will be placed above the draft you have typed.`;
-    if (!confirm(question)) return;
+    if (target === null || undoBusy) return;
+    undoBusy = true;
+    try {
+      await undoTurn(target);
+    } finally {
+      undoBusy = false;
+      followLater();
+    }
+  }
+
+  /* The turn's messages are asked about the same way, in the same answer:
+   * the ones it sent that will be withdrawn and the ones that stay, and
+   * the ones it carried, which wait again (409 mail_changed if they moved
+   * after the question was worded). */
+  async function undoTurn(target: { userId: string; replyId: string | null }): Promise<void> {
+    let digest: string | null = null;
+    let mailDigest: string | null = null;
+    let undoMail: UndoMail | null = null;
+    let files = "";
+    const withFiles = target.replyId !== null && turnChangedFiles(target.userId);
+    const withMail = projectId !== null && turnHasMail(target.userId);
+    if (withFiles || withMail) {
+      try {
+        const changes = await api.conversations.fileChanges(id);
+        digest = typeof changes.digest === "string" ? changes.digest : null;
+        files = undoFileSentences(changes.files);
+        undoMail = hasUndoMail(changes.mail) ? (changes.mail ?? null) : null;
+        mailDigest = typeof changes.mail_digest === "string" ? changes.mail_digest : null;
+      } catch (cause) {
+        if (disposed || isProjectModeOff(cause)) return;
+        sendError = withFiles ? UNDO_CHECK_FAILED_NOTICE : UNDO_MAIL_CHECK_FAILED_NOTICE;
+        return;
+      }
+      /* Something moved while it was asked (another device sent): what
+       * the question would describe is gone. */
+      const now = undoTarget;
+      if (disposed || now === null || now.userId !== target.userId || now.replyId !== target.replyId) return;
+    }
     const user = messages.find((m) => m.id === target.userId);
+    /* An automatic reply was typed by nobody: nothing goes to the composer. */
+    const automatic = user?.origin === "auto";
+    /* A send of waiting notes alone gives the composer nothing back. */
+    const returns = !automatic && (user === undefined || user.content !== "" || user.attachments.length > 0);
+    const what = automatic
+      ? (user?.mail ?? []).some((piece) => piece.kind === "request")
+        ? "Take back this automatic answer?"
+        : "Take back this automatic reply?"
+      : returns
+        ? target.replyId === null
+          ? "Return your message to the composer?"
+          : "Remove this reply and return your message to the composer?"
+        : target.replyId === null
+          ? "Remove this message?"
+          : "Remove this reply?";
+    const question = [
+      what,
+      files,
+      undoMailSentences(undoMail, chats, false, knownMail(), automatic),
+      returns && draft.trim() !== "" ? "It will be placed above the draft you have typed." : "",
+    ]
+      .filter((part) => part !== "")
+      .join(" ");
+    if (!confirm(question)) return;
     let result: Awaited<ReturnType<typeof api.conversations.undoLast>>;
     try {
-      result = await api.conversations.undoLast(id, { user_id: target.userId, reply_id: target.replyId });
+      result = await api.conversations.undoLast(id, {
+        user_id: target.userId,
+        reply_id: target.replyId,
+        ...(digest !== null ? { files: digest } : {}),
+        ...(mailDigest !== null ? { mail: mailDigest } : {}),
+      });
     } catch (cause) {
       const code =
         cause instanceof ApiError && typeof cause.detail === "object" && cause.detail !== null
@@ -472,31 +1167,65 @@
         await resyncMessages();
         return;
       }
+      if (code === "files_changed") {
+        cancelNotice = UNDO_FILES_CHANGED_NOTICE;
+        return;
+      }
+      if (code === "mail_changed") {
+        cancelNotice = UNDO_MAIL_CHANGED_NOTICE;
+        await resyncMessages();
+        return;
+      }
+      const busy = automaticBusyOf(cause);
+      if (busy !== null) {
+        /* An automatic reply began here while the question was open:
+         * nothing was undone; it is followed once Undo is over. */
+        holdFromRefusal(busy);
+        cancelNotice = busyRefusal(automaticHold?.for ?? null, chats, "undo");
+        startedMeanwhile = true;
+        return;
+      }
       sendError =
         code === "already_generating"
           ? UNDO_BUSY_NOTICE
-          : cause instanceof ApiError
-            ? `Undo failed (HTTP ${cause.status}).`
-            : "Undo failed: network error.";
+          : isBusy(cause)
+            ? UNDO_LOCKED_NOTICE
+            : cause instanceof ApiError
+              ? `Undo failed (HTTP ${cause.status}).`
+              : "Undo failed: network error.";
       return;
     }
     /* The same refill a cancel gets: the text merges above a typed draft, the
      * attachments come back as chips in the upload's own shape (the server
      * sends it, accounting included) — as many as the composer's cap allows;
      * the rest stay on the server, unlinked, and the notice says so. */
-    const back = result.attachments.filter((item) => !attachments.some((kept) => kept.id === item.id));
+    const dropped = [...(result.dropped ?? []), ...dropRevertedChips(result.files)];
+    const back = result.attachments.filter(
+      (item) =>
+        !attachments.some((kept) => kept.id === item.id) && !dropped.some((gone) => gone.id === item.id),
+    );
     const room = Math.max(0, MAX_ATTACHMENTS - attachments.length);
     const kept = back.slice(0, room);
     if (kept.length > 0) attachments = [...kept, ...attachments];
-    if (user !== undefined && user.content !== "") {
+    if (user !== undefined && user.content !== "" && !automatic) {
       draft = draft.trim() === "" ? user.content : `${user.content}\n${draft}`;
     }
     sendError = null;
-    cancelNotice =
+    const base = returns ? UNDONE_NOTICE : UNDONE_BARE_NOTICE;
+    const undone =
       back.length > kept.length
-        ? `${UNDONE_NOTICE} ${back.length - kept.length} of its attachments did not fit beside the ones you had attached.`
-        : UNDONE_NOTICE;
+        ? `${base} ${back.length - kept.length} of its attachments did not fit beside the ones you had attached.`
+        : base;
+    const mailDone = undoMailSentences(undoMail, chats, true, knownMail(), automatic);
+    const undoneParts = noticeOf(withFileParts(undone, result.files, false));
+    cancelNotice = withDropped(
+      mailDone === "" ? undoneParts : noticeOf(joinNotice(undoneParts, mailDone)),
+      dropped,
+    );
+    noteFiles(result.files);
     await resyncMessages();
+    /* The Undo button went with the turn; the message is in the composer. */
+    focusComposer(true);
     onupdated();
   }
   /* The meter shows from the first reply on; before that nothing is counted. */
@@ -512,6 +1241,150 @@
   /* Held at the send gate: nothing has left yet, so the indicator and the
    * composer say "Waiting to send…" rather than "Generating…" (M8.14). */
   const queuedAtGate = $derived(live !== null && live.waiting?.code === "queued");
+  /* Past a tool step, a wait is the reply continuing: the wait line and the
+   * indicator say so. */
+  const continuing = $derived(
+    live !== null && (live.stepCount !== null || (live.waiting?.step ?? 0) >= 2),
+  );
+  const waitLine = $derived.by((): string | null => {
+    if (live === null || live.waiting === null) return null;
+    return (continuing ? CONTINUE_WAIT[live.waiting.code] : undefined) ?? live.waiting.detail;
+  });
+  const waitShort = $derived(continuing ? "Waiting to continue…" : "Waiting to send…");
+  /* Once a chip is on screen the wait line is drawn under the steps, above
+   * the indicator, where it can be seen; before, at the reply's top. */
+  const waitBelow = $derived(
+    live !== null && live.steps.some((step) => step.revealed && step.calls.length > 0),
+  );
+  const liveShown = $derived(
+    live !== null && (live.waiting !== null || live.notices.length > 0 || live.steps.some(stepVisible)),
+  );
+  /* Rows the live view is replaying (a detail read mid-turn can hold a
+   * stored step the stream replays too) are drawn once, live. Call ids are
+   * unique only within a turn, so they match the running turn's rows alone:
+   * a fresh send's turn has none here (its message is the pending bubble);
+   * one attached to is the last turn. */
+  const replaying = $derived.by((): Set<string> => {
+    const ids = new Set<string>();
+    if (live === null) return ids;
+    const callIds = new Set<string>();
+    for (const step of live.steps) {
+      for (const call of step.calls) {
+        callIds.add(call.callId);
+        if (call.result !== null) ids.add(call.result.rowId);
+      }
+    }
+    const turn = pendingUser === null ? lastTurn(messages) : null;
+    if (turn === null) return ids;
+    for (const row of messages.slice(turn.startIndex + 1)) {
+      if (row.role === "tool" && callIds.has(row.tool_call_id ?? "")) ids.add(row.id);
+      if (row.tool_calls?.some((call) => callIds.has(call.id))) ids.add(row.id);
+    }
+    return ids;
+  });
+  const visible = $derived(messages.filter((row) => !replaying.has(row.id)));
+  const items = $derived(transcriptItems(visible));
+  /* The files each stored turn changed, for the callout at the top of its
+   * reply (above its fold), by the fold's key; `last` is the turn's last
+   * row, which Undo names when it would take the turn back. */
+  type ChangedEntry = { files: TurnFile[]; fold: string; last: string };
+  const changedFiles = $derived.by((): Map<string, ChangedEntry> => {
+    const byFold = new Map<string, ChangedEntry>();
+    for (const turn of groupTranscript(visible)) {
+      const files = turnFiles(turn.steps);
+      const last = turn.rows.at(-1);
+      if (files.length === 0 || last === undefined) continue;
+      byFold.set(foldKey(turn), { files, fold: foldKey(turn), last: last.id });
+    }
+    return byFold;
+  });
+  /* The changes each stored turn proposed, for the callout at the top of
+   * its reply, by its fold's key, with the turn Apply all names. */
+  type ProposedEntry = { turnId: string; items: ReturnType<typeof turnProposals> };
+  const proposedAt = $derived.by((): Map<string, ProposedEntry> => {
+    const byFold = new Map<string, ProposedEntry>();
+    for (const turn of groupTranscript(visible)) {
+      const items = turnProposals(turn.steps);
+      const turnId = items[0]?.row.turn_id ?? turn.user?.id ?? null;
+      if (items.length > 0 && turnId !== null) byFold.set(foldKey(turn), { turnId, items });
+    }
+    return byFold;
+  });
+  /* The open proposals of the latest replies that proposed any are read,
+   * so one that can't apply is never counted as waiting (the transcript
+   * says only whether each was applied). */
+  $effect(() => {
+    if (!loaded || projectId === null || generating) return;
+    const refs = [...proposedAt.values()]
+      .slice(-PROPOSALS_CHECKED_REPLIES)
+      .flatMap((entry) => entry.items)
+      .filter((item) => !proposals.closed(item.proposal, item.row.change ?? null))
+      .slice(-PROPOSALS_CHECKED_MAX)
+      .map((item) => item.proposal);
+    if (refs.length > 0) void proposals.check(refs);
+  });
+  /* The line under each stored reply with proposals still open, by where
+   * its reply is drawn. */
+  const unappliedAt = $derived.by((): Map<string, string> => {
+    const byReply = new Map<string, string>();
+    if (projectId === null) return byReply;
+    for (const turn of groupTranscript(visible)) {
+      const items = turnProposals(turn.steps);
+      if (items.length === 0 || sweptFold === foldKey(turn)) continue;
+      const applied = items.filter((item) => proposals.appliedOf(item.proposal, item.row.change ?? null) !== null).length;
+      const open = items.filter((item) => !proposals.closed(item.proposal, item.row.change ?? null)).length;
+      const line = unappliedLine(items.length, applied, open);
+      if (line !== "") byReply.set(replyKey(turn), line);
+    }
+    return byReply;
+  });
+  /* The replies whose every proposal has been applied: their kept end no
+   * longer says the changes are kept for you to apply. */
+  const allAppliedAt = $derived.by((): Set<string> => {
+    const keys = new Set<string>();
+    for (const turn of groupTranscript(visible)) {
+      const items = turnProposals(turn.steps);
+      if (items.length > 0 && items.every((item) => proposals.appliedOf(item.proposal, item.row.change ?? null) !== null)) {
+        keys.add(replyKey(turn));
+      }
+    }
+    return keys;
+  });
+  /* The turn still running here, whose proposals wait for it to land. */
+  const runningTurn = $derived(
+    generating && generatingKind === "send" && pendingUser === null ? (lastTurn(messages)?.start.id ?? null) : null,
+  );
+  /* The running reply's files so far, for its callout. */
+  const liveFiles = $derived(
+    live === null ? [] : liveFileLines(live.steps.filter((step) => step.revealed).flatMap((step) => step.calls)),
+  );
+  /* What each stored turn did with the questions it answered, for the
+   * line under its reply: by its answer's id, or its fold's key. */
+  type Answered = { answers: MailPiece[]; carried: MailPiece[]; leftWaiting: MailPiece[] | null };
+  const answeredAt = $derived.by((): Map<string, Answered> => {
+    const byRow = new Map<string, Answered>();
+    if (projectId === null) return byRow;
+    for (const turn of groupTranscript(visible)) {
+      const start = turn.user;
+      if (start === null || (turn.final === null && turn.steps.length === 0)) continue;
+      const answers = Array.isArray(start.answers) ? start.answers : [];
+      const carried = (start.mail ?? []).filter((piece) => piece.kind === "request");
+      const leftWaiting = Array.isArray(start.left_waiting) ? start.left_waiting : null;
+      if (answers.length === 0 && carried.length === 0 && (leftWaiting?.length ?? 0) === 0) continue;
+      byRow.set(replyKey(turn), { answers, carried, leftWaiting });
+    }
+    return byRow;
+  });
+  const lastLiveIndex = $derived(live === null ? -1 : live.steps.length - 1);
+  const toolsNotice = $derived.by((): string | null => {
+    if (toolsChanged === null || toolsChanged === toolsNoticeDismissed) return null;
+    if (toolsChanged === "gained") {
+      const names = (chatTools ?? []).map((tool) => tool.function.name);
+      if (names.includes(SEND_MESSAGE)) return TOOLS_GAINED_MESSAGING_NOTICE;
+      if (names.some((name) => isWriteTool(name))) return TOOLS_GAINED_WRITES_NOTICE;
+    }
+    return TOOLS_CHANGED_NOTICE[toolsChanged] ?? null;
+  });
   const compactBlocked = $derived(
     compactDisabledReason({
       generating,
@@ -526,6 +1399,212 @@
   );
   /* Where the composer uploads to: the conversation's pinned model row. */
   const uploadTarget = $derived(loaded ? { endpoint_id: endpointId, model } : null);
+  /* A project chat saves files into its project and attaches them here. */
+  const projectAttach = $derived<ProjectAttach | null>(
+    loaded && projectId !== null ? { projectId, target: { conversation_id: id } } : null,
+  );
+  /* A project chat's @ picker: the project's chats, less this one, and
+   * whether this chat's tools can message them at all. */
+  const mentionContext = $derived<MentionContext | null>(
+    projectId === null
+      ? null
+      : { chats, failed: chatsFailed, self: id, messaging: messagingOf(chatTools), refresh: onrefreshchats },
+  );
+  /* What waits for the next message; not shown while a send runs (it took
+   * them, and the refetch at its end says what is left). */
+  const waitingShown = $derived(generating && generatingKind === "send" ? [] : waitingMail);
+  /* The questions to answer here, a dismissed one kept marked, less what
+   * this page's send in flight answers. */
+  const inboxShown = $derived.by((): MailPiece[] => {
+    const local = new Map(dismissedHere.map((piece) => [piece.id, piece]));
+    const served = inbox.map((piece) => local.get(piece.id) ?? piece);
+    const kept = dismissedHere.filter((piece) => !inbox.some((item) => item.id === piece.id));
+    const all = byArrival([...served, ...kept]);
+    return generating && generatingKind === "send" ? all.filter((piece) => !carryOut.includes(piece.id)) : all;
+  });
+  const answeringShown = $derived(
+    generating && generatingKind === "send"
+      ? answering.filter((entry) => !carryOut.includes(entry.request.id))
+      : answering,
+  );
+  /* Answering can't start now: a reply runs, or the model is down. */
+  const answerBusy = $derived(!loaded || generating || composerDisabled);
+  /* Said once under what waits, where the model could otherwise change
+   * files: of the chat, when it holds another chat's words, else when they
+   * wait to go with the next message. */
+  const relayedSoon = $derived(
+    waitingShown.length > 0 || inboxShown.some(answerable) || answersArrived(answeringShown).length > 0,
+  );
+  const relayedHint = $derived(
+    !chatWrites ? null : relayedContext ? RELAYED_CONTEXT_HINT : relayedSoon ? RELAYED_SOON_HINT : null,
+  );
+
+  /* What waits here, from a detail: messages for the next message, the
+   * questions to answer, and the ones this chat is answering. A strip for a
+   * question no longer offered goes. */
+  function applyWaiting(detail: ConversationDetail): void {
+    waitingMail = Array.isArray(detail.waiting_mail) ? detail.waiting_mail : [];
+    inbox = Array.isArray(detail.inbox) ? detail.inbox : [];
+    answering = Array.isArray(detail.answering) ? detail.answering : [];
+    autoWaiting = detail.automatic;
+    if (noteTarget !== null && !offered(noteTarget.id)) noteTarget = null;
+  }
+
+  /* The third wait line: an automatic reply for this chat waits for another
+   * to finish, in the project or elsewhere on the server, or while the
+   * server holds every one. Live from the feed (the project has replies
+   * queued and why), naming what waits here to start it: a question with
+   * nothing holding it back, else an answer to one of this chat's; the
+   * detail's word when the feed has none. */
+  const autoWait = $derived.by((): string | null => {
+    if (projectId === null || generating || autoWaiting === null) return null;
+    const project = activity.projects[projectId];
+    const cause = activity.ready
+      ? project !== undefined && project.queued > 0 && project.auto_paused === null && project.running?.chat !== id
+        ? project.cause
+        : null
+      : waitCause(autoWaiting?.cause);
+    if (cause === null) return null;
+    const next = autoWaiting?.next ?? null;
+    if (next?.from != null) {
+      return autoWaitSubject(next.from, next.kind === "answer" ? "answer" : "question", cause);
+    }
+    const paused = new Set((project?.paused ?? []).map((chain) => chain.chain));
+    const free = (piece: MailPiece) => piece.hold == null && (piece.chain_id == null || !paused.has(piece.chain_id));
+    const question = inbox.find((piece) => answerable(piece) && free(piece));
+    if (question !== undefined) return autoWaitSubject(question.from, "question", cause);
+    const answer = waitingMail.find((piece) => piece.kind === "answer" && free(piece));
+    if (answer !== undefined) return autoWaitSubject(answer.from, "answer", cause);
+    return null;
+  });
+
+  function autoWaitSubject(from: MailParty | null, what: "question" | "answer", cause: WaitCause): string {
+    return autoWaitLine(`${possessive(nameText(partyName(from, chats)))} ${what}`, cause);
+  }
+
+  /* A question the next message can still answer: waiting here, or one
+   * this chat is answering. */
+  function offered(mailId: string): boolean {
+    return (
+      inbox.some((piece) => piece.id === mailId && answerable(piece)) ||
+      answering.some((entry) => entry.request.id === mailId)
+    );
+  }
+
+  /* What a send answering `mailId` carries, for the pending bubble: the
+   * question, or what arrived for one this chat is answering. */
+  function carriedFor(mailId: string): MailPiece[] {
+    const piece = inbox.find((item) => item.id === mailId);
+    if (piece !== undefined) return [piece];
+    return answering.find((entry) => entry.request.id === mailId)?.closing ?? [];
+  }
+
+  function askerName(mailId: string): string[] {
+    const piece =
+      inbox.find((item) => item.id === mailId) ?? answering.find((entry) => entry.request.id === mailId)?.request;
+    return piece === undefined ? [] : [nameText(partyName(piece.from, chats))];
+  }
+
+  /* What Undo's sentences may name from this page: a question it knows by
+   * id, and the question a carried answer closed (a question this chat
+   * sent for one it is answering). */
+  function knownMail(): {
+    questionOf: (mailId: string) => MailPiece | undefined;
+    closingOf: (piece: MailPiece) => MailPiece | undefined;
+  } {
+    const asked = askedFor(messages);
+    return {
+      questionOf: (mailId) =>
+        answering.find((entry) => entry.request.id === mailId)?.request ??
+        inbox.find((piece) => piece.id === mailId) ??
+        [...asked.values()].find((question) => question.id === mailId),
+      closingOf: (piece) => (piece.request_id == null ? undefined : asked.get(piece.request_id)),
+    };
+  }
+
+  /* A refused send's words when what its question needs doesn't fit: whose
+   * question, and whether it carried what arrived for one being answered. */
+  function answeringFit(carry: readonly string[]): { asker: string | null; arrived: boolean | null } {
+    if (carry.length !== 1) return { asker: null, arrived: null };
+    const arrived = answering.some((entry) => entry.request.id === carry[0])
+      ? true
+      : inbox.some((piece) => piece.id === carry[0])
+        ? false
+        : null;
+    return { asker: askerName(carry[0])[0] ?? null, arrived };
+  }
+
+  /* Oldest first, as the server carries them. */
+  function byArrival(pieces: MailPiece[]): MailPiece[] {
+    const at = (piece: MailPiece) => piece.queued_at ?? piece.created_at;
+    return [...pieces].sort((a, b) => (at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : a.number - b.number));
+  }
+
+  /* Answer: a reply with nothing typed carries the question and goes back
+   * as its answer; what is in the composer stays there. */
+  function answerNow(piece: MailPiece): void {
+    if (answerBusy) return;
+    const hadFocus = focusInWaiting();
+    void sendContent("", [], [], { carry: [piece.id], keepDraft: true });
+    answeringStarted(hadFocus);
+  }
+
+  /* Send now on the "answers have arrived" line. */
+  function sendArrived(entry: AnsweringRequest): void {
+    if (answerBusy) return;
+    const hadFocus = focusInWaiting();
+    void sendContent("", [], [], { carry: [entry.request.id], keepDraft: true });
+    answeringStarted(hadFocus);
+  }
+
+  /* Send now on the waiting line: what waits, with nothing typed. */
+  function sendWaitingNow(): void {
+    if (answerBusy) return;
+    const hadFocus = focusInWaiting();
+    void sendContent("", [], [], { keepDraft: true });
+    answeringStarted(hadFocus);
+  }
+
+  /* Answer with a note…: the composer's next message answers it. */
+  function answerWithNote(target: NoteTarget): void {
+    noteTarget = target;
+    focusComposer(true);
+  }
+
+  function cancelNote(): void {
+    noteTarget = null;
+    focusComposer(true);
+  }
+
+  /* Dismiss landed: the question stays, marked, until a message lands. */
+  function questionDismissed(piece: MailPiece): void {
+    dismissedHere = [...dismissedHere.filter((item) => item.id !== piece.id), piece];
+    inbox = inbox.map((item) => (item.id === piece.id ? piece : item));
+    if (noteTarget?.id === piece.id) noteTarget = null;
+    onupdated();
+  }
+
+  /* Don't send landed: it waits no more, and the meter and Compact's plan
+   * no longer count it (the detail's figures, fetched afresh). */
+  function mailDismissed(piece: MailPiece): void {
+    waitingMail = waitingMail.filter((item) => item.id !== piece.id);
+    void refreshWaiting();
+  }
+
+  /* What waits and what it weighs, from a fresh detail; never over a
+   * generation begun or ended meanwhile (its own refetch says). */
+  async function refreshWaiting(): Promise<void> {
+    const seq = generationSeq;
+    try {
+      const detail = await api.conversations.get(id);
+      if (disposed || generating || seq !== generationSeq) return;
+      applyWaiting(detail);
+      context = detail.context ?? null;
+      compactPlan = detail.compact ?? null;
+    } catch {
+      /* the figures stay as they were until the next refetch */
+    }
+  }
 
   /* Server-synced draft + composer prefs, one debounced ~1s PUT (M1.5: the
    * toggles ride the same request) so keystrokes never map 1:1 to requests.
@@ -537,16 +1616,18 @@
     const value = draft;
     const prefsObj = togglesToPrefs(toggles, reasoningLevel);
     const prefs = JSON.stringify(prefsObj);
-    if (!loaded || generating) return;
+    if (!loaded || (generating && automaticHold === null)) return;
     if (value === lastSavedDraft && prefs === lastSavedPrefs) return;
     const timer = setTimeout(() => {
       if (value === lastSavedDraft && prefs === lastSavedPrefs) return; // a flush beat the timer
-      void saveDraft(id, value, { prefs: prefsObj })
+      const epoch = draftEpoch;
+      void putDraft(value, prefsObj, false, lastSavedDraft)
         .then(() => {
+          if (epoch !== draftEpoch) return;
           lastSavedDraft = value;
           lastSavedPrefs = prefs;
         })
-        .catch(() => {});
+        .catch((cause) => keepUnsent(cause, value));
     }, 1000);
     return () => clearTimeout(timer);
   });
@@ -555,40 +1636,127 @@
    * runs on every keystroke and would defeat the debounce; only unmount and
    * tab-hide call this. lastSaved* update optimistically so a racing
    * debounce timer does not duplicate the PUT; the fetch itself survives
-   * unmount. */
-  function flushDraft(keepalive = false): void {
-    if (!loaded || generating) return;
+   * unmount. True when there was nothing to save: an unchanged draft is
+   * never PUT, so it cannot overwrite one saved from another device. */
+  function flushDraft(keepalive = false): boolean {
+    if (!loaded || (generating && automaticHold === null && sendId !== null)) return false;
     const value = draft;
     const prefsObj = togglesToPrefs(toggles, reasoningLevel);
     const prefs = JSON.stringify(prefsObj);
-    if (value === lastSavedDraft && prefs === lastSavedPrefs) return;
+    if (value === lastSavedDraft && prefs === lastSavedPrefs) return true;
+    const before = lastSavedDraft;
     lastSavedDraft = value;
     lastSavedPrefs = prefs;
-    void saveDraft(id, value, { keepalive, prefs: prefsObj }).catch(() => {});
+    void putDraft(value, prefsObj, keepalive, before).catch((cause) => keepUnsent(cause, value));
+    return false;
+  }
+
+  function putDraft(value: string, prefs: ComposerPrefs, keepalive: boolean, before: string): Promise<void> {
+    const request = saveDraft(id, value, { keepalive, prefs });
+    const entry = { value, before, landed: request.then(() => true, () => false) };
+    draftPut = entry;
+    void entry.landed.then(() => {
+      if (draftPut === entry) draftPut = null;
+    });
+    return request;
+  }
+
+  /* What the server holds of this page's draft once a PUT on its way has
+   * settled; waited for at most DRAFT_PUT_WAIT_MS, so a stalled one never
+   * holds Send. Past that, LATE: the send names the last save that landed. */
+  async function draftSeenBy(put: NonNullable<typeof draftPut>): Promise<string | typeof LATE> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<typeof LATE>((resolve) => {
+      timer = setTimeout(() => resolve(LATE), DRAFT_PUT_WAIT_MS);
+    });
+    const landed = await Promise.race([put.landed, late]);
+    clearTimeout(timer);
+    if (landed === LATE) return LATE;
+    return landed ? put.value : put.before;
+  }
+
+  /* A PUT the send didn't wait for may land on either side of it, and the
+   * server then holds its text, which the send's clear didn't match: once it
+   * lands it counts as saved, so the composer is saved over it when the
+   * reply ends, and a rollback's merge is not taken verbatim. */
+  function lateDraftPut(put: NonNullable<typeof draftPut>): void {
+    const epoch = draftEpoch;
+    void put.landed.then((ok) => {
+      if (ok && epoch === draftEpoch) lastSavedDraft = put.value;
+    });
+  }
+
+  /* Project Mode turned off under a project chat: the server refuses the
+   * draft too, and the page is about to become the off page. The text is
+   * kept in this browser (uid-scoped) with the names of the files it had
+   * attached (the chips themselves are not kept), and put back when the
+   * chat opens again. */
+  function unsentKey(): string {
+    return `bungalow.unsent.${id}`;
+  }
+
+  function keepUnsent(cause: unknown, value: string): void {
+    if (!isProjectModeOff(cause)) return;
+    const files = attachments.map((attachment) => baseName(attachment.filename));
+    if (value.trim() === "" && files.length === 0) return;
+    void writeScopedItem(unsentKey(), JSON.stringify({ text: value, files }));
+  }
+
+  /* `{text, files}`, or the plain text an older page kept. */
+  function parseUnsent(stored: string): { text: string; files: string[] } {
+    try {
+      const parsed = JSON.parse(stored) as { text?: unknown; files?: unknown };
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        typeof parsed.text === "string" &&
+        Array.isArray(parsed.files)
+      ) {
+        return { text: parsed.text, files: parsed.files.filter((name): name is string => typeof name === "string") };
+      }
+    } catch {
+      /* the plain form */
+    }
+    return { text: stored, files: [] };
   }
 
   /* Tab close / phone lock don't unmount the component; keepalive lets the
    * flush outlive the page. */
   function onHidden(): void {
     if (document.visibilityState === "hidden") flushDraft(true);
+    else if (loaded) reportSeen();
   }
 
+  /* The composer's Send; with a strip up, the message answers its question. */
   function send() {
-    void sendContent(draft, attachments, carriedStubs);
+    void sendContent(draft, attachments, carriedStubs, noteTarget === null ? {} : { note: noteTarget });
   }
 
   /* `attached`: the composer's uploads riding this send; `stubIds`: ids
    * without metadata — the new-chat composer's uploads on the first send,
    * `carriedStubs` after a rollback. Empty content is allowed only with
-   * something attached — the server enforces the same rule. */
+   * something attached, messages from other chats waiting to go with it, or
+   * a question it answers — the server enforces the same rule. `carry`:
+   * the questions it answers; `note`: the strip it was sent under (the send
+   * answers that question, and a send taken back puts the strip back while
+   * the question still waits); `keepDraft`: Answer and Send now leave what
+   * is typed in the composer. */
   async function sendContent(
     content: string,
     attached: UploadResult[] = [],
     stubIds: string[] = [],
+    options: { carry?: string[]; note?: NoteTarget; keepDraft?: boolean } = {},
   ) {
     content = content.trim();
+    const note = options.note ?? null;
+    const carry = note !== null ? [note.id] : (options.carry ?? []);
     const attachmentIds = [...attached.map((item) => item.id), ...stubIds];
-    if ((content === "" && attachmentIds.length === 0) || generating) return;
+    if (
+      (content === "" && attachmentIds.length === 0 && waitingMail.length === 0 && carry.length === 0) ||
+      generating
+    ) {
+      return;
+    }
     /* Snapshot the bound composer state: what THIS send used, whatever the
      * composer does afterwards. `stream` is presentation-only since M1.5 but
      * still travels in the body — it is the snapshot on the message rows.
@@ -599,28 +1767,50 @@
       stream: toggles.stream,
     };
     lastSendSnapshot = snapshot;
-    draft = "";
+    const savedBefore = lastSavedDraft;
+    const putBefore = draftPut;
+    draftPut = null;
+    draftEpoch += 1;
+    if (!options.keepDraft) draft = "";
     /* The send clears the server-side draft itself; without this the unmount
      * flush would PUT a stale "" that can race — and wipe — the rollback's
-     * draft write-back. */
+     * draft write-back. A draft kept in the composer is saved again once
+     * the reply ends. */
     lastSavedDraft = "";
     const sent = [...attached];
     attachments = attachments.filter((item) => !sent.some((s) => s.id === item.id));
     pendingShown = sent;
     pendingStubs = [...stubIds];
+    const carried = carry.flatMap((mailId) => carriedFor(mailId));
+    pendingMail = byArrival([...carried, ...waitingMail]);
+    ridingMail = [...waitingMail];
+    carryNames = carry.flatMap((mailId) => askerName(mailId));
+    carryOut = carry;
+    /* A send from under the strip answers its question; Answer and Send now
+     * leave a strip for another question (and the text under it) alone. */
+    if (note !== null || (noteTarget !== null && carry.includes(noteTarget.id))) noteTarget = null;
+    sendLanded = false;
     carriedStubs = carriedStubs.filter((stubId) => !stubIds.includes(stubId));
     sendError = null;
     cancelNotice = null;
+    earlierNotice = null;
     overflowNotice = null;
     compactNotice = null;
     pendingUser = content;
-    liveReasoningOpen = false; // a new reply's strip starts collapsed
+    liveReasoningOpen = []; // a new reply's strips start collapsed
     generatingSince = serverNow();
     generatingKind = "send";
     generating = true;
+    sendId = newSendId();
+    let draftSeen = savedBefore;
+    if (putBefore !== null) {
+      const waited = await draftSeenBy(putBefore);
+      if (waited === LATE) lateDraftPut(putBefore);
+      draftSeen = waited === LATE ? putBefore.before : waited;
+    }
     try {
       if (snapshot.stream) {
-        live = freshLive();
+        live = freshLive(true);
         let outcome: Outcome;
         try {
           const controller = new AbortController();
@@ -633,6 +1823,9 @@
                 reasoning_level: snapshot.reasoning_level,
                 stream: true,
                 attachment_ids: attachmentIds,
+                carry,
+                ...(sendId !== null ? { send_id: sendId } : {}),
+                draft_seen: draftSeen,
               },
               controller.signal,
             ),
@@ -650,23 +1843,74 @@
          * partial. */
         if (outcome === "closed") await watchLive(content);
       } else {
-        await sendBuffered(content, attachmentIds, snapshot);
+        await sendBuffered(content, attachmentIds, snapshot, carry, draftSeen);
       }
     } catch (cause) {
       /* Pre-stream and buffered-send failures: nothing (or nothing lasting)
        * persisted server-side; the draft returns to the composer (in front of
        * anything typed meanwhile). */
+      if (tooEarlyShown()) cancelNotice = null;
+      const hadFocus = removalHadFocus || liveHasFocus();
+      removalHadFocus = false;
       pendingUser = null;
       live = null;
-      draft = draft.trim() === "" ? content : `${content}\n${draft}`;
-      if (cause instanceof ApiError && cause.status === 404 && attachmentIds.length > 0) {
+      /* A buffered refusal whose rollback couldn't take the reply's file
+       * changes back: the message is still stored, attachments and all. */
+      const pending = filesPendingOf(cause);
+      if (!pending && content !== "") draft = draft.trim() === "" ? content : `${content}\n${draft}`;
+      /* The pre-flight took back an earlier unfinished reply before this
+       * refusal: said on its own, with the chips its deleted files took. */
+      const earlier = earlierOf(cause);
+      const earlierChips = earlier === null ? [] : showEarlier(earlier);
+      const dropped = [...droppedOf(cause), ...dropRevertedChips(filesOf(cause))];
+      noteFiles(filesOf(cause));
+      if (pending) {
+        dropPendingAttachments();
+      } else if (
+        cause instanceof ApiError &&
+        cause.status === 404 &&
+        attachmentIds.length > 0 &&
+        !earlierChips.some((chip) => attachmentIds.includes(chip.id))
+      ) {
         /* The server no longer has an upload this send named (janitor-
          * expired, or a concurrent send claimed it): restoring the chip
          * would loop the user into resending a dead id. The text still
-         * returns above; the notice carries the server's detail. */
+         * returns above; the notice carries the server's detail. When the
+         * dead chip is one the earlier reply's revert deleted, only it goes. */
         dropPendingAttachments();
       } else {
-        restoreAttachments();
+        restoreAttachments(dropped);
+      }
+      focusComposer(hadFocus);
+      if (isProjectModeOff(cause)) {
+        /* The page is turning into the off page: the message is kept in
+         * this browser, as the draft would be. */
+        keepUnsent(cause, draft);
+        if (disposed) return;
+      }
+      if (earlier !== null) await resyncMessages();
+      if (isMailUnavailable(cause)) {
+        /* The notes it was to carry went meanwhile, and it had nothing
+         * else: nothing was written. What waits now is refetched. */
+        cancelNotice = MAIL_UNAVAILABLE_NOTICE;
+        await resyncMessages();
+        return;
+      }
+      if (isRequestUnavailable(cause)) {
+        /* The question it answered no longer waited: nothing was written. */
+        cancelNotice = REQUEST_UNAVAILABLE_NOTICE;
+        await resyncMessages();
+        return;
+      }
+      const busy = automaticBusyOf(cause);
+      if (busy !== null) {
+        /* An automatic reply began here first: nothing was sent and the
+         * message is back. Said, never a silent watch: the reply is followed
+         * with its Stop, and Send waits greyed until it ends. */
+        holdFromRefusal(busy);
+        cancelNotice = busyRefusal(automaticHold?.for ?? null, chats, "send", content !== "" || attachmentIds.length > 0);
+        await followRunning("fetch");
+        return;
       }
       if (
         cause instanceof ApiError &&
@@ -679,24 +1923,40 @@
       ) {
         /* 409 that is not the availability shape = a generation is already in
          * flight (raced from another device): attach to it instead of erroring. */
-        await watchLive(null, generatingKind === "compaction" ? true : toggles.stream);
+        await followRunning();
         return;
       }
-      if (cancelling) {
-        /* A cancel raced the settlement into an unshaped failure; the server
-         * rolled back to draft either way — report a cancel, not an error. */
-        cancelNotice = cancelledNotice();
+      if (stopLanded && !(cause instanceof ApiError)) {
+        /* A landed stop raced the settlement into a dropped connection; the
+         * server rolled back to draft either way — report a stop, not an
+         * error. A shaped refusal (overflow, unavailable) is still reported
+         * as itself: it may have queued behind the confirm, and a landed stop
+         * never arrives as an HTTP error. */
+        cancelNotice = cancelledNotice(generatingKind, content !== "" || attachmentIds.length > 0);
         return;
       }
-      if (isContextOverflow(cause) || isImagesOverBudget(cause)) {
+      const end = turnEndOf(cause);
+      if (end !== null && isTurnEnd(end.error)) {
+        await showTurnEnd(end, dropped);
+        return;
+      }
+      if (isContextOverflow(cause) || isImagesOverBudget(cause) || mailDoesNotFitOf(cause) !== null) {
         /* The fit check (or, M8.10, the send budget) refused before
          * anything persisted: the numbers as a notice with the Compact
          * action instead of a raw error. It says nothing about
-         * availability, so no probe. */
-        overflowNotice = describeSendError(cause);
+         * availability, so no probe. A send of waiting notes alone whose
+         * first note doesn't fit is refused the same way. */
+        const waiting = mailDoesNotFitOf(cause);
+        overflowNotice = withDropped(
+          waiting !== null && mailDoesNotFitAnswering(cause)
+            ? mailDoesNotFit(waiting, answeringFit(carry))
+            : describeSendError(cause),
+          dropped,
+        );
         return;
       }
-      sendError = describeSendError(cause);
+      sendError = withDropped(noticeOf(withFileParts(describeSendError(cause), filesOf(cause), pending)), dropped);
+      if (pending) await resyncMessages();
       if (isReasoningLevelRejection(cause)) {
         /* An admin reclassified the model while this conversation was open,
          * so the level the composer was showing no longer exists on the row
@@ -719,8 +1979,22 @@
         void check();
       }
     } finally {
-      generating = false;
-      cancelling = false;
+      generationEnded();
+      carryOut = [];
+      carryNames = [];
+      ridingMail = [];
+      if (sendLanded) {
+        dismissedHere = [];
+      } else if (note !== null && noteTarget === null && offered(note.id)) {
+        /* Taken back, and the question still waits: the strip comes back
+         * over the text it returned. */
+        noteTarget = note;
+      }
+      if (refetchWaiting) {
+        refetchWaiting = false;
+        void refreshWaiting();
+      }
+      followLater();
     }
   }
 
@@ -736,6 +2010,8 @@
     content: string,
     attachmentIds: string[],
     snapshot: SendSnapshot,
+    carry: string[] = [],
+    draftSeen = "",
   ): Promise<void> {
     let streamOutcome: Outcome | null = null;
     let followerSawEvent = false;
@@ -752,7 +2028,7 @@
     const follower = (async () => {
       for (let attempt = 0; !disposed && !stopFollower; attempt++) {
         try {
-          live = freshLive(); // reattach replays from the start — reset, don't double
+          live = freshLive(false); // reattach replays from the start — reset, don't double
           const controller = new AbortController();
           activeAbort = controller;
           const outcome = await consume(reattachStream(id, controller.signal), content, false);
@@ -779,6 +2055,9 @@
         reasoning_level: snapshot.reasoning_level,
         stream: false,
         attachment_ids: attachmentIds,
+        carry,
+        ...(sendId !== null ? { send_id: sendId } : {}),
+        draft_seen: draftSeen,
       });
     } catch (cause) {
       failure = cause;
@@ -789,8 +2068,9 @@
     wake();
     activeAbort?.abort();
     await follower;
-    if (disposed) return;
+    if (disposed && !isProjectModeOff(failure)) return;
     if (streamOutcome !== null) return; // the follower already settled the UI
+    const landing = landingState();
     live = null;
     if (failure !== null) {
       if (!(failure instanceof ApiError) && followerSawEvent) {
@@ -800,46 +2080,222 @@
         await watchLive(content, false);
         return;
       }
+      removalHadFocus = landing.focusInLive;
       throw failure;
     }
     const settled = result as SendResult | SendCancelled;
     if (isSendCancelled(settled)) {
       /* The buffered twin of the cancelled event. */
-      await applyCancelled(settled.draft, content);
+      await applyCancelled(settled.draft, content, settled, landing.focusInLive);
       return;
     }
-    messages.push(settled.user_message, settled.assistant_message);
-    if (settled.assistant_message.finish_reason !== null) {
-      finishReasons[settled.assistant_message.id] = settled.assistant_message.finish_reason;
+    if (stopRequested || stopRefused) cancelNotice = FINISHED_BEFORE_STOP_NOTICE;
+    /* The whole turn: the message, its tool steps' rows, the answer (none
+     * for a reply kept at its file change limit: it ends on its steps). */
+    const answer = settled.assistant_message ?? null;
+    messages.push(settled.user_message, ...(settled.step_messages ?? []), ...(answer === null ? [] : [answer]));
+    sendLanded = true;
+    if (pendingMail.length > 0 || carry.length > 0) {
+      /* What it carried waits no more; the refetch after says what does. */
+      const gone = new Set(pendingMail.map((piece) => piece.id));
+      waitingMail = waitingMail.filter((piece) => !gone.has(piece.id));
+      inbox = inbox.filter((piece) => !carry.includes(piece.id));
+      answering = answering.filter((entry) => !carry.includes(entry.request.id));
+      refetchWaiting = true;
     }
-    const lasting = settled.notices.filter(
-      (notice) => notice.code !== "queued" && notice.code !== "model_pending",
-    );
-    if (lasting.length > 0) {
-      turnNotices[settled.assistant_message.id] = lasting.map((notice) => notice.detail);
-    }
+    landFold(messages, landing, settled.turn_id);
+    if (answer !== null && answer.finish_reason !== null) finishReasons[answer.id] = answer.finish_reason;
+    const earlier = earlierIn(settled.notices);
+    if (earlier !== null) showEarlier(earlier);
+    if (earlierTextBack) void resyncMessages();
+    const lasting = turnNoticeTexts(settled.notices);
+    const turn = lasting.length > 0 ? landedTurn(messages, settled.turn_id) : undefined;
+    if (turn !== undefined) turnNotices[replyKey(turn)] = lasting;
     pendingUser = null;
     dropPendingAttachments();
     /* A completed send is proof of availability. */
     if (composerDisabled) availability = { available: true, reason: null };
+    reportSeen();
     onupdated();
   }
 
-  /* POST …/cancel: abort the in-flight generation (M1.5 — Cancel reverses the
-   * M1 no-Stop decision). Success here is only the REQUEST landing; the
-   * settlement is the distinct `cancelled` terminal event (or the buffered
-   * response's cancelled shape) — until then the button stays "Cancelling…". */
+  /* Stop, after a native confirm: POST …/cancel aborts the in-flight
+   * generation. Success here is only the REQUEST landing; the settlement is
+   * the distinct `cancelled` terminal event (or the buffered response's
+   * cancelled shape) — until then the button stays "Stopping…". confirm()
+   * blocks the page while the stream keeps arriving, so a terminal queued
+   * meanwhile is handled before this request's answer: whichever terminal
+   * lands reads `stopRequested` and words the outcome. */
   async function cancel() {
-    if (!generating || cancelling) return;
+    if (!generating || cancelling || terminalSeen) return;
+    if (!confirm(stopConfirmText())) return;
+    if (!generating || terminalSeen) return;
+    stopRequested = true;
     cancelling = true;
+    /* Let what queued behind the dialog run first: an outcome that already
+     * reached this page is worded without a POST that would otherwise cancel
+     * whatever generation holds the conversation now. */
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    /* stopRequested cleared meanwhile: an attach to another device's
+     * generation voided this Stop, and a POST would reach that one. */
+    if (terminalSeen || !generating || !stopRequested) return;
+    const seq = generationSeq;
+    const named = generationId;
     try {
-      await api.conversations.cancel(id);
-    } catch {
-      /* 409 nothing_to_cancel (already finished, persistence begun, or not
-       * yet registered) or a network failure: re-arm the button — if the
-       * generation really ended, it disappears with the indicator anyway. */
+      /* While its generation's id is unknown, this page's own send is named
+       * by its send id, so the Stop never reaches another device's. */
+      await api.conversations.cancel(id, named, named === null ? sendId : null);
+      if (seq === generationSeq) stopLanded = true;
+    } catch (cause) {
+      if (seq !== generationSeq || terminalSeen || !generating) return;
+      /* A 409 once the generation is known to be registered (persistence
+       * begun, a failure's rollback, another device's stop) means a terminal
+       * is on its way and words the outcome: the button stays "Stopping…".
+       * The server answers a stop during the pre-flight with 200, so a 409
+       * before registration means the stop overtook the request itself (a
+       * slow upload, or simply a separate connection arriving first). */
+      const refusal =
+        cause instanceof ApiError && cause.status === 409 && typeof cause.detail === "object" && cause.detail !== null
+          ? (cause.detail as { error?: string })
+          : null;
+      const code = refusal?.error;
+      const refused = code === "nothing_to_cancel";
+      /* `stale` for a named generation: it already ended (another began),
+       * and its terminal is on its way, as for a refusal after
+       * registration; so, too, for one naming the automatic reply that
+       * holds the chat. Only a bare one answering a Stop that named no
+       * generation means more than one send of the person's was starting
+       * here, so nothing was stopped. */
+      const ambiguous =
+        refusal !== null && code === "stale" && named === null && !("generation_id" in refusal || "for" in refusal);
+      if ((refused && registered) || (code === "stale" && !ambiguous)) return;
+      stopRequested = false;
       cancelling = false;
+      if (ambiguous) {
+        cancelNotice = STOP_AMBIGUOUS_NOTICE;
+      } else if (refused) {
+        stopRefused = true;
+        cancelNotice =
+          generatingKind === "compaction" ? COMPACTION_STOP_TOO_EARLY_NOTICE : STOP_TOO_EARLY_NOTICE;
+      } else {
+        /* Lost in transit, or a proxy or server failure: it may have acted. */
+        stopUncertain = true;
+        cancelNotice =
+          generatingKind === "compaction" ? COMPACTION_STOP_UNREACHED_NOTICE : STOP_UNREACHED_NOTICE;
+      }
     }
+  }
+
+  function tooEarlyShown(): boolean {
+    return cancelNotice === STOP_TOO_EARLY_NOTICE || cancelNotice === COMPACTION_STOP_TOO_EARLY_NOTICE;
+  }
+
+  /* From the live events only, never a fetch: nothing may wait before the
+   * dialog, or a second press would start a second Stop. The notes it sent
+   * are its send_message calls that stored one. The ones it carried: for
+   * this page's send, those waiting as it went less those the server said
+   * didn't fit (uncounted: another device may have changed what waited);
+   * otherwise those the last starting row holds while they are still being
+   * read (a landed turn's are read). The questions it was answering wait
+   * here again: for this page's send, the ones it was sent for; otherwise
+   * the questions that row carries. A send of waiting notes alone gave the
+   * composer nothing, so nothing goes back to it. */
+  function stopConfirmText(): string {
+    if (generatingKind === "compaction") return "Stop compacting? Nothing will be changed.";
+    const calls = live?.steps.flatMap((step) => step.calls) ?? [];
+    /* Stop gives up on the question: its asker is told at once. */
+    if (automaticHold !== null) return automaticStopQuestion(autoParties(), liveFileCounts(calls.map((call) => call.change)));
+    const sent = calls.filter((call) => call.name === SEND_MESSAGE && sentMessage(call));
+    const sentNoun = mailNoun(sent.map((call) => ({ kind: call.result?.sent?.kind ?? "note" })));
+    const own = pendingUser !== null;
+    const start = own ? undefined : lastTurn(messages)?.start;
+    const delivered = (start?.mail ?? []).filter((piece) => piece.state === "delivered");
+    /* A reminder is withdrawn, never put back; an answer that closed a
+     * question this chat is answering waits with that question. */
+    const asked = own ? new Map<string, MailPiece>() : askedFor(messages);
+    const closing: ClosingPiece[] = [];
+    const others: MailPiece[] = [];
+    for (const piece of delivered) {
+      if (piece.kind === "request" || (piece.kind === "notice" && piece.reason === "reminder")) continue;
+      const question = piece.request_id == null ? undefined : asked.get(piece.request_id);
+      if (question !== undefined) closing.push({ piece, question });
+      else others.push(piece);
+    }
+    const riding = own ? ridingMail : others;
+    const carried = own ? Math.max(0, riding.length - (live?.mailLeft ?? 0)) : riding.length;
+    const questions = own
+      ? carryNames
+      : delivered.filter((piece) => piece.kind === "request").map((piece) => nameText(partyName(piece.from, chats)));
+    const returns = own ? sendReturns() : start === undefined || start.content !== "" || start.attachments.length > 0;
+    return [
+      stopQuestion(liveFileCounts(calls.map((call) => call.change)), returns),
+      stopQuestionSentence(questions),
+      stopMailSentences(sent.length, carried, !own, riding, sentNoun),
+      closingSentences(closing, chats),
+    ]
+      .filter((part) => part !== "")
+      .join(" ");
+  }
+
+  /* A live call stored a message: its result's `sent`, or (an older server)
+   * any send that succeeded. */
+  function sentMessage(call: LiveCall): boolean {
+    const result = call.result;
+    if (result === null || !result.ok || result.deferred) return false;
+    return result.sent === undefined || result.sent !== null;
+  }
+
+  /* This page's send gives the composer something back on a rollback:
+   * text or attachments (not waiting notes alone). */
+  function sendReturns(): boolean {
+    return pendingUser === null || pendingUser !== "" || pendingShown.length > 0 || pendingStubs.length > 0;
+  }
+
+  /* This chat as other chats name it: the project list's current title,
+   * else the detail's. */
+  function selfName(): string {
+    const listed = chats?.find((chat) => chat.id === id);
+    const title = listed?.title ?? chatTitle;
+    if (title === null || title.trim() === "") return "This chat";
+    return nameText(partyName({ id, number: listed?.project_number ?? chatNumber, title }, chats));
+  }
+
+  /* The running automatic turn's starting row, once this page holds it:
+   * the last turn's, when it is automatic and was written after the
+   * running generation began (it is written after the feed says the turn
+   * started) — an earlier automatic answer's row never speaks for it. */
+  function runningStart(): Message | null {
+    const start = lastTurn(messages)?.start;
+    if (start == null || start.origin !== "auto" || generatingSince === null) return null;
+    const written = parseTimestamp(start.created_at).getTime();
+    return !Number.isNaN(written) && written >= generatingSince ? start : null;
+  }
+
+  /* Whom the automatic reply holding the chat works for, from its
+   * starting row (held before any dialog, never fetched): the chats whose
+   * questions it answers — a closing piece counts for the question it
+   * closes — and those whose answers it reads; else the holder's word. */
+  function autoParties(): AutoParties {
+    const mail = runningStart()?.mail ?? [];
+    const asked = askedFor(messages);
+    const askers: string[] = [];
+    const readFrom: string[] = [];
+    for (const piece of mail) {
+      if (piece.kind === "request") {
+        askers.push(nameText(partyName(piece.from, chats)));
+        continue;
+      }
+      const question = piece.request_id == null ? undefined : asked.get(piece.request_id);
+      if (question !== undefined) askers.push(nameText(partyName(question.from, chats)));
+      if (piece.kind === "answer") readFrom.push(nameText(partyName(piece.from, chats)));
+    }
+    const target = automaticHold?.for ?? null;
+    if (askers.length === 0 && readFrom.length === 0 && target !== null && (target.title !== null || target.number !== null)) {
+      const name = nameText(partyName(target, chats));
+      if (target.kind === "continuing") readFrom.push(name);
+      else askers.push(name);
+    }
+    return { self: selfName(), askers: [...new Set(askers)], readFrom: [...new Set(readFrom)] };
   }
 
   /* POST …/compact: the request returns as soon as the server has
@@ -860,20 +2316,46 @@
     if (generating || compactBlocked !== null) return;
     sendError = null;
     cancelNotice = null;
+    earlierNotice = null;
     overflowNotice = null;
     compactNotice = null;
     generatingSince = serverNow();
     generatingKind = "compaction";
     generating = true;
+    sendId = newSendId();
     try {
       try {
-        await api.conversations.compact(id);
+        const started = await api.conversations.compact(id, sendId);
+        if ("cancelled" in started) {
+          cancelNotice = cancelledNotice("compaction");
+          const earlier = earlierIn(started.notices);
+          if (earlier !== null) {
+            showEarlier(earlier);
+            await resyncMessages();
+          }
+          return;
+        }
+        registered = true;
       } catch (cause) {
+        if (tooEarlyShown()) cancelNotice = null;
+        const earlier = earlierOf(cause);
+        if (earlier !== null) {
+          /* Its pre-flight took back an earlier unfinished reply first. */
+          showEarlier(earlier);
+          await resyncMessages();
+        }
         if (cause instanceof ApiError && cause.status === 409) {
           const detail = cause.detail as { error?: string } | null;
+          const busy = automaticBusyOf(cause);
+          if (busy !== null) {
+            holdFromRefusal(busy);
+            generatingKind = "send";
+            cancelNotice = busyRefusal(automaticHold?.for ?? null, chats, "compact");
+            await followRunning("fetch");
+            return;
+          }
           if (typeof detail === "object" && detail !== null && detail.error === "already_generating") {
-            await anchorToInFlight();
-            await watchLive(null, generatingKind === "compaction" ? true : toggles.stream);
+            await followRunning("fetch");
             return;
           }
           const reason = unavailableReasonFromSendError(cause);
@@ -892,6 +2374,10 @@
             `${formatTokenCount(cause.detail.room)}.`;
           return;
         }
+        if (isBusy(cause)) {
+          sendError = EARLIER_REPLY_BUSY;
+          return;
+        }
         if (cause instanceof ApiError && cause.status === 422) {
           /* The cutoff rule found nothing (a race with another device's
            * compaction, or a mirror that disagreed): quiet, and resync. */
@@ -907,8 +2393,8 @@
       }
       await watchLive(null);
     } finally {
-      generating = false;
-      cancelling = false;
+      generationEnded();
+      followLater();
     }
   }
 
@@ -918,20 +2404,206 @@
     try {
       const detail = await api.conversations.get(id);
       applyDetail(detail);
-      if (detail.generating_since !== undefined) {
-        const anchor = parseTimestamp(detail.generating_since).getTime();
-        if (!Number.isNaN(anchor)) generatingSince = anchor;
-      }
+      anchorSince(detail);
     } catch {
       /* follow it anyway; the refetch on its terminal settles the state */
     }
+  }
+
+  /* The elapsed timer anchors to the server's generating_since, not the
+   * moment this page attached. */
+  function anchorSince(detail: ConversationDetail): void {
+    const anchor =
+      detail.generating_since === undefined ? NaN : parseTimestamp(detail.generating_since).getTime();
+    if (!Number.isNaN(anchor)) generatingSince = anchor;
+  }
+
+  /* A send or Compact was refused because an automatic reply holds the
+   * chat: whom it answers and its id, from the refusal, else the feed. */
+  function holdFromRefusal(busy: AutomaticBusy): void {
+    const entry = activity.chats[id];
+    automaticHold = { for: busy.for ?? (entry?.busy === "auto" ? entry.for : null) };
+    generationId = busy.generation_id ?? entry?.generation_id ?? null;
+  }
+
+  /* A generation's end, whoever started it: its flags go. */
+  function generationEnded(): void {
+    generating = false;
+    cancelling = false;
+    stopRequested = false;
+    terminalSeen = false;
+    stopLanded = false;
+    stopUncertain = false;
+    registered = false;
+    stopRefused = false;
+    automaticHold = null;
+    generationId = null;
+    sendId = null;
+    startRowAsked = false;
+    generationSeq += 1;
+  }
+
+  /* A followed automatic turn writes its starting row once it passes the
+   * send gate, after the feed said it started: at its first output the
+   * rows are read again, so its bubble shows and Stop's words come from
+   * that row. Only the rows: the rest is its terminal's to settle. */
+  async function readStartRow(): Promise<void> {
+    const seq = generationSeq;
+    let detail: ConversationDetail;
+    try {
+      detail = await api.conversations.get(id);
+    } catch {
+      return;
+    }
+    if (disposed || seq !== generationSeq || !generating || terminalSeen || !detail.generating) return;
+    messages = detail.messages;
+  }
+
+  /* Attach to a generation this page did not start — another device's
+   * send or Compact, or an automatic reply — and follow it to its end with
+   * the chat's own Streaming preference (a compaction always streams). The
+   * indicator and timer describe it: from a detail already read, one read
+   * now ("fetch"), or as they are. A Stop pressed for this page's own
+   * request, which never started, is void; a start the feed reported
+   * before now is this one. */
+  async function followRunning(from: ConversationDetail | "fetch" | null = null): Promise<void> {
+    sendId = null;
+    startedMeanwhile = false;
+    stopRequested = false;
+    stopRefused = false;
+    cancelling = false;
+    registered = true;
+    if (from === "fetch") await anchorToInFlight();
+    else if (from !== null) anchorSince(from);
+    await watchLive(null, generatingKind === "compaction" ? true : toggles.stream);
+  }
+
+  /* The page was idle (just opened, or the feed said a reply started
+   * here): the generation holds the page until it ends. Whom an automatic
+   * reply is for, and its id, come from the detail, else from the feed. */
+  async function followIdle(detail: ConversationDetail): Promise<void> {
+    const entry = activity.chats[id];
+    if (automaticHold === null && entry?.busy === "auto") automaticHold = { for: entry.for };
+    if (generationId === null && entry?.busy != null) generationId = entry.generation_id ?? null;
+    generatingSince = serverNow();
+    generating = true;
+    try {
+      await followRunning(detail);
+    } finally {
+      generationEnded();
+      followLater();
+    }
+  }
+
+  /* The feed: a reply started in this chat (from another device, or an
+   * automatic one); messages arrived here; a new snapshot. */
+  function onFeed(event: FeedEvent): void {
+    if (disposed) return;
+    if (event.type === "turn_started" && event.chat === id) {
+      if (!loaded || undoBusy || followingFeed) {
+        startedMeanwhile = true;
+      } else if (generating) {
+        /* One generation at a time: a start while this page's reply runs
+         * is its own only when it echoes this page's send id (Stop names it
+         * from then on); any other start is the next one, followed after. */
+        if (sendId !== null && event.send_id === sendId && generationId === null) {
+          generationId = event.generation_id;
+        } else if (event.generation_id !== generationId) {
+          startedMeanwhile = true;
+        }
+      } else {
+        void followFromFeed();
+      }
+    } else if (event.type === "chat" && event.chat === id) {
+      /* The server counts it unseen (something arrived): it is being seen. */
+      if (event.unread) reportSeen();
+      const counts = `${event.waiting_requests}/${event.waiting_answers}`;
+      if (counts !== feedWaiting) {
+        feedWaiting = counts;
+        if (loaded && !generating) void refreshWaiting();
+      }
+    } else if (event.type === "files" && projectId !== null && event.project === projectId) {
+      filesStale = true;
+      resyncFilesSoon();
+    } else if (event.type === "snapshot") {
+      /* Deltas may have been missed while the feed was away. */
+      if (activity.chats[id]?.busy != null) {
+        if (loaded && !generating && !undoBusy) void followFromFeed();
+        else startedMeanwhile = true;
+      }
+    }
+  }
+
+  /* Whatever kept the page from following a reply that started here is
+   * over. */
+  function followLater(): void {
+    if (disposed || generating || undoBusy || !loaded) return;
+    resyncFilesSoon();
+    if (!startedMeanwhile) return;
+    startedMeanwhile = false;
+    void followFromFeed();
+  }
+
+  /* Files changed: the rows again, once a burst of changes is over and
+   * the page is free (else followLater asks again). */
+  function resyncFilesSoon(): void {
+    if (!filesStale || disposed || filesTimer !== null) return;
+    filesTimer = setTimeout(() => {
+      filesTimer = null;
+      if (disposed || !loaded || generating || undoBusy || followingFeed) return;
+      filesStale = false;
+      void resyncMessages();
+    }, FILES_RESYNC_MS);
+  }
+
+  /* Read the detail: still running → follow it; already ended → what it
+   * left is shown, as a refetch would. */
+  async function followFromFeed(): Promise<void> {
+    if (followingFeed || disposed || !loaded || generating) return;
+    followingFeed = true;
+    const knownIds = new Set(messages.map((row) => row.id));
+    let detail: ConversationDetail;
+    try {
+      detail = await api.conversations.get(id);
+    } catch {
+      return;
+    } finally {
+      followingFeed = false;
+    }
+    if (disposed || generating) return;
+    applyDetail(detail);
+    carryReasoningOpen(detail.messages);
+    if (detail.generating) {
+      await followIdle(detail);
+      return;
+    }
+    if (detail.messages.some((row) => !knownIds.has(row.id))) {
+      reportSeen();
+      onupdated();
+    }
+    followLater();
+  }
+
+  /* The open, visible chat was seen (on open, after each landing here,
+   * when messages arrive, and on a return to the tab): its activity stops
+   * reading as new. Never interaction. */
+  function reportSeen(): void {
+    if (disposed || document.visibilityState === "hidden") return;
+    markSeen(id);
+    void api.conversations.seen(id).catch(() => {
+      /* the dot stays until the next report */
+    });
   }
 
   /* The compaction's terminal: summary, cutoff and the meter's fresh figures
    * are all in the detail — refetch it. A completed compaction is proof of
    * availability like a completed send. */
   async function finalizeCompacted(): Promise<void> {
+    if (stopRequested || stopRefused) cancelNotice = COMPACTION_FINISHED_BEFORE_STOP_NOTICE;
+    /* What the summary was written without outlasts the live view. */
+    const lasting = live?.notices ?? [];
     live = null;
+    if (lasting.length > 0) compactNotice = lasting.join(" ");
     await resyncMessages();
     if (composerDisabled) availability = { available: true, reason: null };
     onupdated();
@@ -953,63 +2625,135 @@
     try {
       for await (const event of gen) {
         sawStreamEvent = true;
+        registered = true;
         if (disposed) return "closed";
+        if (
+          automaticHold !== null &&
+          !startRowAsked &&
+          (event.type === "reasoning" || event.type === "content" || event.type === "tool_call") &&
+          runningStart() === null
+        ) {
+          startRowAsked = true;
+          void readStartRow();
+        }
         if (event.type === "reasoning") {
           if (live !== null) {
+            const step = currentStep(live);
             live.waiting = null;
-            if (live.reasoningStarted === null) live.reasoningStarted = Date.now();
-            live.reasoning += event.text;
+            if (step.reasoningStarted === null) step.reasoningStarted = Date.now();
+            step.reasoning += event.text;
             /* OFF buffers: the M1.5 strip streamed token by token here, which
              * made OFF feel half-streamed. The generating indicator is the
              * liveness signal until the first content frame. Only ever SET
              * here: assigning `renderContent` would reset an OFF reveal to
              * false when reasoning arrives after content. */
-            live.reasoningLive = renderContent;
-            if (renderContent) live.reasoningShown = true;
+            step.reasoningLive = renderContent;
+            if (renderContent) step.reasoningShown = true;
           }
         } else if (event.type === "notice") {
-          if (live !== null) {
+          if (event.code === "earlier_reply_undone") {
+            /* The send took back the chat's earlier, unfinished reply first:
+             * on this page's own send, the last turn drawn. */
+            showEarlier(event);
+            const swept = pendingUser === null ? undefined : groupTranscript(messages).at(-1);
+            if (swept !== undefined) sweptFold = foldKey(swept);
+          } else if (live !== null) {
             if (event.code === "queued" || event.code === "model_pending") {
-              live.waiting = { code: event.code, detail: event.detail };
+              live.waiting = { code: event.code, detail: event.detail, step: event.step ?? null };
             } else {
-              live.notices = [...live.notices, event.detail];
+              live.notices = [...live.notices, noticeText(event)];
+              live.noticeCodes = [...live.noticeCodes, event.code];
+              if (event.code === "mail_left_waiting" && typeof event.count === "number") live.mailLeft = event.count;
             }
           }
         } else if (event.type === "content") {
           if (live !== null) {
+            const step = currentStep(live);
             live.waiting = null;
             /* Reasoning ended: OFF now shows all of it at once, collapsed,
              * with no timer or shimmer (live=false). */
-            live.reasoningLive = false;
-            live.reasoningShown = true;
+            step.reasoningLive = false;
+            step.reasoningShown = true;
+            step.content += event.text;
             if (renderContent) {
-              live.content += event.text;
-              const next = advanceSegments({ closed: live.closed, tail: live.tail }, live.content);
-              for (let i = live.closed.length; i < next.closed.length; i++) {
-                live.closed.push(next.closed[i]);
+              const next = advanceSegments({ closed: step.closed, tail: step.tail }, step.content);
+              for (let i = step.closed.length; i < next.closed.length; i++) {
+                step.closed.push(next.closed[i]);
               }
-              live.tail = next.tail;
+              step.tail = next.tail;
             }
           }
+        } else if (event.type === "tool_call") {
+          /* The request's text so far becomes its step's in-between text,
+           * and the call's chip joins it (shown now with Streaming on). */
+          if (live !== null) {
+            const step = live.steps[event.step - 1] ?? currentStep(live);
+            live.waiting = null;
+            step.reasoningLive = false;
+            step.calls.push({ callId: event.call_id, name: event.name, summary: event.summary, change: null, result: null });
+          }
+        } else if (event.type === "tool_result") {
+          /* A write's `change`: counted for Stop's question, and the
+           * project's open file views catch up. */
+          const change = changeOf(event.change);
+          if (change !== null && projectId !== null) filesChanged(projectId);
+          if (live !== null) {
+            live.waiting = null;
+            const step =
+              live.steps.find((item) => item.calls.some((call) => call.callId === event.call_id)) ??
+              live.steps[event.step - 1];
+            const call = step?.calls.find((item) => item.callId === event.call_id);
+            const result = {
+              ok: event.ok,
+              summary: event.summary,
+              rowId: event.row_id,
+              deferred: event.deferred === true,
+              ...(event.sent !== undefined ? { sent: event.sent } : {}),
+              proposal: isProposal(event.proposal) ? event.proposal : null,
+              duplicate: event.proposal_duplicate === true,
+            };
+            if (call !== undefined) {
+              call.result = result;
+              call.change = change;
+            } else if (step !== undefined) {
+              step.calls.push({ callId: event.call_id, name: "", summary: event.summary, change, result });
+            }
+            if (step !== undefined) revealStep(step);
+          }
+        } else if (event.type === "step") {
+          /* `n` tool steps are stored; the next request begins. */
+          if (live !== null) {
+            live.waiting = null;
+            live.stepCount = event.n;
+            live.limit = event.limit;
+            live.steps.push(freshStep(renderContent));
+          }
         } else if (event.type === "done") {
+          terminalSeen = true;
           await finalizeDone(event);
           return "done";
         } else if (event.type === "compacted") {
+          terminalSeen = true;
           await finalizeCompacted();
           return "done";
         } else if (event.type === "cancelled") {
-          await applyCancelled(event.draft ?? null, sentContent);
+          terminalSeen = true;
+          await applyCancelled(event.draft ?? null, sentContent, event);
           return "cancelled";
-        } else {
+        } else if (event.type === "error") {
+          terminalSeen = true;
           await handleErrorEvent(event, sentContent);
           return "error";
         }
+        /* Anything else is no terminal: only the four above end a stream. */
       }
       return "closed";
     } catch (cause) {
       /* Unmount teardown aborts the fetch; the resulting AbortError is not a
-       * transport drop and must not trigger rollback or reattach handling. */
-      if (disposed) return "closed";
+       * transport drop and must not trigger rollback or reattach handling.
+       * Project Mode off unmounts the page as it refuses the send: that
+       * refusal goes on, so the message is kept. */
+      if (disposed && !isProjectModeOff(cause)) return "closed";
       throw cause;
     } finally {
       activeGen = null;
@@ -1023,7 +2767,7 @@
    * drops, until it ends. 404 = nothing generating anymore: refetch instead. */
   async function watchLive(sentContent: string | null, renderContent = true): Promise<void> {
     while (!disposed) {
-      live = freshLive();
+      live = freshLive(renderContent);
       let outcome: Outcome;
       try {
         const controller = new AbortController();
@@ -1031,6 +2775,7 @@
         outcome = await consume(reattachStream(id, controller.signal), sentContent, renderContent);
       } catch (cause) {
         live = null;
+        if (disposed) return;
         if (cause instanceof ApiError) {
           /* 404: it finished between requests. Anything else the server said:
            * refetching settles the true state either way. */
@@ -1049,20 +2794,46 @@
   /* The generation ended while we were not attached (reattach 404'd): the
    * outcome — persisted message or rolled-back draft — is in the DB. */
   async function refreshAfterMiss(): Promise<void> {
+    /* Captured before applyDetail: an idle detail resets the kind, and the
+     * outcome is judged by what landed — a draft is no evidence (a
+     * compaction writes none, an attachment-only rollback leaves none). */
+    const kind = generatingKind;
+    const auto = automaticHold !== null ? autoParties() : null;
+    const knownIds = new Set(messages.map((row) => row.id));
+    const priorSummary = summary?.created_at ?? null;
     try {
       const detail = await api.conversations.get(id);
       applyDetail(detail);
       carryReasoningOpen(detail.messages);
-      const rolledBack = detail.draft !== null;
+      /* A reply lands as a new last row other than a user row: its answer,
+       * or the tool row a reply kept at its file change limit ends on. */
+      const last = detail.messages[detail.messages.length - 1];
+      const landed =
+        kind === "compaction"
+          ? (detail.summary?.created_at ?? null) !== priorSummary
+          : last !== undefined && last.role !== "user" && !knownIds.has(last.id);
       if (detail.draft !== null && draft.trim() === "") {
         draft = detail.draft;
         lastSavedDraft = detail.draft;
       }
-      /* We asked for the cancel but missed its event: the write-back draft is
-       * the evidence it landed. */
-      if (cancelling && rolledBack) cancelNotice = cancelledNotice();
-      if (rolledBack) restoreAttachments();
-      else dropPendingAttachments();
+      if (stopRequested || stopUncertain || stopRefused) {
+        cancelNotice =
+          auto !== null
+            ? landed
+              ? AUTO_FINISHED_BEFORE_STOP
+              : automaticStoppedText(auto)
+            : landed
+              ? finishedNotice(kind)
+              : cancelledNotice(kind, sendReturns());
+      }
+      if (landed) {
+        sendLanded = true;
+        landFold(detail.messages, { following: atBottom, focusInLive: false });
+        dropPendingAttachments();
+        reportSeen();
+      } else {
+        restoreAttachments();
+      }
       pendingUser = null;
       live = null;
       onupdated();
@@ -1086,38 +2857,99 @@
     }
   }
 
-  /* The user's Cancel landed (event, buffered response, or inferred): the
+  /* A proposal applied: its row says so at once, with the version it made,
+   * so the reply's callout lists it before the refetch lands. */
+  function proposalApplied(rowId: string, applied: AppliedRef, change: ToolChange | null): void {
+    messages = messages.map((row) =>
+      row.id === rowId && row.proposal !== null && row.proposal !== undefined
+        ? {
+            ...row,
+            proposal: { ...row.proposal, applied: { version_id: applied.version_id, number: applied.number } },
+            ...(change !== null ? { change } : {}),
+          }
+        : row,
+    );
+    if (projectId !== null) filesChanged(projectId);
+  }
+
+  /* The user's Stop landed (event, buffered response, or inferred): the
    * partial vanishes, the composer refills from the rolled-back draft — same
    * shape as an error rollback, but the notice is neutral, not an error. */
-  async function applyCancelled(refill: string | null, sentContent: string | null): Promise<void> {
+  async function applyCancelled(
+    refill: string | null,
+    sentContent: string | null,
+    end: {
+      steps?: number;
+      dropped_attachments?: DroppedAttachment[];
+      files?: RevertReport;
+      files_pending?: boolean;
+      notices?: Notice[];
+      reason?: string;
+      outcome?: string;
+    } = {},
+    hadFocus = liveHasFocus(),
+  ): Promise<void> {
+    /* An automatic reply has no message of the user's to give back. */
+    const auto = automaticHold !== null ? autoParties() : null;
     pendingUser = null;
     live = null;
-    restoreAttachments();
-    const value = refill ?? sentContent ?? "";
-    if (value !== "") {
-      draft = draft.trim() === "" ? value : `${value}\n${draft}`;
-    }
-    cancelNotice = cancelledNotice();
+    const earlier = earlierIn(end.notices);
+    if (earlier !== null) showEarlier(earlier);
+    const dropped = [...(end.dropped_attachments ?? []), ...dropRevertedChips(end.files)];
+    /* The reply's file changes couldn't be taken back: it is still stored,
+     * its message and attachments with it, so nothing goes to the composer. */
+    const pending = end.files_pending === true;
+    const value = auto !== null ? "" : (sentContent ?? refill ?? "");
+    /* Waiting notes alone, nothing typed or attached: nothing goes back. */
+    const returns = value !== "" || pendingShown.length > 0 || pendingStubs.length > 0;
+    if (pending) dropPendingAttachments();
+    else restoreAttachments(dropped);
+    if (!pending && auto === null) mergeReturned(value, refill, sentContent === null);
+    focusComposer(hadFocus);
+    /* An automatic reply's words go by why it was cancelled, else by what
+     * became of its mail (one that wrote nothing may say nothing). */
+    cancelNotice = withDropped(
+      generatingKind === "compaction"
+        ? COMPACTION_CANCELLED_NOTICE
+        : auto !== null
+          ? noticeOf(withFileParts(automaticStoppedText(auto, end.reason, end.outcome), end.files, pending))
+          : noticeOf(stoppedParts(end.steps, end.files, pending, returns)),
+      dropped,
+    );
+    noteFiles(end.files);
     await resyncMessages();
     onupdated();
   }
 
-  function cancelledNotice(): string {
-    return generatingKind === "compaction" ? COMPACTION_CANCELLED_NOTICE : CANCELLED_NOTICE;
+  function cancelledNotice(kind = generatingKind, returns = true): string {
+    if (kind === "compaction") return COMPACTION_CANCELLED_NOTICE;
+    return returns ? CANCELLED_NOTICE : stoppedNotice(0, false);
   }
 
+  function finishedNotice(kind = generatingKind): string {
+    return kind === "compaction" ? COMPACTION_FINISHED_BEFORE_STOP_NOTICE : FINISHED_BEFORE_STOP_NOTICE;
+  }
+
+  /* A reply kept at its file change limit lands here too, as a success:
+   * `content` "", its `changes_limit` notice in `notices`, and a stored
+   * turn that ends on its steps (the fold and the files line are its
+   * reply). */
   async function finalizeDone(event: Extract<StreamEvent, { type: "done" }>): Promise<void> {
-    const notices = live === null ? [] : [...live.notices];
+    sendLanded = true;
+    if (stopRequested || stopRefused) {
+      cancelNotice = automaticHold !== null ? AUTO_FINISHED_BEFORE_STOP : FINISHED_BEFORE_STOP_NOTICE;
+    }
+    const notices = [...(live?.notices ?? []), ...turnNoticeTexts(event.notices, live?.noticeCodes)];
     try {
       const detail = await api.conversations.get(id);
+      const landing = landingState();
       applyDetail(detail);
       carryReasoningOpen(detail.messages);
-      for (let i = detail.messages.length - 1; i >= 0; i--) {
-        if (detail.messages[i].role === "assistant") {
-          finishReasons[detail.messages[i].id] = event.finish_reason;
-          if (notices.length > 0) turnNotices[detail.messages[i].id] = notices;
-          break;
-        }
+      landFold(detail.messages, landing, event.turn_id);
+      const turn = landedTurn(detail.messages, event.turn_id);
+      if (turn !== undefined) {
+        if (turn.final !== null) finishReasons[turn.final.id] = event.finish_reason;
+        if (notices.length > 0) turnNotices[replyKey(turn)] = notices;
       }
     } catch {
       /* Refetch failed right after a finished stream: keep the result visible
@@ -1162,6 +2994,7 @@
     dropPendingAttachments();
     live = null;
     if (composerDisabled) availability = { available: true, reason: null };
+    reportSeen();
     onupdated();
   }
 
@@ -1173,24 +3006,77 @@
     event: Extract<StreamEvent, { type: "error" }>,
     sentContent: string | null,
   ): Promise<void> {
+    if (tooEarlyShown()) cancelNotice = null; // the error says what happened
+    const hadFocus = liveHasFocus();
+    const auto = automaticHold !== null && event.error !== "project_mode_off" ? autoParties() : null;
     pendingUser = null;
     live = null;
-    if (event.error === "attachment_unavailable") {
+    const earlier = earlierIn(event.notices);
+    if (earlier !== null) showEarlier(earlier);
+    const dropped = [...(event.dropped_attachments ?? []), ...dropRevertedChips(event.files)];
+    /* The reply's file changes couldn't be taken back: it is still stored,
+     * with its message and attachments, so the composer gets nothing. */
+    const pending = event.files_pending === true;
+    if (event.error === "attachment_unavailable" || pending) {
       /* The in-task claim lost a race to a concurrent send: dead ids, same
        * treatment as the pre-stream 404 in sendContent. */
       dropPendingAttachments();
     } else {
-      restoreAttachments();
+      restoreAttachments(dropped);
     }
-    const refill = event.draft ?? sentContent ?? "";
-    if (refill !== "") {
-      draft = draft.trim() === "" ? refill : `${refill}\n${draft}`;
+    if (automaticHold === null && !pending) {
+      mergeReturned(sentContent ?? event.draft ?? "", event.draft ?? null, sentContent === null);
+    }
+    focusComposer(hadFocus);
+    noteFiles(event.files);
+    if (auto !== null) {
+      /* Named for the question it gave up on, never "Send failed". */
+      const failed = automaticFailedText(auto, event.error, relayedRefusalsOf(event.relayed_refusals));
+      sendError = withDropped(noticeOf(withFileParts(failed, event.files, pending)), dropped);
+      const reason = unavailableReasonFromStreamError(event);
+      if (reason !== null) availability = { available: false, reason };
+      await resyncMessages();
+      return;
+    }
+    if (event.error === "project_mode_off") {
+      /* Project Mode went off under a tool turn: the turn ended like a Stop
+       * and the message is the server's draft. The same path as a refused
+       * request: kept in this browser, and the page becomes the off page. */
+      keepUnsent(new ApiError(403, { error: "project_mode_off" }), draft);
+      noteProjectModeOff();
+      if (!disposed) sendError = withDropped(noticeOf(turnEndParts(event)), dropped);
+      return;
+    }
+    if (isTurnEnd(event.error)) {
+      await showTurnEnd(event, dropped);
+      return;
+    }
+    if (event.error === "mail_unavailable") {
+      /* A send of waiting notes alone found none still waiting: nothing
+       * was written, and the model was never asked, so nothing is probed. */
+      cancelNotice = MAIL_UNAVAILABLE_NOTICE;
+      await resyncMessages();
+      return;
+    }
+    if (event.error === "request_unavailable") {
+      /* The question it answered no longer waited: nothing was written. */
+      cancelNotice = REQUEST_UNAVAILABLE_NOTICE;
+      await resyncMessages();
+      return;
     }
     /* Same vocabulary as a send failure, named for what actually failed. */
-    sendError =
-      generatingKind === "compaction"
-        ? describeStreamError(event).replace(/^Send failed/, "Compaction failed")
-        : describeStreamError(event);
+    sendError = withDropped(
+      noticeOf(
+        withFileParts(
+          generatingKind === "compaction"
+            ? describeStreamError(event).replace(/^Send failed/, "Compaction failed")
+            : describeStreamError(event),
+          event.files,
+          pending,
+        ),
+      ),
+      dropped,
+    );
     const reason = unavailableReasonFromStreamError(event);
     if (reason !== null) {
       availability = { available: false, reason };
@@ -1198,6 +3084,43 @@
       void check();
     }
     await resyncMessages();
+  }
+
+  /* A rolled-back message back into the composer: `value` is what went
+   * back, `serverDraft` the draft the server wrote (the message merged with
+   * what it held). A composer unchanged since its last save takes the
+   * server's draft as it is; one that already holds the message keeps what
+   * it has; anything else gets the message above it. A page that only
+   * followed the send (`following`) takes the server's draft only when its
+   * composer is unchanged and empty or held by that draft, and otherwise
+   * leaves its composer alone: the message is the sender's. */
+  function mergeReturned(value: string, serverDraft: string | null, following = false): void {
+    if (following) {
+      if (serverDraft === null || draft !== lastSavedDraft) return;
+      if (draft.trim() !== "" && !holdsLines(serverDraft, draft)) return;
+      draft = serverDraft;
+      lastSavedDraft = serverDraft;
+      return;
+    }
+    if (serverDraft !== null && draft === lastSavedDraft) {
+      draft = serverDraft;
+      lastSavedDraft = serverDraft;
+      return;
+    }
+    if (value === "" || holdsLines(draft, value)) return;
+    draft = draft.trim() === "" ? value : `${value}\n${draft}`;
+  }
+
+  /* Whether `text` holds `part` as whole lines, so a short message ("go")
+   * is never taken as held by a line that merely begins with it. */
+  function holdsLines(text: string, part: string): boolean {
+    const wanted = part.trim().split("\n").map((line) => line.trim());
+    if (wanted.join("") === "") return true;
+    const lines = text.split("\n").map((line) => line.trim());
+    for (let at = 0; at + wanted.length <= lines.length; at++) {
+      if (wanted.every((line, offset) => lines[at + offset] === line)) return true;
+    }
+    return false;
   }
 
   /* A rolled-back send (cancelled, error, pre-stream failure) returns its
@@ -1208,19 +3131,122 @@
    * `carriedStubs`, shown beside the composer and sent with the next
    * message. The one exception — a refusal naming a dead id — drops instead
    * (see sendContent / handleErrorEvent). */
-  function restoreAttachments(): void {
-    const back = pendingShown.filter((item) => !attachments.some((kept) => kept.id === item.id));
+  function restoreAttachments(dropped: readonly DroppedAttachment[] = []): void {
+    const gone = (itemId: string) => dropped.some((item) => item.id === itemId);
+    const back = pendingShown.filter(
+      (item) => !attachments.some((kept) => kept.id === item.id) && !gone(item.id),
+    );
     if (back.length > 0) attachments = [...back, ...attachments];
-    const stubs = pendingStubs.filter((stubId) => !carriedStubs.includes(stubId));
+    const stubs = pendingStubs.filter((stubId) => !carriedStubs.includes(stubId) && !gone(stubId));
     if (stubs.length > 0) carriedStubs = [...stubs, ...carriedStubs];
     pendingShown = [];
     pendingStubs = [];
+    pendingMail = [];
+  }
+
+  /* A rollback's notice, then a sentence for each attachment it could not
+   * return because its file or version was deleted meanwhile. */
+  function withDropped(notice: NoticeText, dropped: readonly DroppedAttachment[]): NoticeText {
+    const extra = droppedNotice(dropped);
+    if (extra === "") return notice;
+    return typeof notice === "string" ? `${notice} ${extra}` : joinNotice(notice, extra);
+  }
+
+  /* A reply's file changes were taken back: the project's open file views
+   * catch up. */
+  function noteFiles(report: RevertReport | null | undefined): void {
+    if (projectId !== null && hasFileReport(report)) filesChanged(projectId);
+  }
+
+  /* A revert deleted the files the reply created, and with them the unsent
+   * chips on them (its report's `dropped`): gone from the server, so they
+   * leave the composer and a send's pending ones (a rollback can't bring
+   * them back). The ones that were here, for the notice to name. */
+  function dropRevertedChips(report: RevertReport | null | undefined): DroppedAttachment[] {
+    const gone = revertedChips(report);
+    const isGone = (chipId: string) => gone.some((chip) => chip.id === chipId);
+    const here = gone.filter(
+      (chip, index) =>
+        gone.findIndex((other) => other.id === chip.id) === index &&
+        (attachments.some((item) => item.id === chip.id) ||
+          pendingShown.some((item) => item.id === chip.id) ||
+          carriedStubs.includes(chip.id) ||
+          pendingStubs.includes(chip.id)),
+    );
+    if (here.length === 0) return [];
+    attachments = attachments.filter((item) => !isGone(item.id));
+    pendingShown = pendingShown.filter((item) => !isGone(item.id));
+    carriedStubs = carriedStubs.filter((chipId) => !isGone(chipId));
+    pendingStubs = pendingStubs.filter((chipId) => !isGone(chipId));
+    return here;
+  }
+
+  /* A pre-flight took back this chat's earlier, unfinished reply: its own
+   * notice, naming the chips that went with the files it deleted (those
+   * are returned); the file views catch up. */
+  function showEarlier(notice: Notice): DroppedAttachment[] {
+    if (earlierTextOnly(notice.files)) {
+      earlierNotice = noticeOf(earlierReplyNotice(notice.files));
+      earlierTextBack = true;
+      return [];
+    }
+    const files = notice.files as RevertReport | undefined;
+    const chips = dropRevertedChips(files);
+    earlierNotice = withDropped(noticeOf(earlierReplyNotice(files)), chips);
+    noteFiles(files);
+    return chips;
+  }
+
+  /* A tool turn's early end (the step limit, the loop guard, no room, a
+   * cut-off call): nothing was kept and the message is back. The model is
+   * fine, so nothing is probed. Unasked, so it is the alert — or, for room,
+   * the overflow notice with its Compact action, suggesting Compact only
+   * when the refetched plan allows it. */
+  async function showTurnEnd(end: TurnEnd, dropped: readonly DroppedAttachment[]): Promise<void> {
+    if (end.error !== "out_of_room") {
+      const text = withDropped(noticeOf(turnEndParts(end)), dropped);
+      sendError = text;
+      limitLinkFor = end.error === "step_limit" && isAdmin ? text : null;
+    }
+    await resyncMessages();
+    if (end.error === "out_of_room") {
+      const compactable = compactPlan !== null && compactPlan.blocked === null;
+      overflowNotice = withDropped(noticeOf(turnEndParts(end, compactable)), dropped);
+    }
   }
 
   /* The send landed: the attachments now belong to a persisted message. */
   function dropPendingAttachments(): void {
     pendingShown = [];
     pendingStubs = [];
+    pendingMail = [];
+  }
+
+  /* "and N more" under a reply: its fold opens, with focus on its line. */
+  function openFold(key: string): void {
+    foldOpen[key] = true;
+    void tick().then(() => {
+      const fold = [...(root?.querySelectorAll<HTMLElement>("[data-fold]") ?? [])].find(
+        (node) => node.dataset.fold === key,
+      );
+      fold?.querySelector<HTMLElement>(".fold-toggle")?.focus();
+    });
+  }
+
+  function fileRoute(fileId: string): Route {
+    return { kind: "project", id: projectId ?? "", file: fileId };
+  }
+
+  function openFile(event: MouseEvent, fileId: string): void {
+    if (onnavigate === undefined || !plainLeftClick(event)) return;
+    event.preventDefault();
+    onnavigate(fileRoute(fileId));
+  }
+
+  function openAdmin(event: MouseEvent): void {
+    if (onnavigate === undefined || !plainLeftClick(event)) return;
+    event.preventDefault();
+    onnavigate({ kind: "admin" });
   }
 
   function dismissLiveNotice(index: number): void {
@@ -1233,6 +3259,7 @@
 
   function messageMeta(message: Message): string {
     const parts = [localTimeLabel(message.created_at)];
+    if (message.origin === "auto") parts.push(autoMeta(message.mail, chats));
     /* A PDF's pages count with their document, not beside it (M8.6). */
     const count = message.attachments.filter((a) => a.source_id === null).length;
     if (count > 0) parts.push(count === 1 ? "1 attachment" : `${count} attachments`);
@@ -1247,11 +3274,17 @@
     return parts.join(" · ");
   }
 
-  /* Date separators: above the first message, and above each message
-   * that begins a new LOCAL day relative to the one before it. */
-  function startsNewDay(index: number): boolean {
-    if (index === 0) return true;
-    return !isSameLocalDay(messages[index - 1].created_at, messages[index].created_at);
+  /* Date separators: above the first drawn item, and above each one whose
+   * first row begins a new LOCAL day relative to the first row of the item
+   * drawn before it — a fold stands where its first step does. */
+  function firstRow(item: TranscriptItem): Message | undefined {
+    return item.kind === "fold" ? item.turn.rows.find((row) => row.id === item.ids[0]) : item.message;
+  }
+
+  function startsNewDay(itemIndex: number): boolean {
+    const row = firstRow(items[itemIndex]);
+    const before = itemIndex === 0 ? undefined : firstRow(items[itemIndex - 1]);
+    return row !== undefined && (before === undefined || !isSameLocalDay(before.created_at, row.created_at));
   }
 
   /* Tap-to-reveal: hover shows a message's meta via `title`, which
@@ -1453,6 +3486,12 @@
     return () => clearInterval(timer);
   });
 
+  const stepLine = $derived(
+    generatingKind !== "compaction" && live !== null && live.stepCount !== null && live.limit !== null
+      ? stepProgress(live.stepCount, live.limit)
+      : "",
+  );
+
   const elapsedLabel = $derived.by(() => {
     if (!generating || generatingSince === null) return null;
     const total = Math.max(0, Math.floor((nowTick - generatingSince) / 1000));
@@ -1467,7 +3506,7 @@
    * scroll and an in-progress drag/wheel/touch gesture — across chunks.
    * The M1.5 scrollLeft save/restore that stood here only put the position
    * back on a replacement node, which killed the gesture. */
-  const tailFence = $derived(live === null ? null : openFenceTail(live.tail));
+  const tailFence = $derived(live === null ? null : openFenceTail(currentStep(live).tail));
 
   /* Follow visible growth of the message column while pinned: a resize
    * observer fires after layout, so a chunk that adds a line, a landed
@@ -1483,6 +3522,36 @@
   });
 </script>
 
+<script module lang="ts">
+  let stripCount = 0;
+</script>
+
+{#snippet seam()}
+  <!-- M4: the compaction seam — everything above goes upstream as the
+       summary block, everything below verbatim. -->
+  <div class="seam" role="separator" aria-label="Compacted here">
+    <span class="seam-label">✂ compacted here</span>
+    <button type="button" class="view-summary" onclick={() => (summaryOpen = true)}>
+      ▸ view summary
+    </button>
+  </div>
+{/snippet}
+
+{#snippet noticeBody(value: NoticeText)}{#if typeof value === "string"}{value}{:else}{#each value as part, index (index)}{#if part.file !== undefined && projectId !== null}{@const file = part.file}<a class="file-link" href={build(fileRoute(file))} onclick={(event) => openFile(event, file)}>{part.text}</a>{:else}{part.text}{/if}{/each}{/if}{/snippet}
+
+{#snippet changedCallout(entry: ChangedEntry)}
+  {#if projectId !== null}
+    <ChangedFiles
+      {projectId}
+      files={entry.files}
+      onmore={() => openFold(entry.fold)}
+      {onnavigate}
+      onundo={undoTarget !== null && undoTarget.replyId === entry.last ? () => void undoLast() : null}
+      {undoBusy}
+    />
+  {/if}
+{/snippet}
+
 {#snippet turnNotice(text: string, dismiss: () => void)}
   <!-- A per-turn advisory (the model could not be sent this turn's images,
        for instance): quiet, above the reply it applies to. -->
@@ -1492,24 +3561,25 @@
   </div>
 {/snippet}
 
-<div class="chat">
+<div class="chat" bind:this={root}>
   {#if loadError}
     <p class="hint error">{loadError}</p>
   {:else if !loaded}
     <p class="hint">Loading…</p>
   {:else}
-    {#if systemPrompt !== null}
+    {#if systemPrompt !== null || projectId !== null}
       <!-- M4: the pinned prompt opens in a dialog from here, above the
            transcript's scroll container — the M3 strip expanded in place
-           and scrolled the reader to the top. -->
+           and scrolled the reader to the top. A project chat always has it:
+           the viewer says whether its model can read the files. -->
       <div class="column chat-head">
         <button
           type="button"
           class="sys-prompt"
-          title="View the system prompt"
+          title={projectId !== null ? "View the system prompt and tools" : "View the system prompt"}
           onclick={() => (promptOpen = true)}
         >
-          {systemPromptLabel(systemPromptName)}
+          {systemPromptLabel(systemPromptName, projectId !== null)}
         </button>
       </div>
     {/if}
@@ -1536,88 +3606,236 @@
           onpointerdown={onPointerDown}
           onclick={onTranscriptClick}
         >
-          {#each messages as message, index (message.id)}
-            {#if startsNewDay(index)}
+          {#each items as item, itemIndex (item.kind === "fold" ? item.key : item.message.id)}
+            {#if startsNewDay(itemIndex)}
               <div class="day-sep" role="separator">
-                <span>{separatorLabel(message.created_at)}</span>
+                <span>{separatorLabel(firstRow(item)?.created_at ?? "")}</span>
               </div>
             {/if}
-            {#if message.role === "user"}
-              <div class="user-msg" data-message-id={message.id} title={messageMeta(message)}>
-                {#if message.attachments.length > 0}
-                  <AttachmentList attachments={message.attachments} />
-                {/if}
-                {#if message.content !== ""}
-                  <div class="user-text">{message.content}</div>
-                {/if}
-                {#if revealedId === message.id}
-                  <div class="stamp">{messageMeta(message)}</div>
-                {/if}
-              </div>
-              {#if undoTarget !== null && undoTarget.replyId === null && undoTarget.userId === message.id}
-                <!-- Beside the bubble, not in it: the bubble is the message. -->
-                <div class="msg-tools user-tools">
-                  <button type="button" class="tool undo" onclick={() => void undoLast()}>Undo</button>
-                </div>
+            {#if item.kind === "fold"}
+              {@const open = foldOpen[item.key] ?? false}
+              {#if projectId !== null && sweptFold !== item.key && proposedAt.has(item.key)}
+                <!-- What the reply proposed instead of changing, at its top. -->
+                {@const proposed = proposedAt.get(item.key)!}
+                <ProposedChanges
+                  conversationId={id}
+                  {projectId}
+                  turnId={proposed.turnId}
+                  items={proposed.items}
+                  board={proposals}
+                  running={runningTurn !== null && runningTurn === proposed.turnId}
+                  onmore={() => openFold(item.key)}
+                  {onnavigate}
+                />
               {/if}
-            {:else}
-              <div class="assistant-msg" data-message-id={message.id} title={messageMeta(message)}>
-                {#each turnNotices[message.id] ?? [] as text, index (index)}
-                  {@render turnNotice(text, () => dismissTurnNotice(message.id, index))}
-                {/each}
-                {#if message.reasoning != null && message.reasoning !== ""}
-                  <Reasoning
-                    text={message.reasoning}
-                    open={reasoningOpen[message.id] ?? false}
-                    ontoggle={(next) => (reasoningOpen[message.id] = next)}
-                  />
-                {/if}
-                <Markdown source={message.content} />
-                {#if finishReasons[message.id] === "length"}
-                  <!-- One cap since M5.2, reserved whole by the gate, so the cut really
-                       was at the model's configured maximum — nothing to suggest. -->
-                  <div class="truncated">Cut off at the maximum response length — ask to continue.</div>
-                {/if}
-                {#if message.content !== "" || revealedId === message.id || undoTarget?.replyId === message.id}
-                  <div class="msg-tools">
-                    {#if message.content !== ""}
-                      <button
-                        type="button"
-                        class="tool"
-                        class:done={copyStatus !== null && copyStatus.id === message.id}
-                        aria-label="Copy message"
-                        onclick={() => void copyMessage(message)}
-                      >
-                        {copyLabel(message.id)}
-                      </button>
-                    {/if}
-                    {#if undoTarget?.replyId === message.id}
-                      <button type="button" class="tool undo" onclick={() => void undoLast()}>
-                        Undo
-                      </button>
-                    {/if}
-                    {#if revealedId === message.id}
-                      <span class="stamp">{messageMeta(message)}</span>
-                    {/if}
+              {#if sweptFold !== item.key && changedFiles.has(item.key)}
+                <!-- What the reply changed, at its top, outside the fold. -->
+                {@render changedCallout(changedFiles.get(item.key)!)}
+              {/if}
+              <!-- A tool turn's steps, folded into one line that says what
+                   happened. No data-message-id here or below: a tap inside a
+                   result reveals no row's meta. -->
+              <div class="tool-fold" data-fold={item.key}>
+                <button
+                  type="button"
+                  class="fold-toggle"
+                  aria-expanded={open}
+                  onclick={() => (foldOpen[item.key] = !open)}
+                >
+                  <span class="arrow" aria-hidden="true">{open ? "▾" : "▸"}</span>
+                  <span>{foldLabel(item.turn.steps)}</span>
+                </button>
+                {#if open}
+                  <div class="fold-steps">
+                    {#each item.turn.steps as step, stepIndex (stepIndex)}
+                      <div class="fold-step">
+                        {#if step.row !== null && step.row.reasoning != null && step.row.reasoning !== ""}
+                          {@const rowId = step.row.id}
+                          <Reasoning
+                            text={step.row.reasoning}
+                            open={reasoningOpen[rowId] ?? false}
+                            ontoggle={(next) => (reasoningOpen[rowId] = next)}
+                          />
+                        {/if}
+                        {#if step.row !== null && step.row.content.trim() !== ""}
+                          <div class="step-text"><Markdown source={step.row.content} /></div>
+                        {/if}
+                        <ul class="chips">
+                          {#each pairCalls(step) as pair, pairIndex (pairIndex)}
+                            <li>
+                              <ToolChip
+                                conversationId={id}
+                                {projectId}
+                                stepId={step.row?.id ?? null}
+                                call={pair.call}
+                                result={pair.result}
+                                {chats}
+                                board={proposals}
+                                running={runningTurn !== null && item.turn.user?.id === runningTurn}
+                                {onnavigate}
+                              />
+                            </li>
+                          {/each}
+                        </ul>
+                      </div>
+                    {/each}
                   </div>
                 {/if}
               </div>
-            {/if}
-            {#if summary !== null && message.id === summary.upto_message_id}
-              <!-- M4: the compaction seam — everything above goes upstream as
-                   the summary block, everything below verbatim. -->
-              <div class="seam" role="separator" aria-label="Compacted here">
-                <span class="seam-label">✂ compacted here</span>
-                <button type="button" class="view-summary" onclick={() => (summaryOpen = true)}>
-                  ▸ view summary
-                </button>
-              </div>
+              {#if item.turn.final === null}
+                <!-- A turn with no answer — kept at its file change limit, or
+                     its file changes not taken back yet: its notices, under
+                     its steps. -->
+                {#each turnNotices[item.key] ?? [] as text, index (index)}
+                  {@render turnNotice(allAppliedAt.has(item.key) ? appliedKeptText(text) : text, () => dismissTurnNotice(item.key, index))}
+                {/each}
+                {#if unappliedAt.has(item.key)}
+                  <p class="unapplied-line">{unappliedAt.get(item.key)}</p>
+                {/if}
+                {#if answeredAt.has(item.key)}
+                  {@const answered = answeredAt.get(item.key)!}
+                  <AnsweredLine
+                      answers={answered.answers}
+                      carried={answered.carried}
+                      leftWaiting={answered.leftWaiting}
+                      {chats}
+                      {onnavigate}
+                    />
+                {/if}
+              {/if}
+              {#if undoTarget !== null && undoTarget.replyId !== null && item.ids.includes(undoTarget.replyId)}
+                <!-- A turn that ended on a step (kept at the change limit, or its
+                     answer never landed). -->
+                <div class="msg-tools">
+                  <button
+                    type="button"
+                    class="tool undo"
+                    aria-disabled={undoBusy ? "true" : undefined}
+                    onclick={() => void undoLast()}>Undo</button
+                  >
+                </div>
+              {/if}
+              {#if summary !== null && item.ids.includes(summary.upto_message_id)}
+                {@render seam()}
+              {/if}
+            {:else}
+              {@const message = item.message}
+              {#if message.role === "user"}
+                <div
+                  class="user-msg"
+                  class:auto={message.origin === "auto"}
+                  data-message-id={message.id}
+                  title={messageMeta(message)}
+                >
+                  {#if message.origin === "auto"}
+                    <!-- Started by the app, not typed: what it answers or reads. -->
+                    <div class="auto-label">{autoBubbleLabel(message.mail, chats)}</div>
+                  {/if}
+                  <!-- What the turn carried from other chats comes first, as the model read it. -->
+                  {#each message.mail ?? [] as piece (piece.id)}
+                    <MailBlock {piece} {chats} {onnavigate} />
+                  {/each}
+                  {#if message.attachments.length > 0}
+                    <AttachmentList attachments={message.attachments} {onnavigate} />
+                  {/if}
+                  {#if message.content !== ""}
+                    <div class="user-text">{#if projectId !== null}<MentionText
+                          text={message.content}
+                          {chats}
+                          {onnavigate}
+                        />{:else}{message.content}{/if}</div>
+                  {/if}
+                  {#if revealedId === message.id}
+                    <div class="stamp">{messageMeta(message)}</div>
+                  {/if}
+                </div>
+                {#if undoTarget !== null && undoTarget.replyId === null && undoTarget.userId === message.id}
+                  <!-- Beside the bubble, not in it: the bubble is the message. -->
+                  <div class="msg-tools user-tools">
+                    <button
+                      type="button"
+                      class="tool undo"
+                      aria-disabled={undoBusy ? "true" : undefined}
+                      onclick={() => void undoLast()}>Undo</button
+                    >
+                  </div>
+                {/if}
+              {:else}
+                <div class="assistant-msg" data-message-id={message.id} title={messageMeta(message)}>
+                  {#each turnNotices[message.id] ?? [] as text, index (index)}
+                    {@render turnNotice(allAppliedAt.has(message.id) ? appliedKeptText(text) : text, () => dismissTurnNotice(message.id, index))}
+                  {/each}
+                  {#if message.reasoning != null && message.reasoning !== ""}
+                    <Reasoning
+                      text={message.reasoning}
+                      open={reasoningOpen[message.id] ?? false}
+                      ontoggle={(next) => (reasoningOpen[message.id] = next)}
+                    />
+                  {/if}
+                  <Markdown source={message.content} />
+                  {#if finishReasons[message.id] === "length"}
+                    <!-- One cap since M5.2, reserved whole by the gate, so the cut really
+                         was at the model's configured maximum — nothing to suggest. -->
+                    <div class="truncated">Cut off at the maximum response length — ask to continue.</div>
+                  {:else if finishReasons[message.id] === "content_filter"}
+                    <div class="truncated">Cut off here by the model's content filter.</div>
+                  {/if}
+                  {#if unappliedAt.has(message.id)}
+                    <!-- Where the reader finishes, after anything the reply claimed. -->
+                    <p class="unapplied-line">{unappliedAt.get(message.id)}</p>
+                  {/if}
+                  {#if answeredAt.has(message.id)}
+                    {@const answered = answeredAt.get(message.id)!}
+                    <AnsweredLine
+                      answers={answered.answers}
+                      carried={answered.carried}
+                      leftWaiting={answered.leftWaiting}
+                      {chats}
+                      {onnavigate}
+                    />
+                  {/if}
+                  {#if message.content !== "" || revealedId === message.id || undoTarget?.replyId === message.id}
+                    <div class="msg-tools">
+                      {#if message.content !== ""}
+                        <button
+                          type="button"
+                          class="tool"
+                          class:done={copyStatus !== null && copyStatus.id === message.id}
+                          aria-label="Copy message"
+                          onclick={() => void copyMessage(message)}
+                        >
+                          {copyLabel(message.id)}
+                        </button>
+                      {/if}
+                      {#if undoTarget?.replyId === message.id}
+                        <button
+                          type="button"
+                          class="tool undo"
+                          aria-disabled={undoBusy ? "true" : undefined}
+                          onclick={() => void undoLast()}
+                        >
+                          Undo
+                        </button>
+                      {/if}
+                      {#if revealedId === message.id}
+                        <span class="stamp">{messageMeta(message)}</span>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+              {#if summary !== null && message.id === summary.upto_message_id}
+                {@render seam()}
+              {/if}
             {/if}
           {/each}
           {#if pendingUser !== null}
             <div class="user-msg">
+              {#each pendingMail as piece (piece.id)}
+                <MailBlock {piece} {chats} {onnavigate} />
+              {/each}
               {#if pendingShown.length > 0}
-                <AttachmentList attachments={pendingShown} />
+                <AttachmentList attachments={pendingShown} {onnavigate} />
               {/if}
               {#if pendingStubs.length > 0}
                 <!-- Ids only (a new chat's first send): kind and name arrive
@@ -1633,50 +3851,101 @@
                 </div>
               {/if}
               {#if pendingUser !== ""}
-                <div class="user-text">{pendingUser}</div>
+                <div class="user-text">{#if projectId !== null}<MentionText
+                      text={pendingUser}
+                      {chats}
+                      {onnavigate}
+                    />{:else}{pendingUser}{/if}</div>
               {/if}
             </div>
           {/if}
-          {#if live !== null && (live.waiting !== null || live.notices.length > 0 || (live.reasoningShown && live.reasoning !== "") || live.content !== "")}
-            <div class="assistant-msg">
-              {#if live.waiting !== null}
-                <div class="turn-notice waiting" role="status"><span>{live.waiting.detail}</span></div>
+          {#if live !== null && liveShown}
+            <div class="assistant-msg live-turn" bind:this={liveTurn}>
+              {#if projectId !== null && liveFiles.length > 0}
+                <ChangedFiles {projectId} live={liveFiles} />
+              {/if}
+              {#if waitLine !== null && !waitBelow}
+                <div class="turn-notice waiting" role="status"><span>{waitLine}</span></div>
               {/if}
               {#each live.notices as text, index (index)}
                 {@render turnNotice(text, () => dismissLiveNotice(index))}
               {/each}
-              {#if live.reasoningShown && live.reasoning !== ""}
-                <Reasoning
-                  text={live.reasoning}
-                  live={live.reasoningLive}
-                  startedAt={live.reasoningStarted}
-                  open={liveReasoningOpen}
-                  ontoggle={(next) => (liveReasoningOpen = next)}
-                />
-              {/if}
-              {#if live.closed.length > 0 || live.tail.trim() !== ""}
-                <div class="stream-blocks">
-                  {#each live.closed as block, index (index)}
-                    {#if block.trim() !== ""}
-                      <div class="stream-block"><Markdown source={block} /></div>
+              {#each live.steps as step, stepIndex (stepIndex)}
+                {#if stepVisible(step)}
+                  {@const current = stepIndex === lastLiveIndex}
+                  <div class="live-step">
+                    {#if step.reasoningShown && step.reasoning !== ""}
+                      <Reasoning
+                        text={step.reasoning}
+                        live={step.reasoningLive}
+                        startedAt={step.reasoningStarted}
+                        open={liveReasoningOpen[stepIndex] ?? false}
+                        ontoggle={(next) => (liveReasoningOpen[stepIndex] = next)}
+                      />
                     {/if}
-                  {/each}
-                  {#if live.tail.trim() !== ""}
-                    {#if tailFence !== null}
-                      <!-- Open fence: append-only <code> node; horizontal
-                           scroll survives every chunk. -->
-                      <div class="stream-block">
-                        <StreamCode code={tailFence.code} lang={tailFence.lang} />
-                      </div>
-                    {:else}
-                      <!-- Non-fence tail (paragraph, list, table…): patched
-                           in place, so nested scrollables keep their node. -->
-                      <div class="stream-block">
-                        <Markdown source={live.tail} live />
+                    {#if step.revealed && (step.closed.length > 0 || step.tail.trim() !== "")}
+                      <div class="stream-blocks">
+                        {#each step.closed as block, index (index)}
+                          {#if block.trim() !== ""}
+                            <div class="stream-block"><Markdown source={block} /></div>
+                          {/if}
+                        {/each}
+                        {#if step.tail.trim() !== ""}
+                          {#if current && tailFence !== null}
+                            <!-- Open fence: append-only <code> node; horizontal
+                                 scroll survives every chunk. -->
+                            <div class="stream-block">
+                              <StreamCode code={tailFence.code} lang={tailFence.lang} />
+                            </div>
+                          {:else}
+                            <!-- Non-fence tail (paragraph, list, table…): patched
+                                 in place, so nested scrollables keep their node. -->
+                            <div class="stream-block">
+                              <Markdown source={step.tail} live={current} />
+                            </div>
+                          {/if}
+                        {/if}
                       </div>
                     {/if}
-                  {/if}
-                </div>
+                    {#if step.revealed && step.calls.length > 0}
+                      <!-- Plain lines while the reply runs: the events carry no
+                           arguments or results, so there is nothing to open. -->
+                      <ul class="live-chips">
+                        {#each step.calls as call, callIndex (callIndex)}
+                          {@const kept = call.result !== null && (call.result.proposal !== null || call.result.duplicate)}
+                          <li
+                            class="live-chip"
+                            class:error={call.result !== null && !call.result.ok && !call.result.deferred && !kept}
+                            class:deferred={call.result?.deferred === true}
+                          >
+                            {#if call.result?.ok && call.result.sent}
+                              <bdi><RevealedText text={sentLabel(call.result.sent, chats)} /></bdi>
+                            {:else}
+                              <bdi
+                                >{#each slashParts(call.result?.summary ?? call.summary) as part, index (index)}{#if index > 0}<wbr
+                                    />{/if}<RevealedText text={part} />{/each}</bdi
+                              >
+                            {/if}
+                            {#if call.result?.proposal}
+                              {@const what = `${proposalVerb(call.result.proposal)} ${call.result.proposal.path}`}
+                              <span class="live-proposal"
+                                >{" · "}<bdi
+                                  >{#each slashParts(what) as part, index (index)}{#if index > 0}<wbr />{/if}<RevealedText
+                                      text={part}
+                                    />{/each}</bdi
+                                ></span
+                              >
+                            {/if}
+                            {#if call.result === null}<span class="pending" aria-hidden="true">…</span>{/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                {/if}
+              {/each}
+              {#if waitLine !== null && waitBelow}
+                <div class="turn-notice waiting below" role="status"><span>{waitLine}</span></div>
               {/if}
             </div>
           {/if}
@@ -1689,19 +3958,30 @@
               aria-label={generatingKind === "compaction"
                 ? "Compacting older messages"
                 : queuedAtGate
-                  ? "Waiting to send"
-                  : "Generating response"}
+                  ? waitShort.replace("…", "")
+                  : automaticHold !== null
+                    ? holderText(automaticHold.for, chats)
+                    : "Generating response"}
             >
               <span class="spinner"></span>
               {#if generatingKind === "compaction"}
                 <span class="compacting">Compacting…</span>
               {:else if queuedAtGate}
-                <span class="compacting">Waiting to send…</span>
+                <span class="compacting">{waitShort}</span>
+              {:else if automaticHold !== null}
+                <span class="compacting holder">{holderText(automaticHold.for, chats)}…</span>
+              {/if}
+              {#if stepLine !== ""}
+                <span class="steps" aria-hidden="true">{stepLine}</span>
               {/if}
               {#if elapsedLabel !== null}
-                <span class="elapsed">{elapsedLabel}</span>
+                <!-- Ticks every second: out of the status voice. -->
+                <span class="elapsed" aria-hidden="true">{elapsedLabel}</span>
               {/if}
             </div>
+            <!-- The step count's own voice, there from the start of the reply
+                 and changed only by a step. -->
+            <span class="sr-only step-status" role="status">{stepLine}</span>
           {/if}
         </div>
       </div>
@@ -1735,8 +4015,27 @@
     <div class="column bottom">
       {#if sendError}
         <div class="notice" role="alert">
-          <span>{sendError}</span>
+          <span>
+            {@render noticeBody(sendError)}
+            {#if limitLinkFor === sendError}
+              <a
+                class="limit-link"
+                href="/admin"
+                onclick={openAdmin}>{LIMIT_LINK_TEXT}</a
+              >
+            {/if}
+          </span>
           <button class="dismiss" aria-label="Dismiss" onclick={() => (sendError = null)}>
+            ×
+          </button>
+        </div>
+      {/if}
+      {#if toolsNotice !== null}
+        <!-- The tools the next reply is sent with differ from the last
+             reply's: said once above the composer until a reply lands. -->
+        <div class="notice quiet tools-changed" role="status">
+          <span>{toolsNotice}</span>
+          <button class="dismiss" aria-label="Dismiss" onclick={() => (toolsNoticeDismissed = toolsChanged)}>
             ×
           </button>
         </div>
@@ -1744,8 +4043,24 @@
       {#if cancelNotice}
         <!-- A cancel is a user action, not a failure — quiet styling. -->
         <div class="notice quiet" role="status">
-          <span>{cancelNotice}</span>
+          <span>{@render noticeBody(cancelNotice)}</span>
           <button class="dismiss" aria-label="Dismiss" onclick={() => (cancelNotice = null)}>
+            ×
+          </button>
+        </div>
+      {/if}
+      {#if earlierNotice}
+        <div class="notice quiet earlier" role="status">
+          <span>{@render noticeBody(earlierNotice)}</span>
+          <button class="dismiss" aria-label="Dismiss" onclick={() => (earlierNotice = null)}>
+            ×
+          </button>
+        </div>
+      {/if}
+      {#if keptNotice}
+        <div class="notice quiet kept" role="status">
+          <span>{keptNotice}</span>
+          <button class="dismiss" aria-label="Dismiss" onclick={() => (keptNotice = null)}>
             ×
           </button>
         </div>
@@ -1764,7 +4079,7 @@
         <!-- M4: the fit check refused the send; Compact is the remedy, so it
              sits on the notice (disabled with the meter's reason). -->
         <div class="notice overflow" role="alert">
-          <span>{overflowNotice}</span>
+          <span>{@render noticeBody(overflowNotice)}</span>
           <button
             class="act"
             disabled={compactBlocked !== null}
@@ -1829,6 +4144,50 @@
           {/if}
         </div>
       {/if}
+      {#if autoWait !== null}
+        <p class="auto-wait" role="status">{autoWait}</p>
+      {/if}
+      {#if projectId !== null}
+        <!-- What waits here scrolls as one, so on a phone it never squeezes
+             the transcript out. -->
+        <div class="waiting-stack">
+          <WaitingQuestions
+            pieces={inboxShown}
+            answering={answeringShown}
+            {chats}
+            busy={answerBusy}
+            notingId={noteTarget?.id ?? null}
+            onanswer={answerNow}
+            onsendnow={sendArrived}
+            onnote={answerWithNote}
+            ondismissed={questionDismissed}
+            onchanged={() => resyncMessages()}
+            onemptied={() => focusComposer(true)}
+            {onnavigate}
+            hint={relayedHint !== null ? relayedHintId : null}
+          />
+          <WaitingMail
+            pieces={waitingShown}
+            {chats}
+            {onnavigate}
+            ondismissed={mailDismissed}
+            onchanged={() => resyncMessages()}
+            onemptied={() => focusComposer(true)}
+            sendBusy={answerBusy}
+            onsendnow={sendWaitingNow}
+            hint={relayedHint !== null ? relayedHintId : null}
+          />
+          {#if relayedHint !== null}
+            <div class="relayed-hint">
+              <p class="hint-line">{RELAYED_SHORT_HINT}</p>
+              <details class="hint-why">
+                <summary>Why?</summary>
+                <p id={relayedHintId}>{relayedHint}</p>
+              </details>
+            </div>
+          {/if}
+        </div>
+      {/if}
       {#if carriedStubs.length > 0}
         <!-- Handed back by a rollback with no metadata (a new chat's first
              send): still unlinked server-side, sent with the next message. -->
@@ -1858,10 +4217,27 @@
           {context}
           draftChars={draft.length}
           {attachmentTokens}
+          mailTokens={waitingShown.length > 0 ? (context.waiting_mail_estimate ?? 0) : 0}
           disabledReason={compactBlocked}
           plan={compactPlan}
           onCompact={() => void compact()}
         />
+      {/if}
+      <!-- Always here, so the strip's sentence is voiced as it goes up. -->
+      <p class="sr-only" aria-live="polite">{stripSaid}</p>
+      {#if noteTarget !== null}
+        <!-- Answer with a note…: the chat's own next message is the answer;
+             the composer is described by the strip while it is up. -->
+        <div class="answer-strip">
+          <Icon name="mail" />
+          <span id={stripId}>{stripSaid}</span>
+          <button
+            type="button"
+            class="answer-cancel"
+            aria-label={`Cancel answering ${possessive(noteTarget.asker)} question`}
+            onclick={cancelNote}>Cancel</button
+          >
+        </div>
       {/if}
       <Composer
         bind:value={draft}
@@ -1870,16 +4246,22 @@
         {reasoning}
         bind:reasoningLevel
         {uploadTarget}
+        project={projectAttach}
         {vision}
+        {pictureTokens}
         reservedSlots={carriedStubs.length}
+        mentions={mentionContext}
+        carrying={waitingShown.length > 0 || noteTarget !== null}
+        describedby={noteTarget !== null ? stripId : undefined}
         disabled={composerDisabled}
         busy={generating}
+        automatic={generating && automaticHold !== null ? holdHint(automaticHold.for, chats) : null}
         {cancelling}
-        placeholder={generating
+        placeholder={generating && automaticHold === null
           ? generatingKind === "compaction"
             ? "Compacting…"
             : queuedAtGate
-              ? "Waiting to send…"
+              ? waitShort
               : "Generating…"
           : "Message"}
         onsend={send}
@@ -1889,10 +4271,13 @@
     {#if summaryOpen && summary !== null}
       <SummaryDialog {summary} onclose={() => (summaryOpen = false)} />
     {/if}
-    {#if promptOpen && systemPrompt !== null}
+    {#if promptOpen && (systemPrompt !== null || projectId !== null)}
       <SystemPromptViewer
         name={systemPromptName}
         body={systemPrompt}
+        tools={chatTools}
+        project={projectId !== null}
+        hadTools={messages.some((row) => row.role === "tool")}
         onclose={() => (promptOpen = false)}
       />
     {/if}
@@ -1915,12 +4300,15 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    min-height: 0;
+    min-height: min(30dvh, 14rem);
   }
 
   .scroll {
     flex: 1;
     overflow-y: auto;
+    /* The containing block for the transcript's screen-reader-only text:
+       without it that text escapes the scroller and stretches the page. */
+    position: relative;
   }
 
   .column {
@@ -1985,6 +4373,56 @@
     white-space: pre-wrap;
   }
 
+  /* An automatic reply's starting row is the app's, not the user's words:
+   * a neutral surface instead of the user's tint, labelled. */
+  .user-msg.auto {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+  }
+
+  .auto-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--fg-dim);
+  }
+
+  /* The third wait line, where what waits here is listed. */
+  .auto-wait {
+    margin: 0 0 0.5rem;
+    font-size: 0.85rem;
+    color: var(--fg-dim);
+  }
+
+  .relayed-hint {
+    margin: 0 0 0.6rem;
+    font-size: 0.8rem;
+    color: var(--fg-dim);
+  }
+
+  .relayed-hint p {
+    margin: 0;
+  }
+
+  .hint-why summary {
+    cursor: pointer;
+    width: fit-content;
+  }
+
+  .hint-why p {
+    margin-top: 0.25rem;
+  }
+
+  /* Positioned: it scrolls, and holds the lists' hidden text. A floor under
+     the transcript and a cap here keep both on screen, at every width: the
+     lists inside have no cap of their own. */
+  .bottom > .waiting-stack {
+    position: relative;
+    flex-shrink: 1;
+    min-height: 0;
+    max-height: min(30dvh, 20rem);
+    overflow-y: auto;
+  }
+
   .stubs {
     display: flex;
     flex-wrap: wrap;
@@ -2041,9 +4479,38 @@
     color: var(--fg-dim);
   }
 
+  /* The composer's next message answers a question. */
+  .answer-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    margin-bottom: 0.5rem;
+    padding: 0.35rem 0.6rem;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+  }
+
+  .answer-cancel {
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    color: var(--accent-text);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
   .assistant-msg {
     align-self: stretch;
     min-width: 0;
+  }
+
+  /* The running reply's files callout, above its steps. */
+  .live-turn > :global(.changed-files) {
+    margin-bottom: 0.6rem;
   }
 
   .day-sep {
@@ -2128,11 +4595,120 @@
     gap: 0.9rem;
   }
 
+  /* A live turn's steps: each request's strip, text and chips in order. */
+  .live-step + .live-step {
+    margin-top: 0.6rem;
+  }
+
+  .live-chips,
+  .chips {
+    list-style: none;
+    margin: 0.5rem 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .live-chip {
+    font-size: 0.85rem;
+    color: var(--fg-dim);
+    padding-left: 0.6rem;
+    border-left: 2px solid var(--border);
+    overflow-wrap: anywhere;
+  }
+
+  .live-chip.error {
+    border-left-style: dashed;
+  }
+
+  /* Not run yet: muted like every live chip, never dashed as a failure. */
+  .live-chip.deferred {
+    font-style: italic;
+  }
+
+  /* A file named in a notice: its link, in the notice's own colour. */
+  .file-link {
+    color: inherit;
+    font-weight: 600;
+  }
+
+  .tool.undo[aria-disabled="true"] {
+    cursor: default;
+  }
+
+  .turn-notice.below {
+    margin: 0.6rem 0 0;
+  }
+
+  /* Under a fold with no answer the column's gap spaces it. */
+  .messages > .turn-notice {
+    margin-bottom: 0;
+  }
+
+  /* A stored tool turn's steps, folded to one line above its answer. */
+  .tool-fold {
+    align-self: stretch;
+    min-width: 0;
+  }
+
+  .fold-toggle {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.4rem;
+    min-height: 1.75rem;
+    max-width: 100%;
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--fg-dim);
+    font: inherit;
+    font-size: 0.85rem;
+    padding: 0.2rem 0.6rem;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .fold-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .fold-toggle .arrow {
+    font-size: 0.75rem;
+  }
+
+  .fold-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+    margin-top: 0.6rem;
+    padding-left: 0.75rem;
+    border-left: 2px solid var(--border);
+  }
+
+  .steps {
+    font-size: 0.85rem;
+    color: var(--fg-dim);
+  }
+
+  .limit-link {
+    color: inherit;
+    font-weight: 600;
+  }
+
   .truncated {
     margin-top: 0.35rem;
     font-size: 0.8rem;
     font-style: italic;
     color: var(--fg-dim);
+  }
+
+  /* Under a reply whose proposals wait: what it changed, plainly. */
+  .unapplied-line {
+    margin: 0.4rem 0 0;
+    font-size: 0.85rem;
+    color: var(--accent-text);
   }
 
   .generating {
@@ -2146,6 +4722,15 @@
     font-size: 0.8rem;
     color: var(--fg-dim);
     font-variant-numeric: tabular-nums;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .spinner {
@@ -2196,8 +4781,18 @@
     background: var(--bg-hover);
   }
 
+  /* A column that gives way only in what waits: on a short screen the
+     transcript keeps its floor, the composer and the notices their height,
+     and the waiting stack takes what room the activity bar above leaves. */
   .bottom {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
     padding-bottom: 1rem;
+  }
+
+  .bottom > :global(*) {
+    flex-shrink: 0;
   }
 
   .notice {

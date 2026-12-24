@@ -6,6 +6,7 @@ forbids). Expectations are literal here — asserting against
 ``main.SECURITY_HEADERS`` would pin the constant to itself."""
 
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -200,3 +201,175 @@ async def test_api_json_responses_are_private_no_store(
     listed = await client.get("/api/conversations", headers=as_user("alice"))
     assert listed.status_code == 200
     assert listed.headers["cache-control"] == "private, no-store"
+
+
+async def test_the_stream_upload_route_takes_octet_stream_with_the_header_only(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    """M9.2a: the project file upload is the one route taking a raw
+    ``application/octet-stream`` body, and only with the upload header;
+    octet-stream is 415 everywhere else, and the stream route refuses JSON
+    and multipart. Every short-circuit carries the security headers."""
+    response = await client.post("/api/projects", json={"name": "P"}, headers=as_user("alice"))
+    url = f"/api/projects/{response.json()['id']}/files"
+    identity = as_user("alice")
+    octet = {"Content-Type": "application/octet-stream"}
+    named = {"X-Bungalow-Filename": "a.txt"}
+
+    ok = await client.post(url, content=b"hi", headers=identity | octet | named | UPLOAD_HEADERS)
+    assert ok.status_code == 201, ok.text
+    assert_security_headers(ok)
+
+    ungated = await client.post(url, content=b"hi", headers=identity | octet | named)
+    assert ungated.status_code == 403
+    assert ungated.json() == {"detail": "missing upload header"}
+    assert_security_headers(ungated)
+
+    for refused in (
+        await client.post(url, json={"x": 1}, headers=identity | UPLOAD_HEADERS),
+        await client.post(
+            url, files={"file": ("a.txt", b"hi", "text/plain")}, headers=identity | UPLOAD_HEADERS
+        ),
+        await client.post(url, content=b"hi", headers=identity | named),  # no type at all
+    ):
+        assert refused.status_code == 415
+        assert refused.json() == {"detail": "Content-Type must be application/octet-stream"}
+        assert_security_headers(refused)
+
+    for elsewhere in ("/api/attachments", "/api/prompts", f"{url}/extra", "/api/projects"):
+        response = await client.post(
+            elsewhere, content=b"hi", headers=identity | octet | UPLOAD_HEADERS
+        )
+        assert response.status_code == 415, elsewhere
+        assert response.json() == {"detail": "Content-Type must be application/json"}
+    # The stream route is POST only: a PUT there is an ordinary JSON-only request.
+    put = await client.put(url, content=b"hi", headers=identity | octet | UPLOAD_HEADERS)
+    assert put.status_code == 415
+    # Cross-site is refused before any of this.
+    cross = await client.post(
+        url,
+        content=b"hi",
+        headers=identity | octet | named | UPLOAD_HEADERS | {"Sec-Fetch-Site": "cross-site"},
+    )
+    assert cross.status_code == 403
+    assert cross.json() == {"detail": "cross-site request rejected"}
+
+
+def test_upload_route_and_kind_matchers() -> None:
+    from bungalow.security import upload_kind, upload_route
+
+    assert upload_route("POST", "/api/attachments") == "multipart"
+    assert upload_route("POST", "/api/projects/p1/files") == "stream"
+    for method, path in (
+        ("PUT", "/api/projects/p1/files"),
+        ("POST", "/api/projects/p1/files/x"),
+        ("POST", "/api/projects//files"),
+        ("POST", "/api/projects/a/b/files"),
+        ("POST", "/api/attachments/x"),
+    ):
+        assert upload_route(method, path) is None, (method, path)
+    gate = {"x-bungalow-upload": "1"}
+    stream = {"content-type": "application/octet-stream"}
+    multipart = {"content-type": "multipart/form-data; boundary=x"}
+    assert upload_kind("POST", "/api/projects/p/files", stream | gate) == "stream"
+    assert upload_kind("POST", "/api/attachments", multipart | gate) == "multipart"
+    assert upload_kind("POST", "/api/projects/p/files", stream) is None
+    assert upload_kind("POST", "/api/projects/p/files", multipart | gate) is None
+    assert upload_kind("POST", "/api/attachments", stream | gate) is None
+    json_type = {"content-type": "application/json"}
+    assert upload_kind("POST", "/api/attachments", json_type | gate) is None
+
+
+# --- lone surrogates -----------------------------------------------------------
+
+
+async def test_a_lone_surrogate_anywhere_in_a_json_body_is_a_422_not_a_500(
+    app: FastAPI,
+) -> None:
+    """M9.2a: one guard ahead of every route. A lone surrogate can't be
+    bound by SQLite, and a validation error echoing one can't be encoded:
+    each value below was a bare 500 without the security headers. A key
+    counts too, and so do the raw bytes of an encoded surrogate (JSON
+    decodes them)."""
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        alice = as_user("alice") | {"Content-Type": "application/json"}
+        created = await client.post("/api/projects", json={"name": "P"}, headers=alice)
+        project = f"/api/projects/{created.json()['id']}"
+        cases = [
+            ("POST", f"{project}/folders", rb'{"name": "x", "on_conflict": "\ud800"}'),
+            ("POST", f"{project}/folders", rb'{"parent_id": "\ud800"}'),
+            ("POST", f"{project}/files/check", rb'{"files": [{"dir": "\ud800"}]}'),
+            ("POST", "/api/projects", b'{"name": "\\ud800' + b"a" * 300 + b'"}'),
+            ("POST", "/api/prompts", rb'{"name": "n", "body": "b\udfff"}'),
+            ("PUT", project, rb'{"name": "ok", "\ud800": 1}'),  # a key
+            ("POST", "/api/prompts", b'{"name": "n", "body": "raw \xed\xa0\x80"}'),
+        ]
+        for method, path, body in cases:
+            response = await client.request(method, path, content=body, headers=alice)
+            assert response.status_code == 422, (path, body, response.text)
+            assert response.json()["detail"] == {
+                "error": "bad_character",
+                "message": "The request contains a character that can't be stored.",
+            }
+            assert_security_headers(response)
+        # The controls: the same shapes without the surrogate get the route's own answer.
+        wrong = await client.post(
+            f"{project}/folders", json={"name": "x", "on_conflict": "zzz"}, headers=alice
+        )
+        assert wrong.status_code == 422 and isinstance(wrong.json()["detail"], list)
+        paired = await client.post(
+            "/api/prompts", content=rb'{"name": "n", "body": "\ud83d\ude00"}', headers=alice
+        )
+        assert paired.status_code == 201, paired.text  # a pair is one character
+        # Upload bodies are never read by the guard.
+        streamed = await client.post(
+            f"{project}/files",
+            content=b"\xed\xa0\x80",
+            headers=as_user("alice")
+            | UPLOAD_HEADERS
+            | {"Content-Type": "application/octet-stream", "X-Bungalow-Filename": "s.bin"},
+        )
+        assert streamed.status_code == 201, streamed.text
+
+
+async def test_a_lone_surrogate_in_a_path_value_is_a_422(app: FastAPI) -> None:
+    """Servers decode the path with replacement characters, so only a raw
+    ASGI scope can carry one; the guard covers path and query values all
+    the same. A JSON-typed request whose client is gone before the guard
+    reads its body is no error of the guard's."""
+
+    async def get(path: str, json_type: bool = False, gone: bool = False) -> int:
+        headers = [(k.lower().encode(), v.encode()) for k, v in as_user("alice").items()]
+        if json_type:
+            headers.append((b"content-type", b"application/json"))
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("utf-8", "surrogatepass"),
+            "query_string": b"",
+            "root_path": "",
+            "headers": headers,
+            "client": ("127.0.0.1", 1),
+            "server": ("t", 80),
+        }
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            if gone:
+                return {"type": "http.disconnect"}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        await app(scope, receive, send)
+        return int(sent[0]["status"])
+
+    assert await get("/api/projects/\ud800/folders/root") == 422
+    assert await get("/api/projects/\ufffd/folders/root") == 404  # the control
+    assert await get("/api/projects/\ufffd/folders/root", json_type=True, gone=True) == 404

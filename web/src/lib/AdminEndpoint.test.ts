@@ -79,7 +79,13 @@ function callsTo(method: string, path: string): Call[] {
 
 /* ---- fixtures ---------------------------------------------------------------- */
 
-const admin: Me = { uid: "u1", username: "root", is_admin: true };
+const admin: Me = {
+  uid: "u1",
+  username: "root",
+  is_admin: true,
+  may_create_projects: true,
+  modes: { project: true },
+};
 
 const endpointA: AdminEndpointRow = {
   id: "e1",
@@ -160,6 +166,7 @@ function row(model: string, extra: Partial<ModelSettings> = {}): ModelSettings {
     enabled: false,
     context_length: 32768,
     vision: false,
+    tools: false,
     max_output_tokens: 4096,
     display_name: null,
     ...ALWAYS_ON,
@@ -447,6 +454,12 @@ function verifiedBadgeOf(model: string): HTMLElement {
   return badge;
 }
 
+/* A proposal row's value, by its label. */
+function proposalValue(label: string): string | null {
+  const dt = [...document.querySelectorAll(".proposal dt")].find((node) => node.textContent === label);
+  return dt?.nextElementSibling?.textContent ?? null;
+}
+
 function modelForm(): HTMLFormElement {
   const form = document.querySelector<HTMLFormElement>("form.model-form");
   if (form === null) throw new Error("no model form open");
@@ -568,6 +581,8 @@ describe("reasoning struct editor", () => {
       enabled: false,
       context_length: 8192,
       vision: false,
+      tools: false,
+      tool_pictures: false,
       display_name: null,
       reasoning_shape: "switch",
       reasoning_levels: ["off", "on"],
@@ -751,7 +766,7 @@ describe("configuration wizard", () => {
     run.click();
     flushSync();
     expect(confirmSpy).toHaveBeenCalledTimes(1);
-    expect(String(confirmSpy.mock.calls[0][0])).toMatch(/45 requests/);
+    expect(String(confirmSpy.mock.calls[0][0])).toMatch(/About 70 requests/);
     await until(() => text().includes("expect 4–8"), "the running state");
     /* The run renders in the non-modal panel, opened by the page's
      * navigate (the URL names it); the row's button now shows the state and
@@ -762,7 +777,7 @@ describe("configuration wizard", () => {
     expect(run.textContent?.trim()).toBe("Running…");
     /* Nothing has finished yet: step 1 is the one in flight, the rest queued. */
     expect(document.querySelectorAll(".wizard .step.state-running")).toHaveLength(1);
-    expect(document.querySelectorAll(".wizard .step.state-queued")).toHaveLength(6);
+    expect(document.querySelectorAll(".wizard .step.state-queued")).toHaveLength(8);
     expect(text()).toContain("Elapsed 0:00");
     /* The clock sits in its own block-level span, on its own line at every width. */
     expect(document.querySelector(".running .clock")?.textContent?.trim()).toBe("Elapsed 0:00.");
@@ -875,6 +890,8 @@ describe("configuration wizard", () => {
       enabled: true,
       context_length: 32768,
       vision: false,
+      tools: false,
+      tool_pictures: false,
       max_output_tokens: 4096,
       display_name: null,
       ...DIAL,
@@ -976,6 +993,8 @@ describe("configuration wizard", () => {
       "pass",
       "pass",
       "running",
+      "queued",
+      "queued",
       "queued",
       "queued",
       "queued",
@@ -1197,6 +1216,16 @@ describe("cap-parameter chips", () => {
     });
     await until(() => text().includes("Saved."), "the saved note");
     expect(input.value).toBe("max_new_tokens");
+  });
+
+  it("the usage box's hint says models on the endpoint can't change project files while it is off", async () => {
+    await mountWithDetail();
+    const box = field<HTMLInputElement>("send_include_usage");
+    const hint = box.closest("label")!.nextElementSibling!;
+    expect(hint.classList.contains("hint")).toBe(true);
+    expect(hint.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "Asks the engine to report token usage on streamed replies. Turn off only for a shim that rejects the option. Models on this endpoint can't change project files while it is off.",
+    );
   });
 });
 
@@ -1532,7 +1561,7 @@ describe("WizardReport", () => {
     expect(text()).toContain("Not measurable this run: vision");
     const proposal = document.querySelector(".proposal")!;
     expect(proposal.textContent).toContain("high");
-    expect(proposal.querySelectorAll("dd")[proposal.querySelectorAll("dd").length - 2].textContent).toBe("true");
+    expect(proposalValue("Replay prior reasoning")).toBe("true");
     buttonByText("Use proposal").click();
     expect(onuse).toHaveBeenCalledWith(REPLAY_RUN.proposed);
   });
@@ -1576,11 +1605,13 @@ describe("WizardReport", () => {
       ],
     });
     const steps = [...document.querySelectorAll(".step")];
-    expect(steps).toHaveLength(7);
+    expect(steps).toHaveLength(9);
     expect(steps.map((step) => step.querySelector(".status")?.textContent?.trim())).toEqual([
       "pass",
       "pass",
       "running",
+      "queued",
+      "queued",
       "queued",
       "queued",
       "queued",
@@ -1604,7 +1635,7 @@ describe("WizardReport", () => {
     expect(live).toHaveLength(1);
     expect(live[0].className).toContain("sr-status");
     expect(live[0].textContent).toContain("Configuration wizard running for replay-dial");
-    expect(live[0].textContent).toContain("step 2 of 7: Cap parameter");
+    expect(live[0].textContent).toContain("step 2 of 9: Cap parameter");
     expect(live[0].textContent).not.toContain("Elapsed");
     expect(live[0].querySelector(".steps")).toBeNull();
     expect(text()).toContain("Elapsed 0:00");
@@ -1740,7 +1771,11 @@ describe("M5.7: runs survive navigation", () => {
     document.body.innerHTML = "";
     component = mount(AdminEndpoint, {
       target: document.body,
-      props: { me: { uid: "u2", username: "other", is_admin: true }, navigate, endpointId: "e1" },
+      props: {
+        me: { uid: "u2", username: "other", is_admin: true, may_create_projects: true, modes: { project: true } },
+        navigate,
+        endpointId: "e1",
+      },
     });
     await until(
       () =>
@@ -2287,5 +2322,477 @@ describe("M5.8: report lifecycle and the Edit toggle", () => {
     buttonByText("Edit", modelRow("gamma")).click();
     flushSync();
     expect(modelForm().querySelector("h3")?.textContent).toBe("gamma");
+  });
+});
+
+/* ---- The tools capability --------------------------------------------------------- */
+
+describe("the Tools capability", () => {
+  const WIZARD = "/api/admin/endpoints/e1/models/beta/wizard";
+  const WARNING =
+    "The last check found this model doesn't handle tool calls. Project chats on it may fail or ignore files.";
+
+  /* A run measured after the tools step: its eighth step and proposal. */
+  function toolsRun(step: { status: "pass" | "fail" | "info" | "inconclusive"; detail: string }, tools: boolean, unmeasured: string[] = []): WizardRun {
+    return {
+      ran_at: "2026-09-28T09:00:00Z",
+      report: {
+        steps: [
+          ...GPT_OSS_RUN.report.steps.slice(0, 6),
+          {
+            id: "tools",
+            status: step.status,
+            detail: step.detail,
+            data: {
+              tool: "get_code_word",
+              matrix: {
+                medium: {
+                  fragment: { reasoning_effort: "medium" },
+                  baseline: { outcome: "present", chars: 0 },
+                  cold: { outcome: "answered", detail: "" },
+                  warm: { outcome: step.status === "pass" ? "answered" : "no call", detail: "" },
+                  outcome: step.status === "pass" ? "answered" : "no call",
+                },
+              },
+              overhead: { measured: 402, reckoned: 990 },
+              usage_seen: false,
+            },
+          },
+          GPT_OSS_RUN.report.steps[6],
+        ],
+        endpoint_flags: [],
+      },
+      proposed: { ...DIAL, vision: false, tools },
+      unmeasured,
+    };
+  }
+
+  function withStored(run: WizardRun, settings: Partial<ModelSettings> = {}): AdminEndpointDetail {
+    const detail = detailA();
+    return {
+      ...detail,
+      models: detail.models.map((entry) =>
+        entry.model === "beta"
+          ? {
+              ...entry,
+              settings: row("beta", { enabled: true, ...settings }),
+              runs: { ...entry.runs, wizard: { running: false, started_at: null, ran_at: run.ran_at } },
+            }
+          : entry,
+      ),
+    };
+  }
+
+  async function openBetaWith(run: WizardRun, settings: Partial<ModelSettings> = {}): Promise<HTMLFormElement> {
+    on("GET", new RegExp(`^${WIZARD}$`), () => ({ body: { running: false, started_at: null, steps: [], run } }));
+    await mountWithDetail(withStored(run, settings));
+    await until(() => callsTo("GET", WIZARD).length === 1, "the stored report");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    return modelForm();
+  }
+
+  function warning(form: ParentNode = document): string | null {
+    return form.querySelector(".tools-warning")?.textContent?.replace(/\s+/g, " ").trim() ?? null;
+  }
+
+  it("a box beside Vision, seeded from the row; the PUT sends it both ways; the table has a column", async () => {
+    await mountWithDetail({
+      ...detailA(),
+      models: [
+        { model: "beta", status: "ok", enabled: true, settings: row("beta", { enabled: true, tools: true }), runs: noRuns() },
+        { model: "gamma", status: "ok", enabled: true, settings: row("gamma", { enabled: true }), runs: noRuns() },
+      ],
+    });
+    const headers = [...document.querySelectorAll(".models thead th")].map((th) => th.textContent?.trim());
+    expect(headers).toEqual(["Model", "Status", "Enabled", "Context", "Vision", "Tools", "Reasoning", "Actions"]);
+    const toolsCell = (model: string) => modelRow(model).querySelector('td[data-label="Tools"]')?.textContent?.trim();
+    expect([toolsCell("beta"), toolsCell("gamma")]).toEqual(["yes", "no"]);
+    on("PUT", /^\/api\/admin\/endpoints\/e1\/models\/beta$/, (call) => ({ body: { ...row("beta"), ...(call.body as object) } }));
+
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    const form = modelForm();
+    const box = field<HTMLInputElement>("tools", form);
+    expect(box.checked).toBe(true);
+    expect(box.closest("label")?.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "Tools — project chats may read the project's files through tool calls",
+    );
+    /* Right after Vision, in the same kind of row. */
+    const checks = [...form.querySelectorAll('label.check input[type="checkbox"]')].map((input) => (input as HTMLInputElement).name);
+    expect(checks.slice(0, 3)).toEqual(["enabled", "vision", "tools"]);
+    /* No run behind it: no warning, nothing it describes. */
+    expect(warning(form)).toBeNull();
+    expect(box.hasAttribute("aria-describedby")).toBe(false);
+
+    box.click();
+    flushSync();
+    buttonByText("Save model", form).click();
+    await until(() => callsTo("PUT", "/api/admin/endpoints/e1/models/beta").length === 1, "the PUT");
+    expect((callsTo("PUT", "/api/admin/endpoints/e1/models/beta")[0].body as { tools: boolean }).tools).toBe(false);
+    await until(() => toolsCell("beta") === "no", "the column from the reply");
+  });
+
+  it("warns under the box when the last check refused tools or found them ignored — and describes the box by it", async () => {
+    const form = await openBetaWith(toolsRun({ status: "fail", detail: "the engine refused a request with tools (HTTP 500)" }, false));
+    expect(warning(form)).toBe(WARNING);
+    const box = field<HTMLInputElement>("tools", form);
+    expect(document.getElementById(box.getAttribute("aria-describedby") ?? "")?.textContent?.replace(/\s+/g, " ").trim()).toBe(WARNING);
+    /* The warning never locks the box: the form stands on its own. */
+    expect(box.disabled).toBe(false);
+    box.click();
+    flushSync();
+    expect(box.checked).toBe(true);
+    expect(warning(form)).toBe(WARNING);
+
+    if (component !== null) unmount(component);
+    component = null;
+    document.body.innerHTML = "";
+    routes = [];
+    calls.length = 0;
+    const info = await openBetaWith(toolsRun({ status: "info", detail: "accepted, not honoured: no call" }, false));
+    expect(warning(info)).toBe(WARNING);
+  });
+
+  it("no warning after a check that couldn't measure tools, one that passed, or one from before the step", async () => {
+    const cases: Array<[string, WizardRun]> = [
+      ["unmeasured", toolsRun({ status: "fail", detail: "HTTP 503 — the model is restarting" }, false, ["tools"])],
+      ["inconclusive", toolsRun({ status: "inconclusive", detail: "cut at the output cap" }, false, ["tools"])],
+      ["passed", toolsRun({ status: "pass", detail: "called and answered" }, true)],
+      ["older run", GPT_OSS_RUN],
+    ];
+    for (const [what, run] of cases) {
+      const form = await openBetaWith(run);
+      expect(warning(form), what).toBeNull();
+      if (component !== null) unmount(component);
+      component = null;
+      document.body.innerHTML = "";
+      routes = [];
+      calls.length = 0;
+    }
+  });
+
+  it("the report's eighth step: levels as rows, no overhead, the no-usage caveat; the proposal's Tools; Use proposal ticks it", async () => {
+    /* The detail as wizard.py words a pass: the caveat is stepNote's alone. */
+    const run = toolsRun({ status: "pass", detail: "called the tool and answered from its result at every level (medium answered)" }, true);
+    const form = await openBetaWith(run);
+    expect(field<HTMLInputElement>("tools", form).checked).toBe(false);
+    buttonByText("Report ready", modelRow("beta")).click();
+    flushSync();
+    await until(() => document.querySelector("dialog.panel.wizard-panel .wizard") !== null, "the report");
+    const steps = [...document.querySelectorAll(".wizard .step")];
+    expect(steps.map((step) => step.querySelector(".label")?.textContent)).toEqual([
+      "Reachability",
+      "Cap parameter",
+      "Streaming + usage",
+      "Reasoning shape",
+      "Vision",
+      "Replay prior reasoning",
+      "Tool calls",
+      "Context length",
+    ]);
+    const tools = steps[6];
+    expect(tools.querySelector("thead th")?.textContent).toBe("Level");
+    expect([...tools.querySelectorAll("tbody td")].map((td) => td.textContent)).toEqual(["medium", "answered", "answered", "answered"]);
+    expect(tools.textContent).toContain("Truncation can't be detected on this endpoint (no usage).");
+    expect(tools.textContent!.toLowerCase().split("truncation can't be detected")).toHaveLength(2);
+    expect(tools.textContent).not.toMatch(/overhead|402|990|usage_seen/);
+    /* The shape step still says Form (control). */
+    expect(steps[3].querySelector("thead th")?.textContent).toBe("Form");
+    const proposal = document.querySelector(".wizard .proposal")!;
+    const dts = [...proposal.querySelectorAll("dt")].map((dt) => dt.textContent);
+    expect(dts.slice(-4)).toEqual(["Vision", "Tools", "Tool pictures", "Cost per picture"]);
+    expect(proposalValue("Tools")).toBe("true");
+    expect(text()).toContain("Up to about 70 requests, like the first run.");
+    buttonByText("Use proposal", proposal).click();
+    flushSync();
+    expect(field<HTMLInputElement>("tools", modelForm()).checked).toBe(true);
+  });
+
+  it("a run that couldn't measure tools says the proposal keeps the current setting, as its Tools row shows", async () => {
+    const run = toolsRun(
+      {
+        status: "fail",
+        detail:
+          "the model couldn't be measured (a timeout, an error or a gateway's refusal) (medium no call; no call at medium) — the current setting is carried, unmeasured",
+      },
+      true,
+      ["tools"],
+    );
+    await openBetaWith(run, { tools: true });
+    buttonByText("Report ready", modelRow("beta")).click();
+    flushSync();
+    await until(() => document.querySelector("dialog.panel.wizard-panel .wizard") !== null, "the report");
+    const line = () => document.querySelector(".wizard .unmeasured")?.textContent?.replace(/\s+/g, " ").trim();
+    expect(line()).toBe("Not measurable this run: tools — the proposal keeps the current setting there.");
+    expect(proposalValue("Tools")).toBe("true");
+  });
+
+  it("an older report shows Tools as not measured, and Use proposal leaves the box as it was", async () => {
+    const form = await openBetaWith(GPT_OSS_RUN, { tools: true });
+    expect(field<HTMLInputElement>("tools", form).checked).toBe(true);
+    buttonByText("Report ready", modelRow("beta")).click();
+    flushSync();
+    await until(() => document.querySelector("dialog.panel.wizard-panel .wizard") !== null, "the report");
+    const proposal = document.querySelector(".wizard .proposal")!;
+    expect(proposalValue("Tools")).toBe("—");
+    expect(proposalValue("Tool pictures")).toBe("—");
+    expect(proposalValue("Cost per picture")).toBe("—");
+    buttonByText("Use proposal", proposal).click();
+    flushSync();
+    expect(field<HTMLInputElement>("tools", modelForm()).checked).toBe(true);
+  });
+
+  /* The picture step's data as wizard.py reports it: per level a control
+   * and the trials run, stopping at the first picture not seen. */
+  function pictureData(last: string, usage: Record<string, number> | null): Record<string, unknown> {
+    const sample = { outcome: "absent", chars: 0, finish_reason: "stop", channel: null, status: 200, detail: "", usage };
+    const trial = (outcome: string) => ({
+      kind: "split",
+      pictures: 1,
+      outcome,
+      named: outcome === "seen",
+      in_order: outcome === "seen",
+      per_picture: usage === null ? null : 268,
+      request: sample,
+      retry: null,
+    });
+    return {
+      tool: "show_picture",
+      size: [1448, 2048],
+      rounds: 3,
+      matrix: {
+        medium: {
+          fragment: { reasoning_effort: "medium" },
+          control: sample,
+          trials: last === "seen" ? Array.from({ length: 6 }, () => trial("seen")) : [trial("seen"), trial(last)],
+          seen: last === "seen" ? 6 : 1,
+          outcome: last,
+        },
+      },
+      cost: { measured: usage === null ? null : 268, picture_tokens: usage === null ? null : 1024 },
+    };
+  }
+
+  /* A run measured after the picture step: tools passed, then its ninth step. */
+  function picturesRun(
+    step: { status: "pass" | "fail" | "info" | "skipped" | "inconclusive"; detail: string; data?: Record<string, unknown> },
+    proposed: { tool_pictures?: boolean; picture_tokens?: number | null } = {},
+    unmeasured: string[] = [],
+  ): WizardRun {
+    const tools = toolsRun({ status: "pass", detail: "called the tool and answered from its result at every level (medium answered)" }, true);
+    return {
+      ...tools,
+      report: {
+        ...tools.report,
+        steps: [
+          ...tools.report.steps.slice(0, 7),
+          {
+            id: "tool_pictures",
+            status: step.status,
+            detail: step.detail,
+            data: step.data ?? pictureData(step.status === "pass" ? "seen" : "not seen", { prompt_tokens: 1300 }),
+          },
+          tools.report.steps[7],
+        ],
+      },
+      proposed: { ...DIAL, vision: true, tools: true, ...proposed },
+      unmeasured,
+    };
+  }
+
+  const PICTURES_WARNING =
+    "The last check found this model doesn't see pictures in tool results. Project chats on it may misread or ignore the files it views.";
+
+  function picturesBox(form: ParentNode = modelForm()): HTMLInputElement | null {
+    return form.querySelector<HTMLInputElement>('[name="tool_pictures"]');
+  }
+
+  function squashed(el: Element | null | undefined): string | null {
+    return el?.textContent?.replace(/\s+/g, " ").trim() ?? null;
+  }
+
+  it("Tool pictures: a box under Tools, shown only while Tools is on, seeded from the row; the PUT sends it, and off with Tools off", async () => {
+    await mountWithDetail({
+      ...detailA(),
+      models: [
+        {
+          model: "beta",
+          status: "ok",
+          enabled: true,
+          settings: row("beta", { enabled: true, vision: true, tools: true, tool_pictures: true, picture_tokens: 3712 }),
+          runs: noRuns(),
+        },
+        { model: "gamma", status: "ok", enabled: true, settings: row("gamma", { enabled: true }), runs: noRuns() },
+      ],
+    });
+    on("PUT", /^\/api\/admin\/endpoints\/e1\/models\/(beta|gamma)$/, (call) => ({ body: { ...row("beta"), ...(call.body as object) } }));
+    buttonByText("Edit", modelRow("beta")).click();
+    flushSync();
+    const form = modelForm();
+    const box = picturesBox(form)!;
+    expect(box.checked).toBe(true);
+    expect(squashed(box.closest("label"))).toBe("Tool pictures — project chats may also see the project's images and PDF pages");
+    const checks = [...form.querySelectorAll('label.check input[type="checkbox"]')].map((input) => (input as HTMLInputElement).name);
+    expect(checks.slice(0, 4)).toEqual(["enabled", "vision", "tools", "tool_pictures"]);
+    /* The measured cost beside it, and the box described by it. */
+    const badge = form.querySelector(".badge.cost")!;
+    expect(squashed(badge)).toBe("about 3,712 tokens per picture");
+    expect(badge.classList.contains("unmeasured")).toBe(false);
+    expect(box.getAttribute("aria-describedby")).toBe(badge.id);
+    expect(form.querySelector(".pictures-warning")).toBeNull();
+
+    /* Tools off: the box goes, and the PUT says off; the form still holds it. */
+    field<HTMLInputElement>("tools", form).click();
+    flushSync();
+    expect(picturesBox(form)).toBeNull();
+    expect(form.querySelector(".badge.cost")).toBeNull();
+    field<HTMLInputElement>("tools", form).click();
+    flushSync();
+    expect(picturesBox(form)?.checked).toBe(true);
+    field<HTMLInputElement>("tools", form).click();
+    flushSync();
+    buttonByText("Save model", form).click();
+    await until(() => callsTo("PUT", "/api/admin/endpoints/e1/models/beta").length === 1, "the PUT");
+    const body = callsTo("PUT", "/api/admin/endpoints/e1/models/beta")[0].body as Record<string, unknown>;
+    expect([body.tools, body.tool_pictures, body.picture_tokens]).toEqual([false, false, 3712]);
+
+    /* A row without it: tools on shows an empty box, and unmeasured cost. */
+    await until(() => document.querySelector("form.model-form") === null, "the form to close");
+    buttonByText("Edit", modelRow("gamma")).click();
+    flushSync();
+    expect(picturesBox()).toBeNull();
+    field<HTMLInputElement>("tools", modelForm()).click();
+    flushSync();
+    expect(picturesBox()?.checked).toBe(false);
+    const unmeasured = modelForm().querySelector(".badge.cost")!;
+    expect(squashed(unmeasured)).toBe("not measured, counted as 1,024 tokens per picture");
+    expect(unmeasured.classList.contains("unmeasured")).toBe(true);
+    /* Vision off: said beside the box, never locked. */
+    expect(squashed(picturesBox()!.closest("label"))).toContain("(needs Vision)");
+    expect(picturesBox()!.disabled).toBe(false);
+    picturesBox()!.click();
+    flushSync();
+    buttonByText("Save model", modelForm()).click();
+    await until(() => callsTo("PUT", "/api/admin/endpoints/e1/models/gamma").length === 1, "the second PUT");
+    const second = callsTo("PUT", "/api/admin/endpoints/e1/models/gamma")[0].body as Record<string, unknown>;
+    expect([second.tools, second.tool_pictures]).toEqual([true, true]);
+    expect("picture_tokens" in second).toBe(false);
+  });
+
+  it("warns under the Tool pictures box when the last picture check failed — and describes the box by it", async () => {
+    const form = await openBetaWith(
+      picturesRun({ status: "fail", detail: "the model didn't name the picture's colours (medium wrong colours)" }, { tool_pictures: false }),
+      { vision: true, tools: true, tool_pictures: true },
+    );
+    const warning = form.querySelector(".pictures-warning")!;
+    expect(squashed(warning)).toBe(PICTURES_WARNING);
+    const box = picturesBox(form)!;
+    expect(box.getAttribute("aria-describedby")?.split(" ")).toEqual([form.querySelector(".badge.cost")!.id, warning.id]);
+    expect(box.disabled).toBe(false);
+    /* The tools warning is not the pictures one. */
+    expect(form.querySelector(".tools-warning")).toBeNull();
+  });
+
+  it("no pictures warning after a picture check skipped, unmeasured or passed, or one from before the step", async () => {
+    const cases: Array<[string, WizardRun]> = [
+      ["skipped", picturesRun({ status: "skipped", detail: "needs vision and tools" }, { tool_pictures: false })],
+      ["unmeasured", picturesRun({ status: "fail", detail: "HTTP 503" }, { tool_pictures: true }, ["tool_pictures"])],
+      ["passed", picturesRun({ status: "pass", detail: "named both colours in order at every level" }, { tool_pictures: true, picture_tokens: 1024 })],
+      ["older run", toolsRun({ status: "pass", detail: "called and answered" }, true)],
+    ];
+    for (const [what, run] of cases) {
+      const form = await openBetaWith(run, { vision: true, tools: true, tool_pictures: true });
+      expect(form.querySelector(".pictures-warning"), what).toBeNull();
+      if (component !== null) unmount(component);
+      component = null;
+      document.body.innerHTML = "";
+      routes = [];
+      calls.length = 0;
+    }
+  });
+
+  it("the report's picture step: levels as rows of pictures seen, no raw figures; the proposal's rows; Use proposal ticks the box and sets the cost", async () => {
+    const run = picturesRun(
+      {
+        status: "pass",
+        detail: "named every picture's colours in order at every level (medium 6/6 seen); a 1448×2048 picture costs about 268 prompt tokens, counted as 1024",
+      },
+      { tool_pictures: true, picture_tokens: 1024 },
+    );
+    const form = await openBetaWith(run, { vision: true, tools: true });
+    expect(picturesBox(form)?.checked).toBe(false);
+    expect(squashed(form.querySelector(".badge.cost"))).toBe("not measured, counted as 1,024 tokens per picture");
+    buttonByText("Report ready", modelRow("beta")).click();
+    flushSync();
+    await until(() => document.querySelector("dialog.panel.wizard-panel .wizard") !== null, "the report");
+    const steps = [...document.querySelectorAll(".wizard .step")];
+    expect(steps.map((step) => step.querySelector(".label")?.textContent)).toEqual([
+      "Reachability",
+      "Cap parameter",
+      "Streaming + usage",
+      "Reasoning shape",
+      "Vision",
+      "Replay prior reasoning",
+      "Tool calls",
+      "Tool pictures",
+      "Context length",
+    ]);
+    const pictures = steps[7];
+    expect([...pictures.querySelectorAll("thead th")].map((th) => th.textContent)).toEqual(["Level", "Seen", "Outcome"]);
+    expect([...pictures.querySelectorAll("tbody td")].map((td) => td.textContent)).toEqual(["medium", "6 of 6", "seen"]);
+    expect(pictures.querySelector(".note")).toBeNull();
+    expect([...pictures.querySelectorAll(".extras dt")].map((dt) => dt.textContent)).toEqual(["tool"]);
+    expect(pictures.textContent).not.toMatch(/picture_tokens|rounds|1448,|"measured"/);
+    expect(proposalValue("Tool pictures")).toBe("true");
+    expect(proposalValue("Cost per picture")).toBe("about 1,024 tokens per picture");
+    buttonByText("Use proposal", document.querySelector(".wizard .proposal")!).click();
+    flushSync();
+    expect(picturesBox()?.checked).toBe(true);
+    expect(squashed(modelForm().querySelector(".badge.cost"))).toBe("about 1,024 tokens per picture");
+  });
+
+  it("the report's picture step without usage: the caveat once, written here", async () => {
+    const run = picturesRun(
+      {
+        status: "inconclusive",
+        detail: "named every picture's colours in order (medium 6/6 seen) — the current setting is carried, unmeasured",
+        data: pictureData("seen", null),
+      },
+      { tool_pictures: false, picture_tokens: null },
+      ["tool_pictures"],
+    );
+    await openBetaWith(run, { vision: true, tools: true });
+    buttonByText("Report ready", modelRow("beta")).click();
+    flushSync();
+    await until(() => document.querySelector("dialog.panel.wizard-panel .wizard") !== null, "the report");
+    const pictures = [...document.querySelectorAll(".wizard .step")][7];
+    const caveat = "What a picture costs can't be measured on this endpoint (no usage).";
+    expect(squashed(pictures.querySelector(".note"))).toBe(caveat);
+    /* The server's detail leaves usage to the note. */
+    expect(pictures.textContent!.match(/usage/gi)).toHaveLength(1);
+    expect(document.querySelector(".wizard")!.textContent!.split("can't be measured on this endpoint")).toHaveLength(2);
+    expect(proposalValue("Cost per picture")).toBe("not measured, counted as 1,024 tokens per picture");
+  });
+
+  it("a run that couldn't measure tool pictures says the proposal keeps the current setting", async () => {
+    const run = picturesRun({ status: "fail", detail: "the model couldn't be measured — the current setting is carried, unmeasured" }, { tool_pictures: true, picture_tokens: 1300 }, ["tool_pictures"]);
+    await openBetaWith(run, { vision: true, tools: true, tool_pictures: true, picture_tokens: 1300 });
+    buttonByText("Report ready", modelRow("beta")).click();
+    flushSync();
+    await until(() => document.querySelector("dialog.panel.wizard-panel .wizard") !== null, "the report");
+    expect(squashed(document.querySelector(".wizard .unmeasured"))).toBe(
+      "Not measurable this run: tool pictures — the proposal keeps the current setting there.",
+    );
+    expect(proposalValue("Tool pictures")).toBe("true");
+    expect(proposalValue("Cost per picture")).toBe("about 1,300 tokens per picture");
+  });
+
+  it("the wizard button says what it measures and what it costs", async () => {
+    await mountWithDetail();
+    expect(buttonByText("Run wizard", modelRow("beta")).title).toBe(
+      "Measure this model's reasoning shape, replay behaviour, vision, tool calls and tool pictures, and propose its settings (about 70 requests)",
+    );
   });
 });

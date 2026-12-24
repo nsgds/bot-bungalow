@@ -22,6 +22,21 @@ describe("describeApiError", () => {
     expect(describeApiError(new ApiError(502, "Bad Gateway"), "Nope")).toBe("Nope (HTTP 502).");
     expect(describeApiError(new TypeError("fetch failed"), "Nope")).toBe("Nope: network error.");
   });
+
+  it("a structured refusal's message stands alone; without one it falls back to the status", () => {
+    const detail = {
+      error: "name_conflict",
+      message: "Something with that name is already here.",
+      existing: { id: "e1" },
+    };
+    expect(describeApiError(new ApiError(409, detail, { detail }), "Could not rename")).toBe(
+      "Something with that name is already here.",
+    );
+    /* Controls: no message, a non-string message, an empty one. */
+    expect(describeApiError(new ApiError(409, { error: "x" }, {}), "Nope")).toBe("Nope (HTTP 409).");
+    expect(describeApiError(new ApiError(409, { message: 3 }, {}), "Nope")).toBe("Nope (HTTP 409).");
+    expect(describeApiError(new ApiError(409, { message: "" }, {}), "Nope")).toBe("Nope (HTTP 409).");
+  });
 });
 
 describe("promptExcerpt", () => {

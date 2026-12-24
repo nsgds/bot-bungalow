@@ -33,6 +33,26 @@ class Settings:
     # (identity.py). Ignored in single-user mode.
     proxy_secret: str | None = None
     proxy_secret_header: str = "X-Bungalow-Proxy-Secret"
+    # The group whose members may create projects; empty = everyone. Owning
+    # a project is enough to read, chat in and delete it either way.
+    projects_group: str = ""
+    # M9.2a: the project file store's defaults, in MiB — the per-file cap,
+    # the per-person quota and the free-disk floor below which uploads stop.
+    # bungalow.limits lets an admin override each at runtime.
+    project_file_max_mb: int = 1024
+    project_quota_mb: int = 10240
+    min_free_disk_mb: int = 20480
+    # How many tool steps one reply in a project chat may take; bungalow.limits
+    # lets an admin override it at runtime.
+    max_tool_steps: int = 20
+    # How many file changes (a version, a folder) one reply may make; likewise.
+    max_file_changes: int = 32
+    # How many messages to other chats of its project one reply may send; likewise.
+    max_messages: int = 8
+    # How many automatic replies one message of the user's may lead to, and
+    # how many run at once on the whole server; likewise.
+    hop_budget: int = 10
+    auto_cap: int = 1
 
 
 def _default_data_dir() -> Path:
@@ -100,4 +120,13 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         proxy_secret_header=_value(
             source, "BUNGALOW_PROXY_SECRET_HEADER", "X-Bungalow-Proxy-Secret"
         ),
+        projects_group=_value(source, "BUNGALOW_PROJECTS_GROUP", "").strip(),
+        project_file_max_mb=int(_value(source, "BUNGALOW_PROJECT_FILE_MAX_MB", "1024")),
+        project_quota_mb=int(_value(source, "BUNGALOW_PROJECT_QUOTA_MB", "10240")),
+        min_free_disk_mb=int(_value(source, "BUNGALOW_MIN_FREE_DISK_MB", "20480")),
+        max_tool_steps=int(_value(source, "BUNGALOW_MAX_TOOL_STEPS", "20")),
+        max_file_changes=int(_value(source, "BUNGALOW_MAX_FILE_CHANGES", "32")),
+        max_messages=int(_value(source, "BUNGALOW_MAX_MESSAGES", "8")),
+        hop_budget=int(_value(source, "BUNGALOW_HOP_BUDGET", "10")),
+        auto_cap=int(_value(source, "BUNGALOW_AUTO_CAP", "1")),
     )

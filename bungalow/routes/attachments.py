@@ -1,27 +1,39 @@
 """Attachment upload and serving. Storage, sniffing and transcoding live
-in ``bungalow.attachments``; this module is the HTTP surface.
+in ``bungalow.attachments``; this module is the HTTP surface. A row made
+from a project file owns no bytes: the GET serves what the model saw from
+the version it references (``bungalow.copies`` for pictures).
 
 Isolation: the GET filters by ``user_uid`` — another user's attachment is
 indistinguishable from a missing one (404, never 403), matching the
-conversation routes.
+conversation routes. While Project Mode is off the GET refuses a row sent
+in a project chat and any row that references a project file version (403
+``project_mode_off``, checked after the ownership 404); the upload names a
+model, not a chat, and never notices the switch.
 """
 
 import asyncio
 import functools
-from collections.abc import AsyncIterator
-from concurrent.futures import ThreadPoolExecutor
+from pathlib import PurePosixPath
 from typing import Any
 from uuid import uuid4
 
 import aiosqlite
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
-from bungalow import attachments, limits, pdf, upstream
+from bungalow import attachments, copies, filestore, limits, modes, pdf, upstream
 from bungalow.db import DbConnection
+from bungalow.gates import (
+    TRANSCODE_POOL,
+    BodyOverLimit,
+    BodyStalled,
+    bounded_stream,
+    decode_gate,
+    render_gate,
+)
 from bungalow.identity import CurrentUser
 from bungalow.log import logger
 
@@ -38,26 +50,11 @@ READ_CHUNK_BYTES = 64 * 1024
 # user of the same browser can read.
 NO_STORE_HEADERS = {"Cache-Control": "private, no-store"}
 
-# How many Pillow DECODES may run at once. Each can peak at a few hundred MB
-# under ``attachments.MAX_IMAGE_PIXELS`` (compose.yml's memory limit is sized
-# to this count), and asyncio's default executor would otherwise run
-# min(32, ncpu + 4) of them — one user looping curl on a near-cap image could
-# take the host's memory, not just the app's. A dedicated pool rather than a
-# Semaphore: it bounds by construction and binds to no event loop. Only
-# ``attachments.decode_image`` goes through it: classification (``sniff`` —
-# a header parse or a UTF-8 check) and the file writes run on the default
-# pool, so a text upload never queues behind other users' decodes, and
-# ``_decode_gate`` admits one decode per user, so one user's burst holds at
-# most one of the two workers.
-TRANSCODE_CONCURRENCY = 2
 # Upload bodies being READ at once, app-wide (M8.8): a body peaks at ~2× its
 # size while read. The count and the factor live in limits.py, where the
-# send budget subtracts them (M8.10). The per-user decode gate below covers
-# the decode, not the read.
+# send budget subtracts them (M8.10). The per-user decode gate
+# (gates.decode_gate) covers the decode, not the read.
 UPLOAD_CONCURRENCY = limits.UPLOAD_CONCURRENCY
-_TRANSCODE_POOL = ThreadPoolExecutor(
-    max_workers=TRANSCODE_CONCURRENCY, thread_name_prefix="transcode"
-)
 
 
 def _upload_gate(request: Request) -> asyncio.Semaphore:
@@ -67,6 +64,19 @@ def _upload_gate(request: Request) -> asyncio.Semaphore:
     if gate is None:
         gate = request.app.state.upload_gate = asyncio.Semaphore(UPLOAD_CONCURRENCY)
     return gate
+
+
+def _require_disk(request: Request, min_free_mb: int, size: int) -> None:
+    """507 ``low_disk`` when writing ``size`` bytes — twice, with as much
+    again as a margin — would leave less than the floor free once the
+    project uploads in flight are reserved."""
+    state = request.app.state
+    if not filestore.disk_ok(
+        state.settings.data_dir, state.store_uploads, min_free_mb * filestore.MIB, extra=2 * size
+    ):
+        raise HTTPException(
+            status_code=507, detail={"error": "low_disk", "message": filestore.LOW_DISK_MESSAGE}
+        )
 
 
 def _upload_slot(request: Request, uid: str) -> asyncio.Semaphore:
@@ -80,63 +90,26 @@ def _upload_slot(request: Request, uid: str) -> asyncio.Semaphore:
     return slot
 
 
-def _decode_gate(request: Request, uid: str) -> asyncio.Semaphore:
-    """At most one decode in flight per user: a ``Semaphore(1)`` per uid on
-    ``app.state.decode_gates``, created lazily under the app's running loop
-    (a Semaphore binds to the loop it is first contended on, so a module-
-    level registry would go stale across the per-test loops). The registry
-    grows with the distinct uids seen since startup — proxy-asserted, not
-    attacker-chosen — and is not pruned."""
-    gates: dict[str, asyncio.Semaphore] = request.app.state.decode_gates
-    gate = gates.get(uid)
-    if gate is None:
-        gate = gates[uid] = asyncio.Semaphore(1)
-    return gate
-
-
-class _BodyStalled(Exception):
-    pass
-
-
-class _BodyTooLarge(Exception):
-    """Raised from inside the bounded body stream; mapped to 413 by the caller."""
-
-
-async def _bounded_stream(request: Request, limit: int) -> AsyncIterator[bytes]:
-    # Counts bytes actually received — Content-Length is never consulted for
-    # acceptance, so a client lying low still stops at the cap.
-    total = 0
-    chunks = request.stream().__aiter__()
-    while True:
-        try:
-            chunk = await asyncio.wait_for(chunks.__anext__(), UPLOAD_IDLE_TIMEOUT_S)
-        except StopAsyncIteration:
-            return
-        except TimeoutError:
-            raise _BodyStalled from None
-        total += len(chunk)
-        if total > limit:
-            raise _BodyTooLarge
-        yield chunk
-
-
 async def _parse_form(request: Request, cap: int, cap_mb: int) -> Any:
     limit = cap + FORM_OVERHEAD_BYTES
     declared = request.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > limit:
         # An honest oversize client is refused without reading; a lying one
-        # meets the counter in _bounded_stream.
+        # meets the counter in gates.bounded_stream.
         raise HTTPException(status_code=413, detail=f"file exceeds the {cap_mb} MB upload limit")
     parser = MultiPartParser(
-        request.headers, _bounded_stream(request, limit), max_files=1, max_fields=4
+        request.headers,
+        bounded_stream(request, limit, UPLOAD_IDLE_TIMEOUT_S),
+        max_files=1,
+        max_fields=4,
     )
     try:
         return await parser.parse()
-    except _BodyTooLarge:
+    except BodyOverLimit:
         raise HTTPException(
             status_code=413, detail=f"file exceeds the {cap_mb} MB upload limit"
         ) from None
-    except _BodyStalled:
+    except BodyStalled:
         logger.info("upload dropped: no data for %.0f s", UPLOAD_IDLE_TIMEOUT_S)
         raise HTTPException(
             status_code=408,
@@ -188,14 +161,17 @@ async def upload_attachment(
     classifies, then an image — which needs the model's ``vision`` flag (422
     "This model can't see images", refused before any decode) — is decoded
     and re-encoded by ``attachments.decode_image`` on the
-    ``TRANSCODE_CONCURRENCY``-thread pool, one decode per user at a time.
+    ``gates.TRANSCODE_CONCURRENCY``-thread pool, one decode per user at a time.
     Text is strict UTF-8; its ``ceil(chars/4)`` estimate (an image's is the
-    fixed ``IMAGE_TOKEN_ESTIMATE``) must fit ``context_length −
+    model's ``attachments.picture_cost``) must fit ``context_length −
     (max_output_tokens + upstream.CLAMP_MARGIN_TOKENS)`` — the reservation
     the send gate makes (422 naming the numbers); a decompression bomb is
     413; anything else 415 whose message names what the bytes were recognised
     as (HEIC/HEIF, PDF, an Office package, a ZIP, UTF-16 —
     ``attachments.UnsupportedType``) and the way out. An empty file is 422.
+    Before anything is written, 507 ``{error: "low_disk"}`` when the file
+    (twice, with as much again as a margin) would leave less than the
+    admin's free-disk floor (``filestore.disk_ok``).
 
     The file is durable on disk (temp + fsync + rename, server-named under
     ``attachments/{uid segment}/``) before its row is inserted; an insert
@@ -203,14 +179,14 @@ async def upload_attachment(
     only, control characters stripped), mime, size (stored bytes),
     token_estimate, context_length}``. The row stays unlinked
     (``message_id IS NULL``) until a send claims it; the 24h janitor removes
-    uploads that never are.
+    uploads that never are. ``project`` is always null here (a row made
+    from a project file comes from the attach route).
     """
     settings = request.app.state.settings
     # M8.7/M8.8: the caps in force — the admin's override or the env default,
     # clamped to what the container's memory allows — read per upload.
     caps = await limits.in_force(db, settings)
     cap_mb: int = caps["max_upload_mb"]
-    max_pages: int = caps["pdf_max_pages"]
     cap = cap_mb * 1024 * 1024
     async with _upload_slot(request, identity.uid), _upload_gate(request):
         form = await _parse_form(request, cap, cap_mb)
@@ -232,7 +208,7 @@ async def upload_attachment(
         raise HTTPException(status_code=422, detail="file is empty")
 
     cursor = await db.execute(
-        "SELECT context_length, max_output_tokens, vision FROM model_settings"
+        "SELECT context_length, max_output_tokens, vision, picture_tokens FROM model_settings"
         " WHERE endpoint_id = ? AND model = ? AND enabled = 1",
         (endpoint_id, model),
     )
@@ -248,7 +224,7 @@ async def upload_attachment(
         raise HTTPException(status_code=415, detail=str(exc)) from None
     if isinstance(sniffed, attachments.PendingPdf):
         return await _store_pdf(
-            request, db, identity.uid, upload, sniffed.data, model_row, max_pages
+            request, db, identity.uid, upload, sniffed.data, model_row, caps
         )
     if isinstance(sniffed, attachments.Processed):
         processed = sniffed
@@ -256,10 +232,10 @@ async def upload_attachment(
         if not model_row["vision"]:
             sniffed.close()
             raise HTTPException(status_code=422, detail="This model can't see images")
-        async with _decode_gate(request, identity.uid):
+        async with decode_gate(request.app, identity.uid):
             try:
                 processed = await asyncio.get_running_loop().run_in_executor(
-                    _TRANSCODE_POOL,
+                    TRANSCODE_POOL,
                     functools.partial(
                         attachments.decode_image, sniffed, max_dim=settings.max_image_dim
                     ),
@@ -267,19 +243,26 @@ async def upload_attachment(
             except attachments.UnsupportedType as exc:
                 raise HTTPException(status_code=415, detail=str(exc)) from None
 
+    # An image counts what a picture costs this model, as the send reckons it.
+    token_estimate = (
+        attachments.picture_cost(model_row)
+        if processed.kind == "image"
+        else processed.token_estimate
+    )
     # The send gate's reservation (M5.2: the one cap plus the clamp margin).
     reserved = model_row["max_output_tokens"] + upstream.CLAMP_MARGIN_TOKENS
     budget = model_row["context_length"] - reserved
-    if processed.token_estimate > budget:
+    if token_estimate > budget:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"This file is about {processed.token_estimate} tokens, but this model"
+                f"This file is about {token_estimate} tokens, but this model"
                 f" has room for {budget}: its {model_row['context_length']}-token"
                 f" context minus the {reserved} tokens reserved for the reply."
             ),
         )
 
+    _require_disk(request, caps["min_free_disk_mb"], len(processed.data))
     attachment_id = uuid4().hex
     stored_path = attachments.new_stored_path(identity.uid, attachment_id, processed.extension)
     filename = attachments.sanitize_filename(upload.filename)
@@ -297,7 +280,7 @@ async def upload_attachment(
                 processed.mime,
                 len(processed.data),
                 stored_path,
-                processed.token_estimate,
+                token_estimate,
                 attachments.now_iso(),
             ),
         )
@@ -321,18 +304,10 @@ async def upload_attachment(
         "size": len(processed.data),
         "source_id": None,
         "page": None,
-        "token_estimate": processed.token_estimate,
+        "project": None,
+        "token_estimate": token_estimate,
         "context_length": model_row["context_length"],
     }
-
-
-def _render_gate(request: Request) -> asyncio.Semaphore:
-    """``pdf.RENDER_CONCURRENCY`` renders in flight app-wide, lazily created
-    under the running loop like the decode gates."""
-    gate = getattr(request.app.state, "render_gate", None)
-    if gate is None:
-        gate = request.app.state.render_gate = asyncio.Semaphore(pdf.RENDER_CONCURRENCY)
-    return gate
 
 
 def _pdf_refusal(exc: pdf.PdfRefused, max_pages: int) -> HTTPException:
@@ -356,34 +331,37 @@ async def _store_pdf(
     upload: UploadFile,
     data: bytes,
     model_row: aiosqlite.Row,
-    max_pages: int,
+    caps: dict[str, int],
 ) -> dict[str, Any]:
     """M8.6: a PDF for a vision model. Rendered by ``pdf.render_pages`` (a
     limited child process, under the per-user decode gate AND an app-wide
     ``RENDER_CONCURRENCY`` gate) into one image per page at ``max_image_dim``
     — PNG for a light page, JPEG for a heavy one; the page count is bounded
     by ``max_pages`` (the admin-adjustable cap, 413) and the token gate
-    charges ``IMAGE_TOKEN_ESTIMATE`` per page
+    charges the model's ``attachments.picture_cost`` per page
     (422 with the numbers). Stored as one ``document`` row — the original
     bytes, for download, never sent — plus one ``image`` row per page with
     ``source_id``/``page``, all files durable before any row is inserted,
     all removed if the insert fails. 201 → the document's upload shape plus
     ``pages: [{id, page}]``; a send names the document id alone and the
     server links its pages with it. Refused before anything is stored:
-    a non-vision model (422), a password (415), an unrenderable file (415)."""
+    a non-vision model (422), a password (415), an unrenderable file (415);
+    and before any file is written, low disk (507)."""
     settings = request.app.state.settings
+    max_pages = caps["pdf_max_pages"]
     if not model_row["vision"]:
         raise HTTPException(
             status_code=422, detail="This model can't see images, so it can't read PDF pages"
         )
-    async with _decode_gate(request, uid), _render_gate(request):
+    async with decode_gate(request.app, uid), render_gate(request.app):
         try:
             pages = await pdf.render_pages(
                 data, max_dim=settings.max_image_dim, max_pages=max_pages
             )
         except pdf.PdfRefused as exc:
             raise _pdf_refusal(exc, max_pages) from None
-    token_estimate = len(pages) * attachments.IMAGE_TOKEN_ESTIMATE
+    per_page = attachments.picture_cost(model_row)
+    token_estimate = len(pages) * per_page
     reserved = model_row["max_output_tokens"] + upstream.CLAMP_MARGIN_TOKENS
     budget = model_row["context_length"] - reserved
     if token_estimate > budget:
@@ -395,6 +373,9 @@ async def _store_pdf(
                 f" context minus the {reserved} tokens reserved for the reply."
             ),
         )
+    _require_disk(
+        request, caps["min_free_disk_mb"], len(data) + sum(len(page.data) for page in pages)
+    )
     filename = attachments.sanitize_filename(upload.filename)
     stem = filename[:-4] if filename.lower().endswith(".pdf") else filename
     document_id = uuid4().hex
@@ -432,7 +413,7 @@ async def _store_pdf(
                     rendered.mime,
                     len(rendered.data),
                     stored_path,
-                    attachments.IMAGE_TOKEN_ESTIMATE,
+                    per_page,
                     now,
                     document_id,
                     index,
@@ -457,10 +438,84 @@ async def _store_pdf(
         "size": len(data),
         "source_id": None,
         "page": None,
+        "project": None,
         "token_estimate": token_estimate,
         "context_length": model_row["context_length"],
         "pages": [{"id": page_id, "page": index} for page_id, _, _, index in page_rows],
     }
+
+
+COPY_LOW_DISK_MESSAGE = (
+    "The server is low on disk space, so this picture can't be made again. Tell the admin."
+)
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="attachment not found")
+
+
+async def _version_response(
+    request: Request, db: aiosqlite.Connection, uid: str, row: aiosqlite.Row
+) -> Response:
+    """What a row made from a project file sent, from the version it
+    references (hidden and detached ones included): an image or a page as
+    its copy, inline — made again when missing; text as the UTF-8 the model
+    saw, streamed, as an attachment; a PDF's document as the original bytes,
+    ``application/octet-stream``, as an attachment."""
+    data_dir = request.app.state.settings.data_dir
+    name = PurePosixPath(row["filename"]).name or row["filename"]
+    headers = dict(NO_STORE_HEADERS)
+    if row["kind"] == "image":
+        try:
+            path = await asyncio.to_thread(copies.row_copy, data_dir, row)
+        except ValueError:
+            raise _not_found() from None
+        if path is None:
+            # A page brings its document's other pages along: one render
+            # for the set a viewer is about to page through.
+            wanted: list[Any] = [row]
+            if row["source_id"] is not None:
+                cursor = await db.execute(
+                    "SELECT a.id, a.kind, a.source_id, a.page, a.copy_dim, a.size,"
+                    f" v.blob_id AS v_blob FROM attachments a{attachments.VERSION_JOIN}"
+                    " WHERE a.source_id = ? AND a.user_uid = ?",
+                    (row["source_id"], uid),
+                )
+                wanted = list(await cursor.fetchall()) or [row]
+            caps = await limits.in_force(db, request.app.state.settings)
+            remade = await copies.remake(
+                request.app,
+                uid,
+                wanted,
+                min_free_bytes=caps["min_free_disk_mb"] * filestore.MIB,
+            )
+            path = await asyncio.to_thread(copies.row_copy, data_dir, row)
+            if path is None and remade.low_disk:
+                raise HTTPException(
+                    status_code=507,
+                    detail={"error": "low_disk", "message": COPY_LOW_DISK_MESSAGE},
+                )
+            if path is None:
+                raise _not_found()
+        headers["Content-Disposition"] = attachments.content_disposition("inline", name)
+        return FileResponse(path, media_type=copies.mime_of(path), headers=headers)
+    try:
+        blob = filestore.blob_path(data_dir, row["v_blob"])
+    except ValueError:
+        raise _not_found() from None
+    if not blob.is_file():
+        raise _not_found()
+    headers["Content-Disposition"] = attachments.content_disposition("attachment", name)
+    if row["kind"] == "document":
+        return FileResponse(blob, media_type="application/octet-stream", headers=headers)
+    encoding = row["v_encoding"]
+    if encoding == "utf-8":
+        return FileResponse(blob, media_type="text/plain; charset=utf-8", headers=headers)
+    try:
+        chunks = filestore.iter_utf8(blob, encoding)
+    except KeyError:
+        raise _not_found() from None
+    return StreamingResponse(chunks, media_type="text/plain; charset=utf-8", headers=headers)
 
 
 @router.get("/attachments/{attachment_id}")
@@ -469,20 +524,36 @@ async def get_attachment(
     request: Request,
     identity: CurrentUser,
     db: DbConnection,
-) -> FileResponse:
+) -> Response:
     """The stored bytes, owner only (404 otherwise — not-found and not-yours
     are the same answer). Images: their re-encoded mime, ``Content-Disposition:
     inline``. Text: ``text/plain; charset=utf-8``, ``attachment`` — never
     rendered by the browser. Filename via ``filename*=UTF-8''`` plus an ASCII
     fallback with CR/LF/quotes stripped. ``Cache-Control: private, no-store``
-    (shared browsers)."""
+    (shared browsers). While Project Mode is off: 403 ``project_mode_off``
+    for a row linked to a message in a project chat, and for any row with a
+    ``version_id`` (a project file's bytes), sent or not. Once past that, a
+    row made from a project file is served from its version
+    (``_version_response``): its picture made again when missing (507
+    ``low_disk`` below the free-disk floor), text streamed as the UTF-8 the
+    model saw, a PDF only as ``application/octet-stream``."""
     cursor = await db.execute(
-        "SELECT * FROM attachments WHERE id = ? AND user_uid = ?",
+        "SELECT a.*, c.project_id AS chat_project_id, v.blob_id AS v_blob,"
+        " v.text_encoding AS v_encoding FROM attachments a"
+        " LEFT JOIN messages m ON m.id = a.message_id"
+        " LEFT JOIN conversations c ON c.id = m.conversation_id"
+        f"{attachments.VERSION_JOIN}"
+        " WHERE a.id = ? AND a.user_uid = ?",
         (attachment_id, identity.uid),
     )
     row = await cursor.fetchone()
     if row is None:
-        raise HTTPException(status_code=404, detail="attachment not found")
+        raise _not_found()
+    project_bound = row["chat_project_id"] is not None or row["version_id"] is not None
+    if project_bound and not await modes.project_on(db):
+        raise modes.refusal()
+    if row["version_id"] is not None:
+        return await _version_response(request, db, identity.uid, row)
     try:
         path = attachments.stored_file(request.app.state.settings.data_dir, row["stored_path"])
     except ValueError:

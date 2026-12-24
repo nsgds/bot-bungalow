@@ -13,6 +13,7 @@ import pytest
 from conftest import make_settings
 from fake_openai import FakeOpenAI
 
+from bungalow import upstream
 from bungalow.attachments import IMAGE_TOKEN_ESTIMATE
 from bungalow.config import load_settings
 from bungalow.upstream import (
@@ -25,12 +26,14 @@ from bungalow.upstream import (
     UpstreamTimeout,
     UpstreamUnreachable,
     _BodyStream,
+    _scrub_shape,
     _SSEChunks,
     chat_completion,
     chat_completion_stream,
     est_prompt_tokens,
     list_models,
     make_client,
+    probe_stream,
     prompt_size,
 )
 
@@ -357,6 +360,23 @@ async def test_finish_reason_passthrough(fake: FakeOpenAI, client: httpx.AsyncCl
     }
 
 
+# chat_completion_stream's internal ``started`` and the keys ``done`` carries
+# for the tool loop are pinned in test_tool_stream.py; the suites here pin
+# the rest of the vocabulary.
+LOOP_DONE_KEYS = ("finish_raw", "completion_tokens", "output_cap", "tool_calls")
+
+
+def relayed(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    for event in events:
+        if event["type"] == "started":
+            continue
+        if event["type"] == "done":
+            event = {key: value for key, value in event.items() if key not in LOOP_DONE_KEYS}
+        out.append(event)
+    return out
+
+
 # --- the fake's hanging-stream hook (M1.5 cancel tests build on this) ---
 
 
@@ -382,7 +402,7 @@ async def test_fake_event_gated_delta_parks_the_stream(
     task = asyncio.create_task(consume())
     for _ in range(20):
         await asyncio.sleep(0)
-    assert events == [{"type": "content", "text": "one"}]
+    assert relayed(events) == [{"type": "content", "text": "one"}]
     assert not task.done()
 
     gate.set()
@@ -395,15 +415,17 @@ async def test_fake_event_gated_delta_parks_the_stream(
 
 
 async def collect_stream_events(client: httpx.AsyncClient) -> list[dict[str, Any]]:
-    return [
-        event
-        async for event in chat_completion_stream(
-            endpoint_row(),
-            model_row(),
-            MESSAGES,
-            client=client,
-        )
-    ]
+    return relayed(
+        [
+            event
+            async for event in chat_completion_stream(
+                endpoint_row(),
+                model_row(),
+                MESSAGES,
+                client=client,
+            )
+        ]
+    )
 
 
 async def test_stream_request_answered_with_buffered_json_is_rejected() -> None:
@@ -543,6 +565,7 @@ async def test_chat_timeouts_carry_the_connect_flag() -> None:
         ('{"error": {"code": 503}}', None),
         ('{"error": {"code": "has spaces in it"}}', None),
         ('{"error": {"code": "' + "x" * 65 + '"}}', None),
+        ('{"error": {"code": "router_busy\\n"}}', None),
     ],
 )
 async def test_rejected_carries_the_body_code_as_a_token(body: str, code: str | None) -> None:
@@ -565,6 +588,26 @@ async def test_rejected_carries_the_body_code_as_a_token(body: str, code: str | 
         assert info.value.code == code
 
 
+async def test_a_context_refusal_is_known_by_its_name_never_its_wording() -> None:
+    """llama.cpp names the refusal in ``error.type`` (``code`` is the number
+    400); OpenAI in ``error.code``. A message naming the window is not read."""
+    body = (
+        '{"error": {"code": 400, "message": "the request exceeds the available context size",'
+        ' "type": "exceed_context_size_error", "n_prompt_tokens": 9000, "n_ctx": 8192}}'
+    )
+    async with client_for(responding_transport(400, body)) as client:
+        with pytest.raises(UpstreamRejected) as info:
+            await chat_completion(endpoint_row(), model_row(), MESSAGES, client=client)
+    assert (info.value.code, info.value.error_type) == (None, "exceed_context_size_error")
+    assert upstream.context_refusal(info.value)
+    assert upstream.context_refusal(UpstreamRejected(400, "x", "context_length_exceeded"))
+    assert not upstream.context_refusal(
+        UpstreamRejected(400, "This model's maximum context length is 8192 tokens.")
+    )
+    assert not upstream.context_refusal(UpstreamRejected(400, "x", None, "BadRequestError"))
+    assert not upstream.context_refusal(UpstreamRejected(500, "x", "context_length_exceeded"))
+
+
 async def test_stream_asks_for_usage_and_reads_the_trailing_frame(fake: FakeOpenAI) -> None:
     """The send path: ``stream_options.include_usage`` goes out when the
     endpoint's ``send_include_usage`` is set, and the trailing empty-choices
@@ -579,7 +622,7 @@ async def test_stream_asks_for_usage_and_reads_the_trailing_frame(fake: FakeOpen
             )
         ]
     assert fake.last_body()["stream_options"] == {"include_usage": True}
-    assert events == [
+    assert relayed(events) == [
         {"type": "content", "text": "ok"},
         {
             "type": "done",
@@ -1030,3 +1073,106 @@ async def test_sse_chunks_drop_the_messages_once_the_status_is_in(fake: FakeOpen
                 pass
         assert "hello" not in exc.value.detail
         assert chunks._messages == scrub
+
+
+# --- the scrubber and tool calls ---
+
+ARGUMENT = '{"path": "zq7-notes/zq7-secret.md", "offset": 1}'
+TOOL_HISTORY = [
+    {"role": "user", "content": "what do my notes say?"},
+    {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "zq7 the trace I replayed",
+        "tool_calls": [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": ARGUMENT},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "zq7 file text inside"},
+]
+ECHOES = {
+    "raw argument": ARGUMENT,
+    "single-escaped argument": json.dumps(ARGUMENT)[1:-1],
+    "double-escaped argument": json.dumps(json.dumps(ARGUMENT))[1:-1],
+    "one leaf": "could not open zq7-notes/zq7-secret.md",
+    "tool result": "zq7 file text inside",
+    "replayed trace": "zq7 the trace I replayed",
+}
+
+
+async def _detail_on(path: str, body: str) -> str:
+    async with client_for(responding_transport(400, body)) as client:
+        with pytest.raises(UpstreamRejected) as exc:
+            if path == "completion":
+                await chat_completion(endpoint_row(), model_row(), TOOL_HISTORY, client=client)
+            elif path == "stream":
+                async for _ in chat_completion_stream(
+                    endpoint_row(), model_row(), TOOL_HISTORY, client=client
+                ):
+                    pass
+            else:
+                await probe_stream(endpoint_row(), model_row(), TOOL_HISTORY, client=client)
+    return exc.value.detail
+
+
+@pytest.mark.parametrize("path", ["completion", "stream", "probe"])
+@pytest.mark.parametrize("echo", sorted(ECHOES))
+async def test_an_echoed_tool_argument_result_or_trace_is_blanked(path: str, echo: str) -> None:
+    detail = await _detail_on(path, f'{{"error": "bad request: {ECHOES[echo]}"}}')
+    assert "zq7" not in detail
+    assert "bad request" not in detail  # dropped entirely
+    assert detail == "Bad Request"
+
+
+@pytest.mark.parametrize("path", ["completion", "stream", "probe"])
+async def test_an_unrelated_body_is_still_relayed(path: str) -> None:
+    detail = await _detail_on(path, '{"error": "unknown field top_q"}')
+    assert detail == '{"error": "unknown field top_q"}'
+
+
+@pytest.mark.parametrize("path", ["completion", "stream", "probe"])
+async def test_deeply_nested_replayed_arguments_still_give_a_rejection(path: str) -> None:
+    deep = '{"path": ' + "[" * 2000 + '"zq7 leaf"' + "]" * 2000 + "}"
+    history = json.loads(json.dumps(TOOL_HISTORY))
+    history[1]["tool_calls"][0]["function"]["arguments"] = deep
+    async with client_for(responding_transport(400, '{"error": "bad: zq7 leaf"}')) as client:
+        with pytest.raises(UpstreamRejected) as exc:
+            if path == "completion":
+                await chat_completion(endpoint_row(), model_row(), history, client=client)
+            elif path == "stream":
+                async for _ in chat_completion_stream(
+                    endpoint_row(), model_row(), history, client=client
+                ):
+                    pass
+            else:
+                await probe_stream(endpoint_row(), model_row(), history, client=client)
+    assert (exc.value.status, exc.value.detail) == (400, "Bad Request")
+
+
+def test_the_scrub_shape_keeps_the_replayed_arguments_only() -> None:
+    shaped = _scrub_shape(
+        [
+            {
+                **TOOL_HISTORY[1],
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": ARGUMENT},
+                        "raw_arguments": "never sent",
+                    }
+                ],
+            }
+        ]
+    )
+    assert shaped == [
+        {
+            "content": [""],
+            "reasoning_content": "zq7 the trace I replayed",
+            "arguments": [ARGUMENT],
+        }
+    ]

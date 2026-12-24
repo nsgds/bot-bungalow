@@ -115,7 +115,8 @@ async def test_undo_after_an_empty_reply_and_after_a_user_row_alone(
     assert (await detail(client, cid))["messages"] == []
     # A user row with no reply at all (a generation that died without its
     # rollback — not a state the app produces, but one the route must handle).
-    await send(client, cid, "again")
+    # As the client sends: no save first, Undo's "hello?" its last-saved draft.
+    await send(client, cid, "again", draft_seen="hello?")
     replies = await rows(app, "SELECT id FROM messages WHERE role = 'assistant'")
     db = await connect(db_path(app.state.settings.data_dir))
     try:
@@ -289,6 +290,31 @@ async def test_undo_resets_the_title_when_the_conversation_empties(
     assert (await detail(client, cid))["title"] == "New conversation"
     await send(client, cid, "second life")
     assert (await detail(client, cid))["title"] == "second life"
+
+
+async def test_undo_keeps_a_typed_title_when_the_conversation_empties(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai: FakeOpenAI
+) -> None:
+    await seed_model(app)
+    response = await client.post(
+        "/api/conversations",
+        json={"endpoint_id": "ep-1", "model": "test-model", "title": "Quines"},
+        headers=ALICE,
+    )
+    assert response.status_code == 201, response.text
+    typed = response.json()["id"]
+    await send(client, typed, "what is a quine?")
+    assert (await undo(client, typed)).status_code == 200
+    assert (await detail(client, typed))["title"] == "Quines"
+
+    renamed = await start(client)
+    await send(client, renamed, "what is a quine?")
+    response = await client.put(
+        f"/api/conversations/{renamed}", json={"title": "Renamed"}, headers=ALICE
+    )
+    assert response.status_code == 200
+    assert (await undo(client, renamed)).status_code == 200
+    assert (await detail(client, renamed))["title"] == "Renamed"
 
 
 async def test_undo_returns_upload_shapes_and_restarts_the_orphan_clock(

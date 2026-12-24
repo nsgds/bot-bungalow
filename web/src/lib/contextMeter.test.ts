@@ -1,5 +1,6 @@
 /* The context meter's pure rules: the k-formatting, the used/room
- * arithmetic against the server's reservation, the three bands, the visible
+ * arithmetic against the server's reservation (the waiting notes their own
+ * part), the three bands and the red line's advice, the visible
  * label and title per source, and the Compact action's disabled reason and
  * confirmation text, both read off the plan the server sends. */
 import { describe, expect, it } from "vitest";
@@ -14,6 +15,9 @@ import {
   meterFigures,
   meterLabel,
   meterTitle,
+  MAIL_RED_ADVICE,
+  RED_ADVICE,
+  redAdvice,
   type MeterContext,
 } from "./contextMeter";
 
@@ -56,6 +60,7 @@ describe("meterFigures", () => {
       replyEstimate: 400,
       draftEstimate: 10,
       attachmentEstimate: 0,
+      mailEstimate: 0,
       used: 12410,
       room: 131072 - 4352,
       source: "usage",
@@ -151,6 +156,39 @@ describe("meterLabel / meterTitle", () => {
     expect(meterTitle(meterFigures({ ...CONTEXT, added_estimate: 0 }, 0))).toBe(
       "12,000 tokens reported by the model at its last response. Roughly 12,000 of 126,720.",
     );
+  });
+
+  it("the notes waiting to go with the next message are their own estimated part", () => {
+    const figures = meterFigures(CONTEXT, 40, 0, 800);
+    expect(figures.mailEstimate).toBe(800);
+    expect(figures.added).toBe(1210);
+    expect(figures.used).toBe(13210);
+    expect(meterTitle(figures)).toBe(
+      "12,000 tokens reported by the model at its last response, plus an estimated 400 for that response, 10 for your draft and 800 for the messages from other chats waiting here. Roughly 13,210 of 126,720.",
+    );
+    expect(meterTitle(meterFigures({ ...CONTEXT, added_estimate: 0 }, 0, 0, 800))).toBe(
+      "12,000 tokens reported by the model at its last response, plus an estimated 800 for the messages from other chats waiting here. Roughly 12,800 of 126,720.",
+    );
+    expect(meterTitle(meterFigures({ ...CONTEXT, measured: null, source: "estimate" }, 0, 0, 800))).toBe(
+      "Not yet counted by the model. Roughly 1,200 of 126,720, estimated, 800 of it for the messages from other chats waiting here.",
+    );
+    /* None waiting, or a count that isn't one: no part. */
+    expect(meterFigures(CONTEXT, 0, 0, 0).used).toBe(12400);
+    expect(meterFigures(CONTEXT, 0, 0, Number.NaN).used).toBe(12400);
+    expect(meterFigures(CONTEXT, 0, 0, -5).mailEstimate).toBe(0);
+  });
+
+  it("red only because of the waiting notes says so, not that the message won't fit", () => {
+    const small = { ...CONTEXT, context_length: 13_000, reserved: 500 };
+    /* 12,400 of 12,500 without the notes; 13,200 with them. */
+    const byMail = meterFigures(small, 0, 0, 800);
+    expect(meterBand(byMail.used, byMail.room)).toBe("red");
+    expect(redAdvice(byMail)).toBe(MAIL_RED_ADVICE);
+    expect(MAIL_RED_ADVICE).toContain("Don't send");
+    /* Control: the message itself doesn't fit. */
+    const byMessage = meterFigures(small, 800, 0, 800);
+    expect(meterBand(byMessage.used, byMessage.room)).toBe("red");
+    expect(redAdvice(byMessage)).toBe(RED_ADVICE);
   });
 
   it("estimate: says the model has not reported yet", () => {

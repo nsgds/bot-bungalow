@@ -706,6 +706,7 @@ async def test_context_measured_from_usage_then_estimate_after_compaction(
         "context_length": 8192,
         "max_output_tokens": 4096,
         "reserved": 4096 + CLAMP_MARGIN_TOKENS,  # M5.2: what every gate holds back
+        "waiting_mail_estimate": 0,  # a Simple chat never has mail waiting
     }
     # No reply yet: the whole would-be payload is estimated — the prompt.
     detail = await get_detail(client, conversation_id)
@@ -1262,3 +1263,44 @@ async def test_summarization_request_carries_the_real_attachments(
     assert "xxxx" not in texts
     urls = [p["image_url"]["url"] for p in parts if p["type"] == "image_url"]
     assert len(urls) == 1 and urls[0].startswith("data:image/")
+
+
+async def test_stop_during_the_compaction_preflight_answers_cancelled(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    fake_openai: GatedFake,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bungalow.routes import conversations as conversations_module
+
+    await seed_model(app)
+    conversation_id = await new_conversation(client)
+    await exchanges(client, fake_openai, conversation_id, 3)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real = conversations_module.check_availability
+
+    async def parked(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(conversations_module, "check_availability", parked)
+    requests_before = len(fake_openai.requests)
+    task = asyncio.create_task(compact(client, conversation_id))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        response = await client.post(
+            f"/api/conversations/{conversation_id}/cancel", json={}, headers=as_user("alice")
+        )
+        assert response.status_code == 200
+    finally:
+        release.set()
+    response = await task
+    assert response.json() == {"cancelled": True}
+    assert await summary_row(app, conversation_id) == (None, None, None)
+    assert not any(
+        r.url.path == "/v1/chat/completions" for r in fake_openai.requests[requests_before:]
+    )
+    assert hub.get(conversation_id) is None or hub.get(conversation_id).done
+    assert hub._preflights == {}

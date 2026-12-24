@@ -21,9 +21,8 @@ from conftest import as_user, png_bytes, seed_model, upload_attachment
 from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 
-from bungalow import attachments
+from bungalow import attachments, turnrun
 from bungalow.db import connect, db_path
-from bungalow.routes import conversations as conversation_routes
 from bungalow.upstream import CLAMP_MARGIN_TOKENS
 
 JSON = {"Content-Type": "application/json"}
@@ -139,6 +138,7 @@ async def test_text_attachment_is_inlined_as_a_fenced_block(
             "size": len(text.encode()),
             "source_id": None,
             "page": None,
+            "project": None,
         }
     ]
     assert result["assistant_message"]["attachments"] == []
@@ -316,12 +316,12 @@ async def test_history_images_are_omitted_once_the_row_loses_vision(
     await set_model_row(app, "vision = 0")
     third = await send(client, conversation_id, "and now?", [])
     assert third.status_code == 201, third.text
-    assert third.json()["notices"] == [conversation_routes.IMAGES_OMITTED_NOTICE]
+    assert third.json()["notices"] == [turnrun.IMAGES_OMITTED_NOTICE]
     sent = last_messages(fake_openai)
     assert image_parts(sent) == 0
     assert sent[0] == {
         "role": "user",
-        "content": "see this\n\n" + conversation_routes.IMAGE_OMITTED_NOTE,
+        "content": "see this\n\n" + turnrun.IMAGE_OMITTED_NOTE,
     }
     assert sent[-1] == {"role": "user", "content": "and now?"}
     assert "images_omitted" in json.dumps(third.json()["notices"])
@@ -332,7 +332,7 @@ async def test_history_images_are_omitted_once_the_row_loses_vision(
     events = sse_events(streamed.text)
     types = [event["type"] for event in events]
     assert types == ["notice", "content", "content", "done"]  # once, before any content
-    assert events[0] == {"type": "notice", **conversation_routes.IMAGES_OMITTED_NOTICE}
+    assert events[0] == {"type": "notice", **turnrun.IMAGES_OMITTED_NOTICE}
     assert image_parts(last_messages(fake_openai)) == 0
     # A NEW image (uploaded while the row still had vision) is refused at
     # send as before: 422, nothing omitted, nothing persisted.
@@ -352,7 +352,7 @@ async def test_image_only_turn_omitted_under_no_vision_still_carries_text(
     await set_model_row(app, "vision = 0")
     assert (await send(client, conversation_id, "next", [])).status_code == 201
     first = last_messages(fake_openai)[0]
-    assert first["content"].strip() == conversation_routes.IMAGE_OMITTED_NOTE
+    assert first["content"].strip() == turnrun.IMAGE_OMITTED_NOTE
 
 
 async def test_send_refits_the_whole_history_against_the_current_row(
@@ -493,11 +493,11 @@ async def test_claim_is_rechecked_inside_the_send_transaction(
     first = await send(client, conversation_id, "first", [upload["id"]])
     assert first.status_code == 201
 
-    async def unchecked(db: Any, uid: str, ids: list[str]) -> list[Any]:
+    async def unchecked(db: Any, uid: str, ids: list[str], project_id: Any) -> list[Any]:
         cursor = await db.execute("SELECT * FROM attachments WHERE id = ?", (ids[0],))
         return [await cursor.fetchone()]
 
-    monkeypatch.setattr(conversation_routes, "_claimable_attachments", unchecked)
+    monkeypatch.setattr(turnrun, "_claimable_attachments", unchecked)
     other = await new_conversation(client)
     response = await send(client, other, "again", [upload["id"]])
     monkeypatch.undo()
@@ -527,11 +527,11 @@ async def test_claim_race_on_the_streaming_path_is_its_own_terminal_not_internal
     first = await send(client, conversation_id, "first", [upload["id"]])
     assert first.status_code == 201
 
-    async def unchecked(db: Any, uid: str, ids: list[str]) -> list[Any]:
+    async def unchecked(db: Any, uid: str, ids: list[str], project_id: Any) -> list[Any]:
         cursor = await db.execute("SELECT * FROM attachments WHERE id = ?", (ids[0],))
         return [await cursor.fetchone()]
 
-    monkeypatch.setattr(conversation_routes, "_claimable_attachments", unchecked)
+    monkeypatch.setattr(turnrun, "_claimable_attachments", unchecked)
     other = await new_conversation(client)
     with caplog.at_level(logging.INFO, logger="bungalow"):
         response = await send(client, other, "again", [upload["id"]], stream=True)
@@ -756,6 +756,7 @@ async def test_detail_messages_carry_attachments_and_vision(
             "size": 3,
             "source_id": None,
             "page": None,
+            "project": None,
         },
         {
             "id": image_upload["id"],
@@ -765,6 +766,7 @@ async def test_detail_messages_carry_attachments_and_vision(
             "size": image_upload["size"],
             "source_id": None,
             "page": None,
+            "project": None,
         },
     ]
 

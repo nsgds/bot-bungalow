@@ -21,10 +21,17 @@ from conftest import as_user, seed_model
 from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 
+from bungalow import toolloop
 from bungalow.db import connect, db_path
 from bungalow.streamhub import hub
 
 WAIT_TIMEOUT_S = 5.0
+
+
+@pytest.fixture(autouse=True)
+def every_delta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests follow the relay delta by delta: no coalescing window."""
+    monkeypatch.setattr(toolloop, "DELTA_FLUSH_S", 0)
 
 
 class _GatedStream(httpx.AsyncByteStream):
@@ -183,12 +190,15 @@ async def test_streaming_happy_path(
     assert [e["type"] for e in events] == ["reasoning", "reasoning", "content", "content", "done"]
     assert "".join(e["text"] for e in events[:2]) == "Thinking"
     assert "".join(e["text"] for e in events[2:4]) == "Hello"
+    turn_id = events[-1].get("turn_id")
     assert events[-1] == {
         "type": "done",
         "content": "Hello",
         "reasoning": "Thinking",
         "finish_reason": "stop",
         "prompt_tokens": 3,  # M4: the fake counts the prompt's chars // 4
+        "turn_id": turn_id,  # the user row's id, checked below
+        "steps": 0,
     }
 
     # The upstream request streamed and asked for usage — the seeded
@@ -205,6 +215,7 @@ async def test_streaming_happy_path(
     assert detail["title"] == "First question"
     user, assistant = detail["messages"]
     assert (user["role"], user["content"]) == ("user", "First question")
+    assert user["id"] == turn_id == user["turn_id"] == assistant["turn_id"]
     assert assistant["role"] == "assistant"
     assert assistant["content"] == "Hello"
     assert assistant["reasoning"] == "Thinking"
@@ -413,6 +424,7 @@ async def test_midstream_error_rolls_back_and_writes_draft(
         "code": None,
         "detail": "endpoint unreachable",
         "draft": "doomed",
+        "steps": 0,
     }
 
     detail = await get_detail(client, conversation_id)
@@ -441,6 +453,7 @@ async def test_midstream_timeout_error_event_is_upstream_timeout(
         "code": None,
         "detail": "the model was reached but did not answer in time",
         "draft": "too slow",
+        "steps": 0,
     }
     detail = await get_detail(client, conversation_id)
     assert detail["messages"] == []
@@ -467,6 +480,7 @@ async def test_stream_rejection_error_event_carries_the_gateway_code(
             "code": "upstream_timeout",
             "detail": "upstream rejected (504)",
             "draft": "patience",
+            "steps": 0,
         }
     ]
     assert (await get_detail(client, conversation_id))["messages"] == []
@@ -692,6 +706,8 @@ async def test_nonstream_send_registers_in_flight_and_reattach(
             "reasoning": None,
             "finish_reason": "stop",
             "prompt_tokens": 2,
+            "turn_id": result["user_message"]["id"],
+            "steps": 0,
         },
     ]
     assert result["assistant_message"]["prompt_tokens"] == 2
@@ -754,7 +770,10 @@ async def test_endpoint_that_ignores_stream_true_fails_loudly(
     assert detail["generating"] is False
 
     # The buffered presentation gets the loud 502 — same generation path.
-    response = await send(client, conversation_id, "still will not", stream=False)
+    # As the client sends: no save first, the last-saved draft named.
+    response = await send(
+        client, conversation_id, "still will not", stream=False, draft_seen="will not stream"
+    )
     assert response.status_code == 502
     body = response.json()
     assert body["error"] == "upstream_rejected"

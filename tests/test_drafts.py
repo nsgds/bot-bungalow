@@ -273,3 +273,32 @@ async def test_successful_send_clears_preexisting_draft(
     )
     assert response.status_code == 201
     assert await get_draft(client, conversation_id) is None
+
+
+async def test_a_send_leaves_another_devices_longer_draft(
+    app: FastAPI, client: httpx.AsyncClient, fake_openai
+) -> None:
+    """Device 1 typed a long draft; device 2 sends "eta": the clear keeps
+    device 1's text. Control: a stored "et" (this send's own stale autosave,
+    a prefix of the text) clears."""
+    await seed_model(app)
+    conversation_id = await start_conversation(client)
+    await put_draft(client, conversation_id, "a long draft typed on the laptop")
+    fake_openai.script_stream(["ok"])
+    response = await client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"content": "eta"},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 201
+    assert await get_draft(client, conversation_id) == "a long draft typed on the laptop"
+
+    await put_draft(client, conversation_id, " et\n")
+    fake_openai.script_stream(["ok"])
+    response = await client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"content": "eta"},
+        headers=as_user("alice"),
+    )
+    assert response.status_code == 201
+    assert await get_draft(client, conversation_id) is None

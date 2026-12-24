@@ -13,7 +13,13 @@ interface Call {
   body: unknown;
 }
 
-const admin: Me = { uid: "u1", username: "root", is_admin: true };
+const admin: Me = {
+  uid: "u1",
+  username: "root",
+  is_admin: true,
+  may_create_projects: true,
+  modes: { project: true },
+};
 const alpha: Prompt = {
   id: "pa",
   name: "Alpha",

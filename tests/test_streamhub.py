@@ -523,3 +523,27 @@ async def test_cancelled_conversation_can_start_a_new_generation() -> None:
     generation = streamhub.start(CID, second.generate)
     second.gate.set()
     assert await drain(generation) == [content("fresh"), DONE]
+
+
+async def test_a_cancel_before_the_task_first_runs_settles_instead_of_wedging() -> None:
+    """``start`` returns before the task's first step; a cancel in that gap
+    means ``_run`` never runs, so the hub itself must deregister and end it."""
+    local = StreamHub()
+    ran: list[bool] = []
+
+    async def body(generation: Generation) -> None:
+        ran.append(True)
+
+    generation = local.start("c-unstarted", body)
+    assert local.cancel("c-unstarted") is True
+    for _ in range(50):
+        if generation.done:
+            break
+        await asyncio.sleep(0.01)
+    assert ran == []
+    assert generation.done is True
+    assert [event["type"] for event in generation.events] == ["cancelled"]
+    assert local.get("c-unstarted") is None
+    local.start("c-unstarted", body)  # the slot is free again
+    await asyncio.sleep(0.01)
+    assert ran == [True]

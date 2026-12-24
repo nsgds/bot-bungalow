@@ -1,7 +1,8 @@
-/* SSE parsing for the streaming relay.
+/* SSE parsing for the streaming relay and the activity feed.
  *
- * parseSSE consumes a fetch Response.body and yields the relay's own event
- * vocabulary (StreamEvent — see api.ts). Contract:
+ * parseSSE consumes a fetch Response.body and yields the events of one
+ * vocabulary: the relay's own (StreamEvent — see api.ts) by default, or the
+ * set it is handed (the activity feed's FEED_EVENT_TYPES). Contract:
  *
  * - Standard SSE framing: events separated by a blank line; each `data:` line's
  *   payload is JSON.parse'd into one StreamEvent. Non-`data:` fields (`event:`,
@@ -24,21 +25,48 @@ import type { StreamEvent } from "./api";
 /* The relay's vocabulary (StreamEvent in api.ts). A type missing here is
  * dropped by parseFrame, so a new server event needs an entry: "notice"
  * (M3 audit fix set) joined for the per-turn advisories, "compacted" as
- * the compaction generation's terminal. */
-const EVENT_TYPES = new Set([
-  "reasoning",
-  "content",
-  "notice",
+ * the compaction generation's terminal, and the tool steps' "step",
+ * "tool_call" and "tool_result". Every type listed needs its own branch in
+ * ChatView's consume: only the four terminals end a stream. A new field on
+ * a listed type (a write's `change`, `deferred`, a terminal's `files`) needs
+ * no entry here, but a branch there, and never ends a turn. */
+export const TERMINAL_TYPES: ReadonlySet<string> = new Set([
   "done",
   "compacted",
   "error",
   "cancelled",
 ]);
 
+export const EVENT_TYPES: ReadonlySet<string> = new Set([
+  "reasoning",
+  "content",
+  "notice",
+  "step",
+  "tool_call",
+  "tool_result",
+  ...TERMINAL_TYPES,
+]);
+
+/* The activity feed's vocabulary (FeedEvent in api.ts): the `snapshot` its
+ * stream opens with, then deltas, and `resync` when the server dropped this
+ * subscriber (the client reconnects and reads a new snapshot). `chat` and
+ * `project` carry a chat's marks or a project's pauses whole. Nothing ends
+ * the feed; each type needs its own branch in projectFeed's applyEvent. */
+export const FEED_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "snapshot",
+  "turn_started",
+  "turn_ended",
+  "chat",
+  "queue",
+  "project",
+  "files",
+  "resync",
+]);
+
 /* Malformed JSON and unknown event types are skipped, not fatal: one bad
  * frame must not kill a live stream (and unknown types keep old clients
  * tolerant of a newer relay). */
-function parseFrame(dataLines: string[]): StreamEvent | null {
+function parseFrame<T>(dataLines: string[], types: ReadonlySet<string>): T | null {
   if (dataLines.length === 0) return null; // comment/heartbeat-only frame
   let parsed: unknown;
   try {
@@ -49,16 +77,22 @@ function parseFrame(dataLines: string[]): StreamEvent | null {
   if (
     typeof parsed !== "object" ||
     parsed === null ||
-    !EVENT_TYPES.has((parsed as { type?: unknown }).type as string)
+    !types.has((parsed as { type?: unknown }).type as string)
   ) {
     return null;
   }
-  return parsed as StreamEvent;
+  return parsed as T;
 }
 
-export async function* parseSSE(
+export function parseSSE(stream: ReadableStream<Uint8Array>): AsyncGenerator<StreamEvent, void, void>;
+export function parseSSE<T>(
   stream: ReadableStream<Uint8Array>,
-): AsyncGenerator<StreamEvent, void, void> {
+  types: ReadonlySet<string>,
+): AsyncGenerator<T, void, void>;
+export async function* parseSSE<T>(
+  stream: ReadableStream<Uint8Array>,
+  types: ReadonlySet<string> = EVENT_TYPES,
+): AsyncGenerator<T, void, void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -75,7 +109,7 @@ export async function* parseSSE(
         buffer = buffer.slice(newline + 1);
         if (line.endsWith("\r")) line = line.slice(0, -1);
         if (line === "") {
-          const event = parseFrame(dataLines);
+          const event = parseFrame<T>(dataLines, types);
           dataLines = [];
           if (event !== null) yield event;
         } else if (line.startsWith("data:")) {
@@ -93,7 +127,7 @@ export async function* parseSSE(
         dataLines.push(line.slice(line.startsWith("data: ") ? 6 : 5));
       }
     }
-    const event = parseFrame(dataLines);
+    const event = parseFrame<T>(dataLines, types);
     if (event !== null) yield event;
   } finally {
     try {

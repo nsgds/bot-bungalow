@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from bungalow import attachments
 from bungalow.log import logger
 
 SHAPES: tuple[str, ...] = ("switch", "dial", "none")
@@ -29,9 +30,18 @@ NONE_LEVELS: tuple[str, ...] = ("on", "off")
 LEVEL_ID_MAX_CHARS = 64
 # A fragment is merged OVER the outgoing request body, so these keys are
 # refused at write time: they name the pinned model, the conversation, the
-# transport and the output cap the context-fit clamp computes. The admin UI's
-# per-level fragment box is free-text JSON, so "the admin typed it" is not a
-# guarantee the pin still holds.
+# transport, the output cap the context-fit clamp computes and the tools
+# (the legacy function-calling pair included: either would put definitions
+# into the prompt behind the app's back). The admin UI's per-level fragment
+# box is free-text JSON, so "the admin typed it" is not a guarantee the pin
+# still holds.
+TOOL_KEYS: tuple[str, ...] = (
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "functions",
+    "function_call",
+)
 RESERVED_FRAGMENT_KEYS: tuple[str, ...] = (
     "model",
     "messages",
@@ -40,6 +50,7 @@ RESERVED_FRAGMENT_KEYS: tuple[str, ...] = (
     "n",
     "max_tokens",
     "max_completion_tokens",
+    *TOOL_KEYS,
 )
 STRUCT_FIELDS: tuple[str, ...] = (
     "reasoning_shape",
@@ -48,8 +59,12 @@ STRUCT_FIELDS: tuple[str, ...] = (
     "reasoning_fragments",
     "resend_reasoning",
 )
-# The struct plus ``vision``: what a wizard proposal carries.
-MEASURED_FIELDS: tuple[str, ...] = (*STRUCT_FIELDS, "vision")
+# The struct plus the capabilities: what a wizard proposal carries (a run
+# from before a step has no key for it; see derive_verified).
+CAPABILITY_FIELDS: tuple[str, ...] = ("vision", "tools", "tool_pictures")
+MEASURED_FIELDS: tuple[str, ...] = (*STRUCT_FIELDS, *CAPABILITY_FIELDS)
+# Capabilities a later wizard step added: an older proposal lacks the key.
+LATER_FIELDS: tuple[str, ...] = ("tools", "tool_pictures")
 # What the badge compares: the measured CAPABILITIES. ``reasoning_default`` is
 # out — a preference the admin is invited to override, not a capability
 # the wizard discovered; with it in, correctly configured rows read
@@ -121,7 +136,8 @@ def validate_struct(values: Mapping[str, Any]) -> ReasoningConfig:
     - ``reasoning_default`` is one of the levels;
     - ``reasoning_fragments`` is an object with an object fragment for every
       level (a fragment for an unknown level is kept, not refused), and no
-      fragment sets one of ``RESERVED_FRAGMENT_KEYS``;
+      fragment sets one of ``RESERVED_FRAGMENT_KEYS``, nor one of
+      ``TOOL_KEYS`` inside its ``chat_template_kwargs``;
     - ``resend_reasoning`` is a boolean (0/1 from a row accepted).
     """
     shape = values.get("reasoning_shape")
@@ -167,8 +183,19 @@ def validate_struct(values: Mapping[str, Any]) -> ReasoningConfig:
                 raise InvalidStruct(
                     f"a reasoning fragment must not set {key!r} (level {level!r}): fragments are"
                     " merged over the request body, and that key names the pinned model, the"
-                    " conversation, the transport or the output cap"
+                    " conversation, the transport, the output cap or the tools"
                 )
+        # llama.cpp hands chat_template_kwargs to the template as variables,
+        # so a tools key there would put definitions into the prompt too.
+        template_kwargs = fragment.get("chat_template_kwargs")
+        if isinstance(template_kwargs, dict):
+            for key in TOOL_KEYS:
+                if key in template_kwargs:
+                    raise InvalidStruct(
+                        f"a reasoning fragment must not set {key!r} inside"
+                        f" 'chat_template_kwargs' (level {level!r}): the template reads it as"
+                        " the tools"
+                    )
     resend = values.get("resend_reasoning", False)
     if isinstance(resend, bool):
         pass
@@ -378,21 +405,30 @@ def effective_level(config: ReasoningConfig, stored: object) -> tuple[str, bool]
 # --- the derived verified badge ---------------------------------------------------
 
 
-def _capabilities(config: ReasoningConfig, vision: object) -> dict[str, Any]:
-    values = {**config.values(), "vision": bool(vision)}
-    return {field: values[field] for field in BADGE_FIELDS}
+def _capabilities(
+    config: ReasoningConfig, flags: Mapping[str, object], fields: tuple[str, ...]
+) -> dict[str, Any]:
+    values = {**config.values(), **{name: bool(flags[name]) for name in CAPABILITY_FIELDS}}
+    return {field: values[field] for field in fields}
 
 
 def derive_verified(row: Mapping[str, Any], run: Mapping[str, Any] | None) -> dict[str, Any]:
     """``{status, unmeasured, ran_at}`` for a settings row
     against its ``wizard_runs`` row (None when there is none). ``verified``
     iff the run holds a proposal whose ``BADGE_FIELDS`` — shape, levels,
-    fragments, ``resend_reasoning``, ``vision``; NOT ``reasoning_default``
-    — equal the row's and its ``unmeasured`` list is empty; ``partial``
-    when they are equal but the list is not; ``unverified`` otherwise — no
-    run, no proposal (a migrated row), or a proposal that disagrees.
-    Nothing is stored: an edit to a capability field or a re-run un-badges
-    by construction.
+    fragments, ``resend_reasoning``, ``vision``, ``tools``,
+    ``tool_pictures``; NOT ``reasoning_default`` — equal the row's, the row
+    counts a picture at no less than the proposal's measured
+    ``picture_tokens`` (``attachments.picture_cost``; a higher figure is a
+    safe one), and its ``unmeasured`` list is empty; ``partial`` when they
+    agree but the list is not; ``unverified`` otherwise — no run, no
+    proposal (a migrated row), or a proposal that disagrees. A proposal
+    from before the tools step has no ``tools`` key (nor one from before
+    the picture step a ``tool_pictures`` key): it is compared without it
+    and the field joins its unmeasured list, so an old run reads
+    ``partial``, never ``verified`` on a missing key read as False.
+    Nothing is stored: an edit to a capability field (or the cost) or a
+    re-run un-badges by construction.
     """
     ran_at = _field(run, "ran_at") if run is not None else None
     proposed_raw = _field(run, "proposed") if run is not None else None
@@ -408,14 +444,25 @@ def derive_verified(row: Mapping[str, Any], run: Mapping[str, Any] | None) -> di
         proposed = None
     status = "unverified"
     if isinstance(proposed, dict):
+        missing = [name for name in LATER_FIELDS if name not in proposed]
+        fields = tuple(field for field in BADGE_FIELDS if field not in missing)
+        unmeasured.extend(name for name in missing if name not in unmeasured)
         try:
             proposal = validate_struct(proposed)
         except (InvalidStruct, TypeError):
             proposal = None
         if proposal is not None:
             config = config_from_row(row)
-            if _capabilities(proposal, proposed.get("vision")) == _capabilities(
-                config, _field(row, "vision")
+            measured = {name: proposed.get(name) for name in CAPABILITY_FIELDS}
+            held = {name: _field(row, name) for name in CAPABILITY_FIELDS}
+            cost = proposed.get("picture_tokens")
+            undercounted = (
+                isinstance(cost, int)
+                and not isinstance(cost, bool)
+                and cost > attachments.picture_cost(row)
+            )
+            if not undercounted and _capabilities(proposal, measured, fields) == _capabilities(
+                config, held, fields
             ):
                 status = "verified" if not unmeasured else "partial"
     return {

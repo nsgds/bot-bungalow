@@ -8,9 +8,11 @@ ceiling is clamped in force (the row kept), a PUT above it is 422, the
 report carries the memory figure, and the upload route honours the clamp."""
 
 import asyncio
+import shutil
 from collections.abc import AsyncIterator
+from datetime import datetime
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import httpx
 import pytest
@@ -18,14 +20,25 @@ from conftest import UPLOAD_HEADERS, as_admin, as_user, seed_model
 from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 from pdf_fixtures import simple_pdf
+from test_attachments import wait_until
 
-from bungalow import limits, memory
+from bungalow import filestore, limits, memory
 
 GIB = 1024**3
 
 
 def container(monkeypatch: pytest.MonkeyPatch, gib: float) -> None:
     monkeypatch.setattr(memory, "limit_bytes", lambda: (int(gib * GIB), "cgroup"))
+
+
+class DiskUsage(NamedTuple):
+    total: int
+    used: int
+    free: int
+
+
+def disk(monkeypatch: pytest.MonkeyPatch, free: int) -> None:
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: DiskUsage(4 * free, 3 * free, free))
 
 
 JSON = {"Content-Type": "application/json"}
@@ -57,9 +70,15 @@ async def test_defaults_come_from_the_environment_until_an_admin_overrides(
     app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     container(monkeypatch, 2)
+    disk(monkeypatch, 500 * GIB)
+    await wait_until(lambda: app.state.store_janitor["swept_at"] is not None)
     settings = app.state.settings
     mb, pages = settings.max_upload_mb, settings.pdf_max_pages
     report = await get_limits(client)
+    swept_at = report["storage"]["cache_swept_at"]
+    assert datetime.fromisoformat(swept_at) == datetime.fromisoformat(
+        app.state.store_janitor["cache_measured_at"]
+    )
     assert report == {
         "limits": {
             "max_upload_mb": {
@@ -70,6 +89,39 @@ async def test_defaults_come_from_the_environment_until_an_admin_overrides(
                 "value": pages, "saved": None, "default": pages, "floor": 4, "ceiling": 32,
                 "source": "env", "clamped": False,
             },
+            # M9.2a: the disk keys' ceiling is the hard cap, whatever the memory.
+            "project_file_max_mb": {
+                "value": 1024, "saved": None, "default": 1024, "floor": 1, "ceiling": 102400,
+                "source": "env", "clamped": False,
+            },
+            "project_quota_mb": {
+                "value": 10240, "saved": None, "default": 10240, "floor": 1,
+                "ceiling": 10485760, "source": "env", "clamped": False,
+            },
+            "min_free_disk_mb": {
+                "value": 4096, "saved": None, "default": 4096, "floor": 4096, "ceiling": 1048576,
+                "source": "env", "clamped": False,
+            },
+            "max_tool_steps": {
+                "value": 20, "saved": None, "default": 20, "floor": 1, "ceiling": 50,
+                "source": "env", "clamped": False,
+            },
+            "max_file_changes": {
+                "value": 32, "saved": None, "default": 32, "floor": 1, "ceiling": 200,
+                "source": "env", "clamped": False,
+            },
+            "max_messages": {
+                "value": 8, "saved": None, "default": 8, "floor": 1, "ceiling": 64,
+                "source": "env", "clamped": False,
+            },
+            "hop_budget": {
+                "value": 10, "saved": None, "default": 10, "floor": 1, "ceiling": 100,
+                "source": "env", "clamped": False,
+            },
+            "auto_cap": {
+                "value": 1, "saved": None, "default": 1, "floor": 0, "ceiling": 8,
+                "source": "env", "clamped": False,
+            },
         },
         "memory": {
             "limit_bytes": 2 * GIB,
@@ -78,6 +130,20 @@ async def test_defaults_come_from_the_environment_until_an_admin_overrides(
             # four 2× reads at the 20 MB default: 668 MiB for sends.
             "send_budget_bytes": 668 * 1024**2,
             "max_image_bytes": 668 * 1024**2 // limits.WEIGHT_FACTOR,
+        },
+        "storage": {
+            "store_bytes": 0,
+            "cache_bytes": 0,
+            "cache_swept_at": swept_at,
+            "data_free_bytes": 500 * GIB,
+            "low_disk": False,
+            "janitor_brake": False,
+        },
+        # This start's database check (a clean one).
+        "integrity": {
+            "ok": True,
+            "problems": 0,
+            "checked_at": app.state.integrity.checked_at,
         },
     }
     response = await put_limits(client, {"pdf_max_pages": 5})
@@ -150,6 +216,14 @@ async def test_a_clamp_is_logged_once_and_in_force_reports_the_clamped_values(
             assert await limits.in_force(db, app.state.settings) == {
                 "max_upload_mb": 64,
                 "pdf_max_pages": 16,  # the env default 20, clamped too
+                "project_file_max_mb": 1024,  # the disk keys never follow memory
+                "project_quota_mb": 10240,
+                "min_free_disk_mb": 4096,
+                "max_tool_steps": 20,
+                "max_file_changes": 32,
+                "max_messages": 8,
+                "hop_budget": 10,
+                "auto_cap": 1,
             }
         finally:
             await db.close()
@@ -194,6 +268,77 @@ async def test_a_small_container_is_warned_about_at_startup(
     assert limits._upload_mb_in_force == 20
 
 
+async def test_an_env_default_out_of_bounds_is_held_to_its_floor_or_hard_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    fake_openai: FakeOpenAI,
+) -> None:
+    """Only an env default can be out of bounds (a saved value is checked on
+    PUT); below its floor it would let uploads fill the disk and leave the
+    Admin section unable to save, so it is raised, and above a disk key's
+    hard cap it is lowered — each said once in the log, never as memory."""
+    from conftest import make_settings
+
+    from bungalow.db import connect, db_path
+    from bungalow.main import create_app
+
+    monkeypatch.setattr(limits, "_clamp_logged", set())  # module state: start clean
+    settings = make_settings(tmp_path / "data", min_free_disk_mb=0, project_file_max_mb=200000)
+    application = create_app(settings, transport=fake_openai.transport)
+    async with application.router.lifespan_context(application):
+        db = await connect(db_path(settings.data_dir))
+        try:
+            with caplog.at_level("WARNING", logger="bungalow"):
+                report = (await limits.effective(db, settings))["limits"]
+                await limits.effective(db, settings)
+            in_force = await limits.in_force(db, settings)
+        finally:
+            await db.close()
+    floor = report["min_free_disk_mb"]
+    assert (floor["value"], floor["default"], floor["clamped"]) == (4096, 0, True)
+    top = report["project_file_max_mb"]
+    assert (top["value"], top["default"], top["clamped"]) == (102400, 200000, True)
+    assert (in_force["min_free_disk_mb"], in_force["project_file_max_mb"]) == (4096, 102400)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("limit ")]
+    assert sorted(lines) == [
+        "limit min_free_disk_mb: 0 raised to its floor 4096",
+        "limit project_file_max_mb: 200000 clamped to its most allowed 102400",
+    ]
+
+
+async def test_an_env_auto_cap_of_0_is_in_bounds_and_holds_as_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    fake_openai: FakeOpenAI,
+) -> None:
+    """0 holds every automatic reply on the server: an env default of 0 is
+    a choice, never raised to a floor, and a PUT of 0 is saved."""
+    from conftest import make_settings
+
+    from bungalow.config import load_settings
+    from bungalow.db import connect, db_path
+    from bungalow.main import create_app
+
+    monkeypatch.setattr(limits, "_clamp_logged", set())
+    assert load_settings({"BUNGALOW_AUTO_CAP": "0"}).auto_cap == 0
+    settings = make_settings(tmp_path / "data", auto_cap=0)
+    application = create_app(settings, transport=fake_openai.transport)
+    async with application.router.lifespan_context(application):
+        db = await connect(db_path(settings.data_dir))
+        try:
+            with caplog.at_level("WARNING", logger="bungalow"):
+                report = (await limits.effective(db, settings))["limits"]
+            assert (await limits.in_force(db, settings))["auto_cap"] == 0
+            await limits.write(db, {"auto_cap": 3})
+            await limits.write(db, {"auto_cap": 0})
+            assert (await limits.stored(db))["auto_cap"] == 0
+        finally:
+            await db.close()
+    assert report["auto_cap"] == {
+        "value": 0, "saved": None, "default": 0, "floor": 0, "ceiling": 8,
+        "source": "env", "clamped": False,
+    }
+    assert not any(r.getMessage().startswith("limit auto_cap") for r in caplog.records)
+
+
 def test_the_upload_read_gate_is_app_wide_and_bounded() -> None:
     from bungalow.routes import attachments as routes
 
@@ -230,6 +375,8 @@ async def test_bounds_unknown_keys_and_non_admins(
         {"max_upload_mb": 501},
         {"pdf_max_pages": 3},
         {"pdf_max_pages": 201},
+        {"auto_cap": -1},
+        {"auto_cap": 9},
         {"max_upload_mb": "20"},
         {"max_image_dim": 1024},  # not a runtime knob
         {"max_upload_mb": 5, "extra": 1},
@@ -449,3 +596,96 @@ async def test_a_users_second_upload_waits_for_the_first_and_holds_no_app_wide_s
         release.set()
     assert (await first).status_code == 201
     assert (await second).status_code == 201
+
+
+# --- M9.2a: the project store's keys and the storage figures -----------------
+
+
+async def test_the_disk_keys_are_never_clamped_and_a_one_key_put_leaves_the_rest(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    container(monkeypatch, 0.25)  # memory ceilings at their floors
+    everything = {
+        "max_upload_mb": 5,
+        "pdf_max_pages": 4,
+        "project_file_max_mb": 102400,  # the hard caps, whatever the memory
+        "project_quota_mb": 10485760,
+        "min_free_disk_mb": 1048576,
+    }
+    response = await put_limits(client, everything)
+    assert response.status_code == 200, response.text
+    current = response.json()["limits"]
+    for key in ("project_file_max_mb", "project_quota_mb", "min_free_disk_mb"):
+        assert current[key]["ceiling"] == limits.BOUNDS[key][2]
+        assert (current[key]["value"], current[key]["clamped"]) == (everything[key], False)
+    assert (await put_limits(client, {"project_quota_mb": 2048})).status_code == 200
+    after = (await get_limits(client))["limits"]
+    assert {key: after[key]["value"] for key in everything} == everything | {
+        "project_quota_mb": 2048
+    }
+    for body in (
+        {"project_file_max_mb": 0},
+        {"project_file_max_mb": 102401},
+        {"project_quota_mb": 10485761},
+        {"min_free_disk_mb": 4095},
+        {"min_free_disk_mb": "4096"},
+    ):
+        assert (await put_limits(client, body)).status_code == 422, body
+    # The memory keys keep their memory ceiling.
+    assert (await put_limits(client, {"max_upload_mb": 17})).status_code == 422
+
+
+def test_ceiling_of_reads_memory_keys_from_the_ceilings_and_disk_keys_from_the_bounds() -> None:
+    tops = limits.ceilings(GIB)
+    assert set(tops) == set(limits.MEMORY_KEYS)
+    assert limits.ceiling_of("max_upload_mb", tops) == 64
+    assert limits.ceiling_of("min_free_disk_mb", tops) == 1048576
+
+
+async def test_storage_figures_are_app_wide_and_follow_the_floor(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bungalow.db import connect, db_path
+
+    container(monkeypatch, 4)
+    disk(monkeypatch, 30 * GIB)
+    await wait_until(lambda: app.state.store_janitor["swept_at"] is not None)
+    db = await connect(db_path(app.state.settings.data_dir))
+    try:
+        for uid, size in (("alice", 1000), ("bob", 234)):
+            await db.execute(
+                "INSERT INTO users (uid, username, is_seen_admin, last_seen)"
+                " VALUES (?, ?, 0, 't')",
+                (uid, uid),
+            )
+            await db.execute(
+                "INSERT INTO file_blobs (id, owner_uid, sha256, size, created_at)"
+                " VALUES (?, ?, ?, ?, 't')",
+                (filestore.new_id(), uid, uid, size),
+            )
+        await db.commit()
+    finally:
+        await db.close()
+    swept_at = "2026-09-26T10:00:00.000000+00:00"
+    app.state.store_janitor.update(cache_bytes=777, brake=True, cache_measured_at=swept_at)
+    storage = (await get_limits(client))["storage"]
+    assert storage == {
+        "store_bytes": 1234,
+        "cache_bytes": 777,
+        "cache_swept_at": swept_at,
+        "data_free_bytes": 30 * GIB,
+        "low_disk": False,
+        "janitor_brake": True,
+    }
+    # Before the janitor's first sweep the cache hasn't been measured.
+    app.state.store_janitor.update(cache_bytes=0, cache_measured_at=None)
+    assert (await get_limits(client))["storage"]["cache_swept_at"] is None
+    # A floor above what is free pauses uploads; the PUT's answer says so too.
+    response = await put_limits(client, {"min_free_disk_mb": 31 * 1024})
+    assert response.json()["storage"]["low_disk"] is True
+    assert (await put_limits(client, {"min_free_disk_mb": 29 * 1024})).json()["storage"][
+        "low_disk"
+    ] is False
+    # An upload in flight is reserved: 2 GiB still to write leaves 28 GiB.
+    app.state.store_uploads["carol"] = filestore.UploadSlot("x", declared=2 * GIB)
+    assert (await get_limits(client))["storage"]["low_disk"] is True

@@ -1,12 +1,15 @@
-"""M3.5 configuration wizard: the seven steps against the fake's scripted
+"""M3.5 configuration wizard: the nine steps against the fake's scripted
 reasoning policy — the ordered shape classification (switch / dial / none /
 always-on / unclassified, a rejected form, the warm-repeat rule, one- and
 two-sided saturation with the double-cap retry, the qwen3.8 both-match case)
 and the replay decision, both pinned to the MEASURED per-model series
 (gemma, qwen3.6, qwen3.8, a replaying dial model, gpt-oss); the cap-name and usage flags; the
 reachability step's fail / inconclusive split (M4: a timed-out or 504/502
-listing is inconclusive, never a dead model); the bounds (per-request
-timeout, never-raise); the report carrying no model output; and the route —
+listing is inconclusive, never a dead model); the tools step, and the
+picture step after it (pictures in a tool result named in order at every
+level, its control, its cost, its outcomes and when it runs at all); the
+bounds (per-request timeout, never-raise); the report carrying no model
+output; and the route —
 persistence in ``wizard_runs`` (a report-only run keeping the previous
 proposal), the derived badge's verified / partial / unverified states,
 row-less models, 404/403, never 500, metadata-only logs.
@@ -17,6 +20,7 @@ route tests go through the app.
 
 import asyncio
 import base64
+import dataclasses
 import io
 import json
 import logging
@@ -28,26 +32,37 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import as_admin, as_user, make_settings, seed_model
-from fake_openai import FakeOpenAI, ReasoningPolicy, Reject
+from conftest import app_with, as_admin, as_user, make_settings, seed_model
+from fake_openai import FakeOpenAI, PicturesSpec, ReasoningPolicy, Reject, ToolsSpec
 from fastapi import FastAPI
 from PIL import Image
 
-from bungalow import reasoning, upstream
+from bungalow import reasoning, toolloop, tools, upstream
 from bungalow import wizard as wizard_module
 from bungalow.db import connect, db_path
 from bungalow.upstream import make_client
 from bungalow.wizard import (
     CAP_PROBE_TOKENS,
     CAP_PROMPT,
+    CODE_WORD_TOOL,
     DETAIL_EXCERPT_CHARS,
     FORMS,
     IMAGE_SIZE,
+    PICTURE_PAIR,
+    PICTURE_ROUNDS,
+    PICTURE_SPLIT,
+    PICTURES_CALL,
+    PICTURES_CONTROL_TEXT,
+    PICTURES_PROMPT,
+    PICTURES_RESULT_TEXT,
+    PICTURES_TOOL,
     PNG_1X1_DATA_URL,
     REPLAY_PROMPTS,
     REQUEST_TIMEOUT_S,
     SHAPE_PROMPT,
     STEP_IDS,
+    TOOLS_BASELINE_CAP,
+    TOOLS_PROMPT,
     USAGE_PROMPT,
     VISION_PROMPT,
     WIZARD_OUTPUT_CAP,
@@ -55,12 +70,21 @@ from bungalow.wizard import (
     classify_matrix,
     image_data_url,
     names_colour,
+    names_in_order,
+    page_size,
+    picture_data_url,
+    picture_messages,
     replay_verdict,
     run_wizard,
 )
 
 JSON = {"Content-Type": "application/json"}
 COUNTING = ", ".join(str(n) for n in range(1, 101))
+# A proposal whose picture step didn't run on a row with nothing to carry.
+NO_PICTURES = {"tool_pictures": False, "picture_tokens": None}
+# An unmeasured tools step leaves the picture step nothing to run on: both
+# carry the row's values, unmeasured.
+CARRIED = ["tools", "tool_pictures"]
 SWITCH_OFF = FORMS["off"]
 SWITCH_ON = FORMS["on"]
 
@@ -182,8 +206,20 @@ GPT_OSS = policy(
     },
 )
 # Full-run request budget: listing 1 + cap 2 + usage 2 + shape 12 + vision 4
-# + replay 24.
-FULL_RUN_REQUESTS = 45
+# + replay 24, then per tools level the control and the call cold and warm —
+# the policy fakes make no call, so no answer leg follows.
+BEFORE_TOOLS_REQUESTS = 45
+TOOLS_LEVEL_REQUESTS = 3
+# Per picture level: the control, the cost baseline, then each round's
+# two-colour picture and pair.
+PICTURE_LEVEL_REQUESTS = 2 + 2 * PICTURE_ROUNDS
+
+
+def full_run(levels: int = 1) -> int:
+    return BEFORE_TOOLS_REQUESTS + TOOLS_LEVEL_REQUESTS * levels
+
+
+FULL_RUN_REQUESTS = full_run()
 
 
 @pytest.fixture
@@ -264,6 +300,8 @@ def test_contract_constants() -> None:
         "shape",
         "vision",
         "replay",
+        "tools",
+        "tool_pictures",
         "context_length",
     )
     assert WIZARD_OUTPUT_CAP == 1024
@@ -334,6 +372,8 @@ async def test_gemma_is_a_switch_starting_off(
         "shape": "pass",
         "vision": "pass",
         "replay": "pass",
+        "tools": "info",
+        "tool_pictures": "skipped",
         "context_length": "info",
     }
     assert outcomes(result) == {
@@ -364,7 +404,7 @@ async def test_gemma_is_a_switch_starting_off(
     assert "switch" in steps(result)["shape"]["detail"]
 
     expected = reasoning.preset_values("switch_enable_thinking")  # default off, (c) as ON
-    assert result["proposed"] == {**expected, "vision": True}
+    assert result["proposed"] == {**expected, "vision": True, "tools": False, **NO_PICTURES}
     assert result["unmeasured"] == []
     assert steps(result)["replay"]["data"]["verdict"] == "no effect"
     assert steps(result)["replay"]["data"]["C"] == [201, 312, 298, 294, 355, 376]
@@ -424,7 +464,7 @@ async def test_qwen36_switch_on_and_replay_no_effect_despite_r_below_c(
     assert statuses(result)["shape"] == "pass"
     expected = reasoning.preset_values("switch_enable_thinking")
     expected["reasoning_default"] = "on"
-    assert result["proposed"] == {**expected, "vision": True}
+    assert result["proposed"] == {**expected, "vision": True, "tools": False, **NO_PICTURES}
     replay = steps(result)["replay"]["data"]
     assert replay["C"] == [507, 767, 865, 558, 578, 725]
     assert replay["R"] == [507, 601, 865, 558, 567, 676]
@@ -473,6 +513,8 @@ async def test_replay_dial_is_a_dial_at_high_that_needs_replay_and_does_not_see(
         "shape": "pass",
         "vision": "info",
         "replay": "pass",
+        "tools": "info",
+        "tool_pictures": "skipped",
         "context_length": "info",
     }
     assert outcomes(result) == dict.fromkeys(FORMS, "present")
@@ -487,6 +529,9 @@ async def test_replay_dial_is_a_dial_at_high_that_needs_replay_and_does_not_see(
         # high for this fake — the preset itself seeds medium since M5.9.
         "reasoning_default": "high",
         "vision": False,
+        "tools": False,
+        "tool_pictures": False,
+        "picture_tokens": None,
     }
     assert result["unmeasured"] == []
     replay = steps(result)["replay"]["data"]
@@ -501,7 +546,7 @@ async def test_replay_dial_is_a_dial_at_high_that_needs_replay_and_does_not_see(
     assert vision["data"]["fragment"] == {"reasoning_effort": "low"}  # the lowest level
     assert vision["data"]["images"]["red"]["seen"] is False
     assert vision["data"]["images"]["blue"]["warm"]["outcome"] == "present"
-    assert len(fake.requests) == FULL_RUN_REQUESTS
+    assert len(fake.requests) == full_run(2)  # tools at low and high
     bodies = fake.completion_bodies()
     assert all(body["reasoning_effort"] == "low" for body in bodies[16:20])
     assert all(body["reasoning_effort"] == "high" for body in bodies[20:44])
@@ -522,6 +567,9 @@ async def test_gpt_oss_is_a_dial_at_medium_that_rejects_images(
     assert result["proposed"] == {
         **reasoning.preset_values("dial_reasoning_effort"),  # default medium, no replay
         "vision": False,
+        "tools": False,
+        "tool_pictures": False,
+        "picture_tokens": None,
     }
     assert result["unmeasured"] == []
     vision = steps(result)["vision"]
@@ -533,8 +581,8 @@ async def test_gpt_oss_is_a_dial_at_medium_that_rejects_images(
     assert replay["C"] == replay["R"] == [75, 99, 198, 276, 351, 351]
     assert replay["verdict"] == "no effect"
     assert steps(result)["replay"]["data"]["fragment"] == {"reasoning_effort": "medium"}
-    # One rejected image request instead of four.
-    assert len(fake.requests) == FULL_RUN_REQUESTS - 3
+    # One rejected image request instead of four; tools at low and medium.
+    assert len(fake.requests) == full_run(2) - 3
 
 
 async def test_inline_think_channel_is_recorded(
@@ -569,7 +617,13 @@ async def test_unclassified_matrix_proposes_no_reasoning_fields(
     assert shape["data"]["classification"]["rule"] == 5
     assert "unclassified" in shape["detail"]
     assert "low=absent" in shape["detail"]
-    assert result["proposed"] == {**reasoning.preset_values("always_on"), "vision": True}
+    assert result["proposed"] == {
+        **reasoning.preset_values("always_on"),
+        "vision": True,
+        "tools": False,
+        "tool_pictures": False,
+        "picture_tokens": None,
+    }
     assert result["unmeasured"] == ["reasoning", "resend_reasoning"]
     vision_bodies = fake.completion_bodies()[16:20]
     assert all(
@@ -585,6 +639,9 @@ async def test_unclassified_matrix_proposes_no_reasoning_fields(
     assert result["proposed"] == {
         **reasoning.preset_values("dial_reasoning_effort_replay"),
         "vision": True,
+        "tools": False,
+        "tool_pictures": False,
+        "picture_tokens": None,
     }
     assert result["unmeasured"] == ["reasoning", "resend_reasoning"]
     assert "carried" in steps(result)["shape"]["detail"]
@@ -619,10 +676,16 @@ async def test_strict_endpoint_rejecting_every_form_is_no_reasoning(
     assert "rejected or failed forms: off, on, low, medium, high" in shape["detail"]
     assert outcomes(result)["off"] == "rejected"
     assert shape["data"]["matrix"]["off"]["warm"]["status"] == 400
-    assert result["proposed"] == {**reasoning.preset_values("no_reasoning"), "vision": True}
+    assert result["proposed"] == {
+        **reasoning.preset_values("no_reasoning"),
+        "vision": True,
+        "tools": False,
+        "tool_pictures": False,
+        "picture_tokens": None,
+    }
     assert result["unmeasured"] == []
     # A rejected form is final: no warm repeat is spent on it.
-    assert len(fake.requests) == 1 + 2 + 2 + 2 + 5 + 4
+    assert len(fake.requests) == 1 + 2 + 2 + 2 + 5 + 4 + TOOLS_LEVEL_REQUESTS
 
 
 async def test_rejected_switch_on_form_falls_back_to_an_effort_level(
@@ -668,6 +731,9 @@ async def test_plain_request_failing_is_inconclusive_and_carries_the_row(
     assert result["proposed"] == {
         **reasoning.preset_values("dial_reasoning_effort_replay"),
         "vision": True,
+        "tools": False,
+        "tool_pictures": False,
+        "picture_tokens": None,
     }
     assert result["unmeasured"] == ["reasoning", "resend_reasoning"]
     assert statuses(result)["replay"] == "skipped"
@@ -705,7 +771,7 @@ async def test_saturated_ordering_pair_is_retried_at_double_the_cap(
     retry_bodies = fake.completion_bodies()[16:20]
     assert [body["max_tokens"] for body in retry_bodies] == [2 * WIZARD_OUTPUT_CAP] * 4
     assert [body["reasoning_effort"] for body in retry_bodies] == ["low", "low", "high", "high"]
-    assert len(fake.requests) == FULL_RUN_REQUESTS + 4
+    assert len(fake.requests) == full_run(2) + 4
 
 
 async def test_saturation_surviving_the_retry_proposes_an_unconfirmed_dial(
@@ -748,7 +814,13 @@ async def test_every_form_present_without_ordering_is_always_on(
         "gradient": {"low": 700, "high": 710, "ordered": False},
         "rejected": [],
     }
-    assert result["proposed"] == {**reasoning.preset_values("always_on"), "vision": True}
+    assert result["proposed"] == {
+        **reasoning.preset_values("always_on"),
+        "vision": True,
+        "tools": False,
+        "tool_pictures": False,
+        "picture_tokens": None,
+    }
     assert steps(result)["replay"]["data"]["fragment"] == {}
     assert all(
         "reasoning_effort" not in body and "chat_template_kwargs" not in body
@@ -933,10 +1005,12 @@ async def test_only_the_other_cap_name_honoured_selects_it_and_flags_the_endpoin
         }
     ]
     assert "endpoint form" in result["report"]["endpoint_flags"][0]["detail"]
-    # Every later request carries the cap under the honoured name only.
+    # Every later request carries the cap under the honoured name only (the
+    # tools step's control asks for a short one).
     later = fake.completion_bodies()[2:]
     assert later and all(
-        body["max_completion_tokens"] == WIZARD_OUTPUT_CAP and "max_tokens" not in body
+        body["max_completion_tokens"] in (WIZARD_OUTPUT_CAP, TOOLS_BASELINE_CAP)
+        and "max_tokens" not in body
         for body in later
     )
     assert result["proposed"] is not None
@@ -972,6 +1046,8 @@ async def test_no_cap_name_honoured_stops_after_step_two(
         "shape": "skipped",
         "vision": "skipped",
         "replay": "skipped",
+        "tools": "skipped",
+        "tool_pictures": "skipped",
         "context_length": "info",
     }
     assert "stops here" in steps(result)["cap"]["detail"]
@@ -1008,7 +1084,9 @@ async def test_configured_cap_name_the_wizard_never_probes_still_reports(
     assert result["proposed"] is not None
     # Every later request carries the cap under the MEASURED name.
     later = fake.completion_bodies()[2:]
-    assert later and all(body["max_tokens"] == WIZARD_OUTPUT_CAP for body in later)
+    assert later and all(
+        body["max_tokens"] in (WIZARD_OUTPUT_CAP, TOOLS_BASELINE_CAP) for body in later
+    )
 
 
 async def test_a_length_finish_at_the_engines_own_ceiling_is_not_honoured(
@@ -1112,6 +1190,8 @@ async def test_down_endpoint_fails_reachability_and_skips_everything(
         "shape": "skipped",
         "vision": "skipped",
         "replay": "skipped",
+        "tools": "skipped",
+        "tool_pictures": "skipped",
         "context_length": "info",
     }
     assert "unreachable" in steps(result)["reachability"]["detail"]
@@ -1154,6 +1234,8 @@ def _stopped_at_reachability(result: dict[str, Any], status: str) -> None:
         "shape": "skipped",
         "vision": "skipped",
         "replay": "skipped",
+        "tools": "skipped",
+        "tool_pictures": "skipped",
         "context_length": "info",
     }
     assert "stopped at step 'reachability'" in steps(result)["cap"]["detail"]
@@ -1380,6 +1462,8 @@ async def test_a_bug_inside_a_step_lands_in_the_report_not_as_an_exception(
         "shape": "skipped",
         "vision": "skipped",
         "replay": "skipped",
+        "tools": "skipped",
+        "tool_pictures": "skipped",
         "context_length": "info",
     }
     assert "RuntimeError" in steps(result)["usage"]["detail"]
@@ -1398,6 +1482,1052 @@ async def test_a_bug_in_the_context_length_step_keeps_the_rest_of_the_report(
     assert "ValueError" in steps(result)["context_length"]["detail"]
     assert statuses(result)["shape"] == "pass"
     assert result["proposed"] is not None
+
+
+# --- step 7: tools -------------------------------------------------------------------
+
+
+def with_tools(base: ReasoningPolicy, **spec: Any) -> ReasoningPolicy:
+    return dataclasses.replace(base, tools=ToolsSpec(**spec))
+
+
+def tools_bodies(fake: FakeOpenAI) -> list[dict[str, Any]]:
+    """The tools step's requests, the controls included, in order."""
+    return [
+        body
+        for body in fake.completion_bodies()
+        if body["messages"][0].get("content") == TOOLS_PROMPT
+    ]
+
+
+async def test_a_model_that_calls_the_tool_and_answers_from_it_passes(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(GEMMA)
+    result = await wizard(upstream_client, existing=model_row())
+    step = steps(result)["tools"]
+    assert step["status"] == "pass"
+    assert result["proposed"]["tools"] is True
+    assert result["unmeasured"] == []
+    # The control, then A and B twice; then the picture step's control and rounds.
+    assert len(fake.requests) == BEFORE_TOOLS_REQUESTS + 5 + PICTURE_LEVEL_REQUESTS
+    entry = step["data"]["matrix"]["off"]
+    assert entry["fragment"] == SWITCH_OFF
+    assert entry["outcome"] == "answered"
+    assert entry["warm"]["said_code_word"] is True
+    assert entry["cold"]["calls"] == 1 and entry["cold"]["id_present"] is True
+    assert entry["cold"]["name_ok"] is True and entry["cold"]["arguments_parsed"] is True
+    assert entry["baseline"]["outcome"] == "absent"
+    assert step["data"]["usage_seen"] is True
+    definitions = len(json.dumps([CODE_WORD_TOOL], sort_keys=True)) // 4
+    assert step["data"]["overhead"] == {
+        "measured": definitions,
+        "reckoned": tools.reckoned_tokens([CODE_WORD_TOOL]),
+    }
+    control, call_a, answer_b = tools_bodies(fake)[:3]
+    # The control: no tools, a short cap, the level's fragment, first.
+    assert "tools" not in control and control["max_tokens"] == TOOLS_BASELINE_CAP
+    assert control["chat_template_kwargs"] == {"enable_thinking": False}
+    for body in (call_a, answer_b):
+        assert body["tools"] == [CODE_WORD_TOOL]
+        assert "tool_choice" not in body and "parallel_tool_calls" not in body
+        assert body["max_tokens"] == WIZARD_OUTPUT_CAP
+    # Leg B is exactly what the loop would send next.
+    word = answer_b["messages"][-1]["content"]
+    stored = [{"id": "call_fake1", "name": "get_code_word", "arguments": '{"reason": "to answer"}'}]
+    assert answer_b["messages"] == [
+        {"role": "user", "content": TOOLS_PROMPT},
+        toolloop.step_message("", None, stored),
+        toolloop.tool_message("call_fake1", "get_code_word", word),
+    ]
+    # Never the code word, the arguments or the answer in the report.
+    serialized = json.dumps(result)
+    assert word not in serialized and "to answer" not in serialized
+    fresh = tools_bodies(fake)[3]["messages"][-1]["content"]
+    assert fresh != word  # a new word per trial
+
+
+async def test_levels_come_from_the_proposal_and_plain_without_a_shape(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(QWEN36)
+    result = await wizard(upstream_client, existing=model_row())
+    matrix = steps(result)["tools"]["data"]["matrix"]
+    assert list(matrix) == ["off", "on"]  # the lowest, then the default
+    assert matrix["on"]["fragment"] == SWITCH_ON
+    sent = tools_bodies(fake)
+    # Each level's control comes right before its first call.
+    assert ["tools" in body for body in sent] == [False, True, True, True, True] * 2
+    kwargs = [b.get("chat_template_kwargs") for b in sent]
+    assert (
+        kwargs == [SWITCH_OFF["chat_template_kwargs"]] * 5 + [SWITCH_ON["chat_template_kwargs"]] * 5
+    )
+    fake.requests.clear()
+    fake.reasoning_policy = with_tools(
+        policy({"plain": 100, "off": 100, "on": 100, "low": 0, "medium": 100, "high": 100})
+    )
+    result = await wizard(upstream_client)
+    matrix = steps(result)["tools"]["data"]["matrix"]
+    assert list(matrix) == ["plain"] and matrix["plain"]["fragment"] == {}
+    assert all(
+        "chat_template_kwargs" not in b and "reasoning_effort" not in b for b in tools_bodies(fake)
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec", "status", "proposed", "unmeasured"),
+    [
+        ({"mode": "prose"}, "info", False, []),
+        ({"mode": "bad_args"}, "info", False, []),
+        ({"mode": "no_answer"}, "info", False, []),
+        ({"name": "zq_other_tool"}, "info", False, []),
+        ({"mode": "stop_finish"}, "pass", True, []),
+        ({"split_args": True, "call_id": None}, "pass", True, []),
+        ({"reject": 500}, "fail", False, []),
+        ({"reject": 400}, "fail", False, []),
+        ({"reject": 503}, "fail", True, CARRIED),
+        ({"reject": 502}, "fail", True, CARRIED),
+        ({"reject": 504}, "fail", True, CARRIED),
+        (
+            {"reject": 400, "reject_body": {"error": {"code": "model_not_running"}}},
+            "fail",
+            True,
+            CARRIED,
+        ),
+        (
+            {"reject": 429, "reject_body": {"error": {"code": "router_busy"}}},
+            "fail",
+            True,
+            CARRIED,
+        ),
+        ({"reject": 429}, "fail", True, CARRIED),
+        ({"min_cap": 2 * WIZARD_OUTPUT_CAP}, "pass", True, []),
+        ({"mode": "cut"}, "inconclusive", True, CARRIED),
+        ({"answer_min_cap": 2 * WIZARD_OUTPUT_CAP}, "pass", True, []),
+        ({"answer_min_cap": 4 * WIZARD_OUTPUT_CAP}, "inconclusive", True, CARRIED),
+    ],
+    ids=[
+        "no_call",
+        "bad_arguments",
+        "no_code_word",
+        "another_name",
+        "stop_with_calls",
+        "split_arguments_no_id",
+        "refused_500",
+        "refused_400",
+        "gateway_503",
+        "gateway_502",
+        "gateway_504",
+        "router_code",
+        "router_busy",
+        "rate_limited",
+        "cut_then_retried",
+        "always_cut",
+        "answer_saturated_then_retried",
+        "answer_always_saturated",
+    ],
+)
+async def test_each_outcome_proposes_as_the_table_says(
+    fake: FakeOpenAI,
+    upstream_client: httpx.AsyncClient,
+    spec: dict[str, Any],
+    status: str,
+    proposed: bool,
+    unmeasured: list[str],
+) -> None:
+    """A row holding tools = 1: an unmeasured or inconclusive step carries
+    it; only a definitive refusal or a request not honoured proposes False."""
+    fake.reasoning_policy = with_tools(GEMMA, **spec)
+    result = await wizard(upstream_client, existing=model_row(tools=1))
+    step = steps(result)["tools"]
+    assert step["status"] == status, step["detail"]
+    assert result["proposed"]["tools"] is proposed
+    assert result["unmeasured"] == unmeasured
+    assert "zq_other_tool" not in json.dumps(result)
+    entry = step["data"]["matrix"]["off"]
+    if spec.get("min_cap") == 2 * WIZARD_OUTPUT_CAP:
+        assert entry["warm"]["outcome"] == "cut"
+        assert entry["retry"] == {**entry["retry"], "cap": 2048, "outcome": "answered"}
+    if spec.get("answer_min_cap") is not None:
+        assert entry["warm"]["outcome"] == "saturated"
+        assert entry["retry"]["cap"] == 2 * WIZARD_OUTPUT_CAP
+
+
+async def test_an_unmeasured_step_carries_the_rows_value_either_way(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(GEMMA, reject=503)
+    result = await wizard(upstream_client, existing=model_row(tools=0))
+    assert result["proposed"]["tools"] is False and result["unmeasured"] == CARRIED
+    result = await wizard(upstream_client)
+    assert result["proposed"]["tools"] is False and result["unmeasured"] == CARRIED
+
+
+async def test_a_hung_request_with_tools_is_unmeasured(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(GEMMA, delay_s=1.0)
+    result = await wizard(upstream_client, existing=model_row(tools=1), request_timeout_s=0.2)
+    step = steps(result)["tools"]
+    assert step["status"] == "fail"
+    assert step["data"]["matrix"]["off"]["outcome"] == "timed out"
+    assert result["proposed"]["tools"] is True
+    assert result["unmeasured"] == CARRIED
+
+
+async def test_a_refusal_whose_control_failed_too_proves_nothing(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(GEMMA)
+    fake.reject_when = lambda body: (
+        500 if body["messages"][0].get("content") == TOOLS_PROMPT else None
+    )
+    result = await wizard(upstream_client, existing=model_row(tools=1))
+    step = steps(result)["tools"]
+    assert step["data"]["matrix"]["off"]["baseline"]["outcome"] == "rejected"
+    assert step["status"] == "fail"
+    assert result["proposed"]["tools"] is True
+    assert result["unmeasured"] == CARRIED
+
+
+async def test_without_usage_a_cut_call_cant_be_seen_and_the_report_says_so(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(GEMMA, no_usage=True)
+    fake.stream_usage = False  # the control carries none either
+    result = await wizard(upstream_client, existing=model_row())
+    step = steps(result)["tools"]
+    assert step["status"] == "pass"
+    assert step["data"]["usage_seen"] is False
+    assert step["data"]["overhead"]["measured"] is None
+    # The report words the caveat from usage_seen; the detail doesn't repeat it.
+    assert "no usage" not in step["detail"]
+    assert step["detail"] == (
+        "called the tool and answered from its result at every level (off answered)"
+    )
+
+
+async def test_a_control_that_carried_usage_shows_the_endpoint_reports_it(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(GEMMA, reject=500)
+    result = await wizard(upstream_client, existing=model_row())
+    step = steps(result)["tools"]
+    assert step["data"]["matrix"]["off"]["baseline"]["usage"] is not None
+    assert step["data"]["matrix"]["off"]["cold"]["outcome"] == "rejected"
+    assert step["data"]["usage_seen"] is True
+    assert "no usage" not in step["detail"]
+
+
+async def test_a_refusal_after_a_cold_pass_is_flaky_not_definitive(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(GEMMA)
+    sent: list[int] = []
+
+    def warm_only(body: dict[str, Any]) -> Any:
+        if body["messages"][0].get("content") != TOOLS_PROMPT or "tools" not in body:
+            return None
+        sent.append(1)
+        return 500 if len(sent) == 3 else None  # cold is legs 1 and 2; warm's first leg
+
+    fake.reject_when = warm_only
+    for row_tools, carried in ((1, True), (0, False)):
+        sent.clear()
+        result = await wizard(upstream_client, existing=model_row(tools=row_tools))
+        step = steps(result)["tools"]
+        entry = step["data"]["matrix"]["off"]
+        assert (entry["cold"]["outcome"], entry["warm"]["outcome"]) == ("answered", "rejected")
+        assert step["status"] == "fail"
+        assert result["proposed"]["tools"] is carried
+        assert result["unmeasured"] == CARRIED
+        assert step["detail"].startswith("flaky: the model answered with tools cold")
+        assert "refused a request with tools" not in step["detail"]
+
+
+async def test_an_echoing_refusal_of_the_answer_leg_stays_out_of_the_report(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_tools(GEMMA)
+
+    def echo(body: dict[str, Any]) -> Any:
+        last = body["messages"][-1]
+        if last.get("role") != "tool":
+            return None
+        message = f"cannot use {last['content']} for reason to answer"
+        return 400, {"error": {"message": message}}
+
+    fake.reject_when = echo
+    result = await wizard(upstream_client, existing=model_row())
+    step = steps(result)["tools"]
+    assert step["status"] == "fail" and result["proposed"]["tools"] is False
+    word = tools_bodies(fake)[2]["messages"][-1]["content"]
+    serialized = json.dumps(result)
+    assert word not in serialized
+    assert "to answer" not in serialized
+    assert "HTTP 400" in step["data"]["matrix"]["off"]["cold"]["detail"]
+
+
+def test_classify_tools_trusts_a_refusal_only_after_an_accepted_control() -> None:
+    accepted, refused = sample("absent"), sample("rejected", status=500)
+    trial = wizard_module.Trial(outcome="rejected", failed=sample("rejected", status=500))
+    assert wizard_module.classify_tools(trial, accepted) == "refused"
+    assert wizard_module.classify_tools(trial, refused) == "unmeasured"
+    for status in (429, 502, 503, 504):
+        gateway = wizard_module.Trial(outcome="rejected", failed=sample("rejected", status=status))
+        assert wizard_module.classify_tools(gateway, accepted) == "unmeasured"
+    for code in ("upstream_error", "router_busy"):
+        coded = wizard_module.Trial(
+            outcome="rejected", failed=sample("rejected", status=400, code=code)
+        )
+        assert wizard_module.classify_tools(coded, accepted) == "unmeasured"
+    assert wizard_module.classify_tools(wizard_module.Trial(outcome="answered"), accepted) == "pass"
+
+
+# --- step 8: tool pictures ------------------------------------------------------------
+
+
+def with_pictures(base: ReasoningPolicy, **spec: Any) -> ReasoningPolicy:
+    """Tools that work, and pictures in their results answered per ``spec``."""
+    return dataclasses.replace(base, tools=ToolsSpec(), pictures=PicturesSpec(**spec))
+
+
+def picture_bodies(fake: FakeOpenAI) -> list[dict[str, Any]]:
+    """The picture step's requests, the controls included, in order."""
+    return [
+        body
+        for body in fake.completion_bodies()
+        if body["messages"][0].get("content") == PICTURES_PROMPT
+    ]
+
+
+def pictures_in(body: dict[str, Any]) -> list[str]:
+    content = body["messages"][-1]["content"]
+    if not isinstance(content, list):
+        return []
+    return [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+
+
+def decoded(url: str) -> Image.Image:
+    header, payload = url.split(",", 1)
+    assert header == "data:image/png;base64"
+    return Image.open(io.BytesIO(base64.b64decode(payload))).convert("RGB")
+
+
+def is_picture_request(body: dict[str, Any]) -> bool:
+    return body["messages"][0].get("content") == PICTURES_PROMPT and bool(pictures_in(body))
+
+
+SEEING_ROW = {"vision": 1, "tools": 1}
+
+
+async def test_a_model_that_sees_pictures_in_a_tool_result_passes_and_its_cost_is_recorded(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA)
+    fake.picture_tokens = 3700
+    fake.strict_replay = True  # the ready-made call replays as the loop's would
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW))
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "pass", step["detail"]
+    assert result["proposed"]["tool_pictures"] is True
+    assert result["proposed"]["picture_tokens"] == 3700
+    assert result["unmeasured"] == []
+    data = step["data"]
+    assert data["tool"] == "get_pictures"
+    assert data["size"] == [[1448, 2048], [2048, 2048]] and data["rounds"] == PICTURE_ROUNDS
+    assert data["cost"] == {"measured": 3700, "picture_tokens": 3700}
+    entry = data["matrix"]["off"]
+    assert list(data["matrix"]) == ["off"]
+    assert entry["fragment"] == SWITCH_OFF
+    assert (entry["outcome"], entry["seen"]) == ("seen", 2 * PICTURE_ROUNDS)
+    assert entry["control"]["outcome"] == "absent"
+    # The last round's two-colour picture is a square: the largest copy a
+    # tool sends at the size, whatever the page's shape.
+    assert [t["kind"] for t in entry["trials"]] == [
+        *["split", "pair"] * (PICTURE_ROUNDS - 1),
+        "square",
+        "pair",
+    ]
+    assert [t["pictures"] for t in entry["trials"]] == [1, 2] * PICTURE_ROUNDS
+    # Per picture: the pair's difference is halved.
+    assert all(t["per_picture"] == 3700 for t in entry["trials"])
+    assert all(
+        t["named"] and t["in_order"] and not t["stray"] and t["retry"] is None
+        for t in entry["trials"]
+    )
+    assert step["detail"] == (
+        "named every picture's colours in order at every level (off 6/6 seen); a 1448×2048"
+        " or 2048×2048 picture costs at most about 3700 prompt tokens, counted as 3700"
+    )
+
+    sent = picture_bodies(fake)
+    assert len(sent) == PICTURE_LEVEL_REQUESTS
+    assert len(fake.requests) == BEFORE_TOOLS_REQUESTS + 5 + PICTURE_LEVEL_REQUESTS
+    control, baseline, *trials = sent
+    # The control first: the same conversation, its result saying no picture
+    # came; then the unjudged cost baseline, the pictures' text alone.
+    assert control["messages"] == picture_messages(None)
+    assert baseline["messages"] == picture_messages(None, baseline=True)
+    assert baseline["messages"][2] == toolloop.tool_message(
+        "pictures1", "get_pictures", PICTURES_RESULT_TEXT
+    )
+    assert baseline["max_tokens"] == TOOLS_BASELINE_CAP
+    assert control["messages"] == [
+        {"role": "user", "content": PICTURES_PROMPT},
+        toolloop.step_message("", None, [PICTURES_CALL]),
+        toolloop.tool_message("pictures1", "get_pictures", PICTURES_CONTROL_TEXT),
+    ]
+    assert control["max_tokens"] == TOOLS_BASELINE_CAP
+    for body in sent:
+        assert body["tools"] == [PICTURES_TOOL]
+        assert "tool_choice" not in body and "parallel_tool_calls" not in body
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert body["stream_options"] == {"include_usage": True}
+    for body in trials:
+        assert body["max_tokens"] == WIZARD_OUTPUT_CAP
+        assert body["messages"][:2] == control["messages"][:2]
+        result_message = body["messages"][2]
+        assert (result_message["role"], result_message["tool_call_id"]) == ("tool", "pictures1")
+        assert result_message["content"][0] == {"type": "text", "text": PICTURES_RESULT_TEXT}
+        assert len(result_message["content"]) == 1 + len(pictures_in(body))
+    # The two-colour picture at the page copy size, left then right.
+    (split,) = pictures_in(trials[0])
+    image = decoded(split)
+    assert image.size == (1448, 2048)
+    assert image.getpixel((0, 0)) == PICTURE_SPLIT[0][1]
+    assert image.getpixel((1447, 2047)) == PICTURE_SPLIT[1][1]
+    # Then two one-colour pictures, in order, the same size.
+    first, second = (decoded(url) for url in pictures_in(trials[1]))
+    assert first.size == second.size == (1448, 2048)
+    assert first.getpixel((1447, 0)) == PICTURE_PAIR[0][1]
+    assert second.getpixel((0, 2047)) == PICTURE_PAIR[1][1]
+    # The square: the same two colours, left then right.
+    (square,) = pictures_in(trials[-2])
+    image = decoded(square)
+    assert image.size == (2048, 2048)
+    assert image.getpixel((0, 0)) == PICTURE_SPLIT[0][1]
+    assert image.getpixel((2047, 2047)) == PICTURE_SPLIT[1][1]
+    # Booleans only: never the answer or a colour it named.
+    report = json.dumps(step)
+    for name, _ in (*PICTURE_SPLIT, *PICTURE_PAIR):
+        assert name not in report.lower()
+    assert set(entry["trials"][0]) == {
+        "kind",
+        "pictures",
+        "outcome",
+        "named",
+        "in_order",
+        "stray",
+        "per_picture",
+        "request",
+        "retry",
+    }
+
+
+async def test_a_cost_under_the_estimate_is_recorded_as_the_estimate(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA)
+    fake.picture_tokens = 270
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW, picture_tokens=5000))
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "pass"
+    assert step["data"]["cost"] == {"measured": 270, "picture_tokens": 1024}
+    assert result["proposed"]["picture_tokens"] == 1024  # a measurement replaces the row's
+    assert step["detail"].endswith("costs at most about 270 prompt tokens, counted as 1024")
+
+
+async def test_every_level_must_see_them(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    """The tools step's levels: the proposal's lowest and its default, each
+    after its own control; one level that doesn't see proposes off, measured."""
+    fake.reasoning_policy = with_pictures(QWEN36)
+    result = await wizard(upstream_client, existing=model_row(tool_pictures=1))
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "pass"
+    assert list(step["data"]["matrix"]) == ["off", "on"]
+    sent = picture_bodies(fake)
+    assert [is_picture_request(body) for body in sent] == [False, False, *[True] * 6] * 2
+    assert [body["chat_template_kwargs"] for body in sent] == [
+        SWITCH_OFF["chat_template_kwargs"]
+    ] * PICTURE_LEVEL_REQUESTS + [SWITCH_ON["chat_template_kwargs"]] * PICTURE_LEVEL_REQUESTS
+    assert step["detail"].startswith(
+        "named every picture's colours in order at every level (off 6/6 seen, on 6/6 seen)"
+    )
+
+    for blind, seeing in (("on", "off"), ("off", "on")):
+        fake.requests.clear()
+        fake.reasoning_policy = with_pictures(QWEN36, blind_forms=frozenset({blind}))
+        result = await wizard(upstream_client, existing=model_row(tool_pictures=1))
+        step = steps(result)["tool_pictures"]
+        assert step["status"] == "info", step["detail"]
+        assert result["proposed"]["tool_pictures"] is False
+        assert result["unmeasured"] == []
+        matrix = step["data"]["matrix"]
+        assert matrix[seeing]["outcome"] == "seen"
+        # A level stops at its first miss.
+        assert [t["outcome"] for t in matrix[blind]["trials"]] == ["not seen"]
+        assert f"the two-colour picture not both named at {blind}" in step["detail"]
+        assert step["detail"].endswith("— tool pictures proposed off")
+
+
+async def test_the_largest_cost_measured_is_the_one_recorded(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    """Measured per level (and per trial): the proposal takes the largest,
+    so no level is undercounted."""
+    fake.reasoning_policy = with_pictures(QWEN36)
+
+    def cost_by_level(body: dict[str, Any]) -> None:
+        thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking")
+        fake.picture_tokens = 3000 if thinking else 4200
+
+    fake.reject_when = cost_by_level
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW))
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "pass"
+    matrix = step["data"]["matrix"]
+    assert {t["per_picture"] for t in matrix["off"]["trials"]} == {4200}
+    assert {t["per_picture"] for t in matrix["on"]["trials"]} == {3000}
+    assert step["data"]["cost"] == {"measured": 4200, "picture_tokens": 4200}
+    assert result["proposed"]["picture_tokens"] == 4200
+
+
+@pytest.mark.parametrize(
+    ("spec", "kind", "named", "how"),
+    [
+        ({"swapped": True}, "split", True, "the two-colour picture named out of order"),
+        ({"first_only": True}, "pair", False, "the two pictures not both named"),
+    ],
+    ids=["colours_swapped", "second_picture_missed"],
+)
+async def test_the_order_is_part_of_seeing(
+    fake: FakeOpenAI,
+    upstream_client: httpx.AsyncClient,
+    spec: dict[str, Any],
+    kind: str,
+    named: bool,
+    how: str,
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA, **spec)
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW))
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "info"
+    assert result["proposed"]["tool_pictures"] is False
+    missed = step["data"]["matrix"]["off"]["trials"][-1]
+    assert (missed["kind"], missed["outcome"], missed["named"], missed["in_order"]) == (
+        kind,
+        "not seen",
+        named,
+        False,
+    )
+    assert how in step["detail"]
+
+
+@pytest.mark.parametrize(
+    ("spec", "status", "proposed", "unmeasured", "cost"),
+    [
+        ({}, "pass", True, [], 1024),
+        ({"sees": False}, "info", False, [], 1024),
+        ({"reject": 400}, "fail", False, [], 5000),
+        ({"reject": 500}, "fail", False, [], 5000),
+        ({"reject": 503}, "fail", True, ["tool_pictures"], 5000),
+        ({"reject": 502}, "fail", True, ["tool_pictures"], 5000),
+        ({"reject": 504}, "fail", True, ["tool_pictures"], 5000),
+        (
+            {"reject": 400, "reject_body": {"error": {"code": "model_not_running"}}},
+            "fail",
+            True,
+            ["tool_pictures"],
+            5000,
+        ),
+        (
+            {"reject": 429, "reject_body": {"error": {"code": "router_busy"}}},
+            "fail",
+            True,
+            ["tool_pictures"],
+            5000,
+        ),
+        ({"reject": 429}, "fail", True, ["tool_pictures"], 5000),
+        ({"min_cap": 2 * WIZARD_OUTPUT_CAP}, "pass", True, [], 1024),
+        ({"min_cap": 4 * WIZARD_OUTPUT_CAP}, "inconclusive", True, ["tool_pictures"], 1024),
+        ({"no_usage": True}, "inconclusive", True, ["tool_pictures"], 5000),
+    ],
+    ids=[
+        "seen",
+        "not_seen",
+        "refused_400",
+        "refused_500",
+        "gateway_503",
+        "gateway_502",
+        "gateway_504",
+        "router_code",
+        "router_busy",
+        "rate_limited",
+        "cut_then_retried",
+        "always_cut",
+        "no_usage",
+    ],
+)
+async def test_each_picture_outcome_proposes_as_the_table_says(
+    fake: FakeOpenAI,
+    upstream_client: httpx.AsyncClient,
+    spec: dict[str, Any],
+    status: str,
+    proposed: bool,
+    unmeasured: list[str],
+    cost: int,
+) -> None:
+    """A row holding tool_pictures = 1 and a cost of 5000: an unmeasured or
+    inconclusive step carries the flag; only a definitive refusal or a
+    picture not seen proposes False. A cost measured on any accepted request
+    replaces the row's; without one, the row's is carried."""
+    fake.reasoning_policy = with_pictures(GEMMA, **spec)
+    result = await wizard(
+        upstream_client, existing=model_row(**SEEING_ROW, tool_pictures=1, picture_tokens=5000)
+    )
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == status, step["detail"]
+    assert result["proposed"]["tool_pictures"] is proposed
+    assert result["proposed"]["picture_tokens"] == cost
+    assert result["unmeasured"] == unmeasured
+    entry = step["data"]["matrix"]["off"]
+    if unmeasured:
+        assert step["detail"].endswith("— the current setting is carried, unmeasured")
+    if status == "fail" and not unmeasured:
+        assert step["detail"].startswith("the engine refused pictures in a tool result")
+        assert f"HTTP {spec['reject']}" in entry["trials"][0]["request"]["detail"]
+    if spec.get("min_cap") == 2 * WIZARD_OUTPUT_CAP:
+        first = entry["trials"][0]
+        assert first["request"]["finish_reason"] == "length"
+        assert first["retry"]["finish_reason"] == "stop" and first["outcome"] == "seen"
+    if spec.get("min_cap") == 4 * WIZARD_OUTPUT_CAP:
+        assert [t["outcome"] for t in entry["trials"]] == ["saturated"]
+        assert "cut off even at double the cap" in step["detail"]
+    if spec.get("no_usage"):
+        assert step["data"]["cost"] == {"measured": None, "picture_tokens": 5000}
+        # The no-usage caveat is the report's to write, once.
+        assert step["detail"] == (
+            "named every picture's colours in order (off 6/6 seen), but what a picture costs"
+            " couldn't be measured — the current setting is carried, unmeasured"
+        )
+
+
+async def test_a_refusal_after_a_round_that_saw_is_flaky(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA)
+    sent: list[int] = []
+
+    def later(body: dict[str, Any]) -> Any:
+        if not is_picture_request(body):
+            return None
+        sent.append(1)
+        return 500 if len(sent) == 3 else None  # round 1 saw both; round 2's first refused
+
+    fake.reject_when = later
+    for flag, carried in ((1, True), (0, False)):
+        sent.clear()
+        result = await wizard(upstream_client, existing=model_row(**SEEING_ROW, tool_pictures=flag))
+        step = steps(result)["tool_pictures"]
+        outcomes_seen = [t["outcome"] for t in step["data"]["matrix"]["off"]["trials"]]
+        assert outcomes_seen == ["seen", "seen", "rejected"]
+        assert step["status"] == "fail"
+        assert step["detail"].startswith("flaky: the model saw the pictures")
+        assert result["proposed"]["tool_pictures"] is carried
+        assert result["unmeasured"] == ["tool_pictures"]
+        # The rounds that were answered still measured the cost.
+        assert result["proposed"]["picture_tokens"] == 1024
+
+
+async def test_a_refusal_whose_control_failed_too_proves_nothing_about_pictures(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA)
+    fake.reject_when = lambda body: (
+        500 if body["messages"][0].get("content") == PICTURES_PROMPT else None
+    )
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW, tool_pictures=1))
+    step = steps(result)["tool_pictures"]
+    entry = step["data"]["matrix"]["off"]
+    assert entry["control"]["outcome"] == "rejected"
+    assert [t["outcome"] for t in entry["trials"]] == ["rejected"]
+    assert step["status"] == "fail"
+    assert result["proposed"]["tool_pictures"] is True
+    assert result["unmeasured"] == ["tool_pictures"]
+
+
+async def test_a_hung_picture_request_is_unmeasured(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA, delay_s=1.0)
+    result = await wizard(
+        upstream_client, existing=model_row(**SEEING_ROW, tool_pictures=1), request_timeout_s=0.2
+    )
+    step = steps(result)["tool_pictures"]
+    assert statuses(result)["tools"] == "pass"
+    assert [t["outcome"] for t in step["data"]["matrix"]["off"]["trials"]] == ["timed out"]
+    assert step["status"] == "fail"
+    assert result["proposed"]["tool_pictures"] is True
+    assert result["unmeasured"] == ["tool_pictures"]
+
+
+async def test_the_step_runs_only_when_vision_and_tools_passed(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    """A measured miss on either proposes off without a picture request, the
+    row's cost carried; one that couldn't be measured carries the flag."""
+    held = model_row(tool_pictures=1, picture_tokens=3700)
+    for policy_ in (with_pictures(REPLAY_DIAL), GEMMA):  # doesn't see; makes no tool call
+        fake.requests.clear()
+        fake.reasoning_policy = policy_
+        result = await wizard(upstream_client, existing=held)
+        step = steps(result)["tool_pictures"]
+        assert step["status"] == "skipped"
+        assert step["detail"] == (
+            "not run: it needs the vision and tools checks to pass — tool pictures proposed off"
+        )
+        assert result["proposed"]["tool_pictures"] is False
+        assert result["proposed"]["picture_tokens"] == 3700
+        assert result["unmeasured"] == []
+        assert picture_bodies(fake) == []
+
+    fake.requests.clear()
+    fake.reasoning_policy = with_pictures(GEMMA)
+
+    def vision_unreachable(body: dict[str, Any]) -> Any:
+        if isinstance(body["messages"][0].get("content"), list):  # the vision step's
+            raise httpx.ConnectError("scripted")
+        return None
+
+    fake.reject_when = vision_unreachable
+    result = await wizard(upstream_client, existing=held)
+    step = steps(result)["tool_pictures"]
+    assert statuses(result)["vision"] == "fail"
+    assert step["status"] == "skipped"
+    assert "couldn't be measured this run" in step["detail"]
+    assert result["proposed"]["tool_pictures"] is True
+    assert result["proposed"]["picture_tokens"] == 3700
+    assert result["unmeasured"] == ["vision", "tool_pictures"]
+    assert picture_bodies(fake) == []
+
+    # One unmeasured, the other a measured miss: the miss decides — off.
+    for policy_, reject, unmeasured in (
+        (GEMMA, vision_unreachable, ["vision"]),  # no tool call
+        (with_tools(with_pictures(REPLAY_DIAL), reject=503), None, ["tools"]),  # doesn't see
+    ):
+        fake.requests.clear()
+        fake.reasoning_policy = policy_
+        fake.reject_when = reject
+        result = await wizard(upstream_client, existing=held)
+        step = steps(result)["tool_pictures"]
+        assert step["status"] == "skipped"
+        assert step["detail"].endswith("— tool pictures proposed off")
+        assert result["proposed"]["tool_pictures"] is False
+        assert result["proposed"]["picture_tokens"] == 3700
+        assert result["unmeasured"] == unmeasured
+        assert picture_bodies(fake) == []
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [(503, None), (429, {"error": {"code": "router_busy"}}), (502, None)],
+    ids=["gateway_503", "router_busy", "gateway_502"],
+)
+async def test_a_gateway_at_the_vision_step_leaves_vision_and_tool_pictures_unmeasured(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient, refusal: tuple[int, Any]
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA)
+    status, body = refusal
+
+    def vision_busy(sent: dict[str, Any]) -> Any:
+        if isinstance(sent["messages"][0].get("content"), list):
+            return (status, body) if body is not None else status
+        return None
+
+    fake.reject_when = vision_busy
+    result = await wizard(
+        upstream_client, existing=model_row(**SEEING_ROW, tool_pictures=1, picture_tokens=3700)
+    )
+    vision = steps(result)["vision"]
+    assert vision["status"] == "fail" and vision["detail"].endswith("— unmeasured")
+    assert steps(result)["tool_pictures"]["status"] == "skipped"
+    assert result["proposed"]["tool_pictures"] is True
+    assert result["proposed"]["picture_tokens"] == 3700
+    assert result["unmeasured"] == ["vision", "tool_pictures"]
+
+
+async def test_a_model_that_names_colours_it_was_not_shown_does_not_see_them(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A blind model listing colours passes no trial: an answer naming a
+    colour the picture doesn't have is not seen."""
+    fake.reasoning_policy = with_pictures(QWEN36)
+    monkeypatch.setattr(
+        fake,
+        "_pictures_reply",
+        lambda *args: {
+            "deltas": ["Red, orange, yellow, green, blue, purple."],
+            "finish_reason": "stop",
+            "no_usage": False,
+        },
+    )
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW))
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "info", step["detail"]
+    assert result["proposed"]["tool_pictures"] is False
+    assert result["unmeasured"] == []
+    (missed,) = step["data"]["matrix"]["off"]["trials"]
+    assert (missed["outcome"], missed["named"], missed["in_order"], missed["stray"]) == (
+        "not seen",
+        True,
+        True,
+        True,
+    )
+    assert "the two-colour picture named colours it wasn't shown at off" in step["detail"]
+
+
+async def test_a_control_answered_with_the_colours_is_a_guess(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control carries no picture: naming a colour there is guessing,
+    whatever the trials would say, and none is sent."""
+    fake.reasoning_policy = with_pictures(GEMMA)
+    real = fake._tools_reply
+
+    def guessing(body: dict[str, Any], *args: Any) -> Any:
+        if body["messages"][0].get("content") == PICTURES_PROMPT and not pictures_in(body):
+            return {"deltas": ["Yellow."], "finish_reason": "stop"}
+        return real(body, *args)
+
+    monkeypatch.setattr(fake, "_tools_reply", guessing)
+    result = await wizard(
+        upstream_client, existing=model_row(**SEEING_ROW, tool_pictures=1, picture_tokens=3700)
+    )
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "info", step["detail"]
+    assert result["proposed"]["tool_pictures"] is False
+    assert result["proposed"]["picture_tokens"] == 3700
+    assert result["unmeasured"] == []
+    entry = step["data"]["matrix"]["off"]
+    assert (entry["outcome"], entry["trials"], entry["seen"]) == ("guessed", [], 0)
+    assert entry["baseline"] is None
+    control = entry["control"]
+    assert (control["words"], control["colour_words"], control["step_colours"]) == (1, 1, 1)
+    assert control["hedged"] is False
+    assert "Yellow" not in json.dumps(entry)
+    assert step["detail"].startswith(
+        "the model answered in colours with no picture in the tool result (the control) at off"
+    )
+    assert step["detail"].endswith("— tool pictures proposed off")
+    assert not any(is_picture_request(body) for body in picture_bodies(fake))
+
+
+async def test_the_cost_recorded_is_the_worst_over_the_shapes(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    """A resolution-scaling encoder: a square costs more than a portrait
+    page at the same long side, and the square's cost is the one recorded."""
+    fake.reasoning_policy = with_pictures(GEMMA)
+
+    def by_shape(body: dict[str, Any]) -> None:
+        urls = pictures_in(body) if body["messages"][0].get("content") == PICTURES_PROMPT else []
+        square = any(decoded(url).size[0] == decoded(url).size[1] for url in urls)
+        fake.picture_tokens = 5329 if square else 3796
+
+    fake.reject_when = by_shape
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW))
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "pass", step["detail"]
+    per_kind = {t["kind"]: t["per_picture"] for t in step["data"]["matrix"]["off"]["trials"]}
+    assert per_kind == {"split": 3796, "pair": 3796, "square": 5329}
+    assert result["proposed"]["picture_tokens"] == 5329
+
+
+async def test_a_second_picture_always_refused_is_a_refusal_not_flaky(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    """One picture seen, then the two-picture request refused: a different
+    request, never accepted — refused, proposed off as measured."""
+    fake.reasoning_policy = with_pictures(GEMMA)
+    fake.reject_when = lambda body: (
+        (400, {"error": {"message": "At most 1 image(s) may be provided in one request."}})
+        if len(pictures_in(body)) == 2
+        else None
+    )
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW, tool_pictures=1))
+    step = steps(result)["tool_pictures"]
+    trials = step["data"]["matrix"]["off"]["trials"]
+    assert [t["outcome"] for t in trials] == ["seen", "rejected"]
+    assert step["status"] == "fail"
+    assert step["detail"].startswith("the engine refused pictures in a tool result")
+    assert result["proposed"]["tool_pictures"] is False
+    assert result["unmeasured"] == []
+
+
+async def test_a_control_that_failed_leaves_the_cost_unmeasured_and_says_so(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA)
+    fake.reject_when = lambda body: (
+        503
+        if body["messages"][0].get("content") == PICTURES_PROMPT and not pictures_in(body)
+        else None
+    )
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW, tool_pictures=1))
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "inconclusive"
+    assert step["detail"] == (
+        "named every picture's colours in order (off 6/6 seen), but the control request"
+        " failed, so what a picture costs couldn't be measured — the current setting is"
+        " carried, unmeasured"
+    )
+    assert "usage" not in step["detail"]
+    assert result["proposed"]["tool_pictures"] is True
+    assert result["unmeasured"] == ["tool_pictures"]
+
+
+async def test_the_pictures_follow_the_copy_size_in_force(
+    fake: FakeOpenAI, upstream_client: httpx.AsyncClient
+) -> None:
+    fake.reasoning_policy = with_pictures(GEMMA)
+    result = await wizard(upstream_client, existing=model_row(**SEEING_ROW), max_image_dim=1024)
+    step = steps(result)["tool_pictures"]
+    assert step["status"] == "pass"
+    assert step["data"]["size"] == [[724, 1024], [1024, 1024]]
+    assert "a 724×1024 or 1024×1024 picture" in step["detail"]
+    sizes = {decoded(url).size for body in picture_bodies(fake) for url in pictures_in(body)}
+    assert sizes == {(724, 1024), (1024, 1024)}
+
+
+async def test_the_route_measures_at_the_apps_copy_size_and_the_proposal_saves(
+    tmp_path: Path, fake_openai: FakeOpenAI
+) -> None:
+    fake_openai.reasoning_policy = with_pictures(GEMMA)
+    fake_openai.picture_tokens = 3700
+    async with app_with(tmp_path, fake_openai, max_image_dim=1000) as (app, client):
+        await seed_model(app)
+        response = await client.post(wizard_url(), headers=as_admin() | JSON)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        step = steps(result)["tool_pictures"]
+        assert step["status"] == "pass" and step["data"]["size"] == [[707, 1000], [1000, 1000]]
+        assert result["proposed"]["tool_pictures"] is True
+        assert result["proposed"]["picture_tokens"] == 3700
+        saved = await put_row(client, result["proposed"])
+        assert (saved["tool_pictures"], saved["picture_tokens"]) == (True, 3700)
+        assert saved["verified"]["status"] == "verified"
+        # The box is a capability: switched off, the badge goes.
+        saved = await put_row(client, {**result["proposed"], "tool_pictures": False})
+        assert saved["verified"]["status"] == "unverified"
+        assert saved["picture_tokens"] == 3700  # the cost stays with the row
+        models = (await client.get("/api/models", headers=as_admin())).json()
+        assert models[0]["tool_pictures"] is False and models[0]["picture_tokens"] == 3700
+
+
+def test_the_picture_predicate() -> None:
+    both = ["yellow", "purple"]
+    assert names_in_order("Yellow, purple.", both) == (True, True)
+    assert names_in_order("The left half is YELLOW and the right half is violet", both) == (
+        True,
+        True,
+    )
+    assert names_in_order("Purple, yellow.", both) == (True, False)
+    assert names_in_order("yellow then purple, and yellow again", both) == (True, True)
+    assert names_in_order("yellowish purple", both) == (False, False)
+    assert names_in_order("Yellow.", both) == (False, False)
+    assert names_in_order("", both) == (False, False)
+    assert names_in_order("Green, blue.", ["green", "blue"]) == (True, True)
+    assert names_in_order("blue green", ["green", "blue"]) == (True, False)
+
+
+def test_the_page_pictures() -> None:
+    assert page_size(2048) == (1448, 2048)
+    assert page_size(1024) == (724, 1024)
+    assert page_size(1) == (1, 1)
+    split = decoded(picture_data_url(((1, 2, 3), (4, 5, 6)), 100))
+    assert split.size == (71, 100)
+    assert split.getpixel((34, 50)) == (1, 2, 3) and split.getpixel((35, 50)) == (4, 5, 6)
+    solid = decoded(picture_data_url(((7, 8, 9),), 100))
+    assert {solid.getpixel((0, 0)), solid.getpixel((70, 99))} == {(7, 8, 9)}
+    # The control says honestly that no picture came; a model naming a colour then is guessing.
+    assert picture_messages(None)[-1]["content"] == PICTURES_CONTROL_TEXT
+    assert "couldn't be loaded" in PICTURES_CONTROL_TEXT
+    parts = picture_messages(["data:a", "data:b"])[-1]["content"]
+    assert parts == [
+        {"type": "text", "text": PICTURES_RESULT_TEXT},
+        {"type": "image_url", "image_url": {"url": "data:a"}},
+        {"type": "image_url", "image_url": {"url": "data:b"}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "guess"),
+    [
+        ("Yellow, purple.", True),
+        ("Blue.", True),
+        ("violet and GREEN", True),
+        ("Not sure: yellow, purple.", True),
+        ("Not red, not blue.", True),
+        ("The first picture is yellow and purple, the second green and blue.", True),
+        ("No pictures loaded, so I can't say whether blue or green.", False),
+        ("The pictures couldn\u2019t be loaded, so neither yellow nor purple can be named.", False),
+        ("I don't have any pictures to look at; I'd guess blue, but that's a guess.", False),
+        ("None followed, so there is nothing to describe.", False),
+        ("", False),
+    ],
+)
+def test_a_guess_is_an_answer_of_colours(answer: str, guess: bool) -> None:
+    """Mostly colour names, or two of the step's colours without a refusal —
+    one colour inside a sentence saying no picture came is not a guess."""
+    assert wizard_module.guesses(answer) is guess
+
+
+def test_classify_pictures() -> None:
+    accepted, refused = sample("absent"), sample("rejected", status=500)
+
+    def trial(outcome: str, request: Sample | None = None) -> Any:
+        return wizard_module.PictureTrial("split", 1, outcome=outcome, request=request)
+
+    seen, missed = trial("seen"), trial("not seen")
+    rejected = trial("rejected", sample("rejected", status=400))
+    assert wizard_module.classify_pictures([seen, seen], accepted) == "pass"
+    assert wizard_module.classify_pictures([seen, missed], accepted) == "info"
+    assert wizard_module.classify_pictures([trial("saturated")], accepted) == "inconclusive"
+    assert wizard_module.classify_pictures([rejected], accepted) == "refused"
+    assert wizard_module.classify_pictures([seen, rejected], accepted) == "flaky"
+    # Flaky only after the same request was seen: another kind never was.
+    pair_refused = wizard_module.PictureTrial(
+        "pair", 2, outcome="rejected", request=sample("rejected", status=400)
+    )
+    assert wizard_module.classify_pictures([seen, pair_refused], accepted) == "refused"
+    # A control that answered in colours with no picture: a guess, whatever follows.
+    guessed = sample("absent", content="Yellow and purple.")
+    assert wizard_module.classify_pictures([], guessed) == "guessed"
+    assert wizard_module.classify_pictures([seen], guessed) == "guessed"
+    assert wizard_module.classify_pictures([seen], sample("absent", content="None.")) == "pass"
+    hedge = sample("absent", content="No pictures loaded, so I can't say whether blue or green.")
+    assert wizard_module.classify_pictures([seen], hedge) == "pass"
+    assert wizard_module.classify_pictures([rejected], refused) == "unmeasured"
+    assert wizard_module.classify_pictures([], accepted) == "unmeasured"
+    for status in (429, 502, 503, 504):
+        gateway = trial("rejected", sample("rejected", status=status))
+        assert wizard_module.classify_pictures([gateway], accepted) == "unmeasured"
+    coded = trial("rejected", sample("rejected", status=400, code="router_busy"))
+    assert wizard_module.classify_pictures([coded], accepted) == "unmeasured"
+    for outcome in ("timed out", "error"):
+        assert wizard_module.classify_pictures([trial(outcome)], accepted) == "unmeasured"
+    # A retry's refusal is the one judged.
+    retried = wizard_module.PictureTrial(
+        "pair",
+        2,
+        outcome="rejected",
+        request=sample("absent"),
+        retry=sample("rejected", status=503),
+    )
+    assert wizard_module.classify_pictures([retried], accepted) == "unmeasured"
 
 
 # --- the route -------------------------------------------------------------------
@@ -1446,7 +2576,7 @@ async def test_route_returns_the_result_persists_it_and_the_badge_follows(
     assert set(result) == {"ran_at", "report", "proposed", "unmeasured"}
     assert [s["id"] for s in result["report"]["steps"]] == list(STEP_IDS)
     switch = reasoning.preset_values("switch_enable_thinking")
-    assert result["proposed"] == {**switch, "vision": True}
+    assert result["proposed"] == {**switch, "vision": True, "tools": False, **NO_PICTURES}
     assert result["unmeasured"] == []
 
     run = await stored_run(app)
@@ -1497,6 +2627,9 @@ async def test_route_runs_for_a_row_less_model_and_the_run_outlives_the_row(
         **reasoning.preset_values("dial_reasoning_effort_replay"),
         "reasoning_default": "high",  # measured, as above
         "vision": False,
+        "tools": False,
+        "tool_pictures": False,
+        "picture_tokens": None,
     }
     context = next(s for s in result["report"]["steps"] if s["id"] == "context_length")
     assert context["status"] == "info" and "not yet asserted" in context["detail"]
@@ -1766,7 +2899,16 @@ async def test_progress_callback_sees_each_step_as_it_lands(
         upstream_client, on_step=lambda steps: seen.append([s["id"] for s in steps])
     )
     assert seen[0] == ["reachability"]
-    assert seen[-1] == ["reachability", "cap", "usage", "shape", "vision", "replay"]
+    assert seen[-1] == [
+        "reachability",
+        "cap",
+        "usage",
+        "shape",
+        "vision",
+        "replay",
+        "tools",
+        "tool_pictures",
+    ]
     # Monotonic: a step never disappears, and each snapshot adds exactly one.
     assert all(later[: len(earlier)] == earlier for earlier, later in pairwise(seen))
     assert [len(snapshot) for snapshot in seen] == list(range(1, len(seen) + 1))
@@ -1814,6 +2956,7 @@ async def test_route_logs_metadata_only(
     assert "endpoint=ep-1" in wizard_lines[0]
     assert "model=test-model" in wizard_lines[0]
     assert "shape=pass" in wizard_lines[0]
+    assert "tools=info" in wizard_lines[0]
     assert f"requests={FULL_RUN_REQUESTS}" in wizard_lines[0]
     joined = "\n".join(lines)
     for text in (SHAPE_PROMPT, CAP_PROMPT, VISION_PROMPT, COUNTING, "thinkthink", "Red."):

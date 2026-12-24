@@ -6,8 +6,9 @@ services:
     build: .
     # Room for the graceful-shutdown budget (Dockerfile CMD): 3s connection
     # grace + up to 5s for a running context probe to store its partial
-    # result + the 5s in-flight drain bound + client close. Docker's default
-    # 10s would cut the drain's rollback commits off.
+    # result (and, alongside it, a project file upload to finish committing)
+    # + the 5s in-flight drain bound + client close. Docker's default 10s
+    # would cut the drain's rollback commits off.
     stop_grace_period: 15s
     # The app reads THIS number back from its cgroup (bungalow.memory) and
     # derives its upload ceilings from it (bungalow.limits): the largest
@@ -34,6 +35,13 @@ services:
     # An OOM kill under that limit must not leave users without the app; a
     # deliberate `docker compose stop` still sticks.
     restart: unless-stopped
+    # Docker's json-file default never rotates. Takes effect when the
+    # container is recreated (`docker compose up -d`), not on a restart.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     ports:
       - "127.0.0.1:8080:8000"
     volumes:
@@ -54,3 +62,12 @@ services:
       - BUNGALOW_MAX_BODY_KB
       - BUNGALOW_PROXY_SECRET
       - BUNGALOW_PROXY_SECRET_HEADER
+      - BUNGALOW_PROJECTS_GROUP
+      - BUNGALOW_PROJECT_FILE_MAX_MB
+      - BUNGALOW_PROJECT_QUOTA_MB
+      - BUNGALOW_MIN_FREE_DISK_MB
+      - BUNGALOW_MAX_TOOL_STEPS
+      - BUNGALOW_MAX_FILE_CHANGES
+      - BUNGALOW_MAX_MESSAGES
+      - BUNGALOW_HOP_BUDGET
+      - BUNGALOW_AUTO_CAP

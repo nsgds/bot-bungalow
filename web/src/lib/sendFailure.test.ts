@@ -11,14 +11,36 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api";
 import {
+  afterSteps,
   describeContextOverflow,
   describeSendError,
   describeStreamError,
+  describeTurnEnd,
+  droppedNotice,
   formatTokenCount,
   isReasoningLevelRejection,
+  isTurnEnd,
+  picturesExhaustedOf,
+  EARLIER_REPLY_BUSY,
+  earlierOf,
+  filesOf,
+  filesPendingOf,
+  isBusy,
+  isMailUnavailable,
+  isRequestUnavailable,
+  mailDoesNotFitAnswering,
+  mailDoesNotFitOf,
   REACHED_BUT_SLOW,
+  relayedRefusalsOf,
+  stoppedNotice,
+  stoppedParts,
+  turnEndOf,
+  turnEndParts,
+  withFileParts,
   unavailableReasonFromSendError,
   unavailableReasonFromStreamError,
+  UPSTREAM_FAILED,
+  UPSTREAM_FAILED_NOTICE,
 } from "./sendFailure";
 
 function send502(error: string, status: number | null, code: string | null = null): ApiError {
@@ -129,6 +151,23 @@ describe("describeStreamError", () => {
     const bare = { ...event, image_bytes: undefined, max_image_bytes: undefined };
     expect(describeStreamError(bare)).toMatch(/^Send failed — the conversation's images/);
   });
+  it("a model that stopped with an error partway through: a failed send, the message back, on both shapes; never a banner", () => {
+    const words = "Send failed: the model stopped with an error partway through its reply. Your message is back in the composer.";
+    expect(UPSTREAM_FAILED_NOTICE).toBe(words);
+    expect(describeStreamError(streamError("upstream_failed", 200, "server_error"))).toBe(words);
+    expect(describeSendError(send502("upstream_failed", 200, "server_error"))).toBe(words);
+    expect(unavailableReasonFromStreamError(streamError("upstream_failed", 503, null))).toBeNull();
+    expect(unavailableReasonFromSendError(send502("upstream_failed", 503, null))).toBeNull();
+  });
+
+  it("a model error whose reply couldn't be taken back: what happened, never that the message is back", () => {
+    const what = "Send failed: the model stopped with an error partway through its reply.";
+    expect(UPSTREAM_FAILED).toBe(what);
+    expect(describeStreamError({ ...streamError("upstream_failed", 200, null), files_pending: true })).toBe(what);
+    const pending = new ApiError(502, "x", { error: "upstream_failed", status: 200, code: null, detail: "x", files_pending: true });
+    expect(describeSendError(pending)).toBe(what);
+  });
+
   it("reads 'reached but slow' for upstream_timeout and for a 504 / 502 rejection", () => {
     const slow = `Send failed — ${REACHED_BUT_SLOW}.`;
     expect(describeStreamError(streamError("upstream_timeout", null))).toBe(slow);
@@ -295,5 +334,400 @@ describe("isReasoningLevelRejection", () => {
     /* The overflow object is a 422 too, and not this one. */
     const overflow = { error: "context_overflow", estimate: 1, room: 1, context_length: 1, reserved: 1 };
     expect(isReasoningLevelRejection(new ApiError(422, overflow, { detail: overflow }))).toBe(false);
+  });
+});
+
+describe("a tool turn's early ends", () => {
+  const BACK = "Nothing was kept — your message is back in the composer.";
+
+  it("the four codes read as what happened, never as a failed send", () => {
+    expect(describeStreamError({ ...streamError("step_limit", null), steps: 20, limit: 20 })).toBe(
+      `Stopped: the reply was still using tools after 20 steps, the most allowed. ${BACK} Try asking for less at once.`,
+    );
+    expect(describeStreamError({ ...streamError("loop_guard", null), steps: 2 })).toBe(
+      "Stopped: the model repeated the same file call 3 times. Nothing was kept — your message is back in the composer; try rephrasing.",
+    );
+    // The loop guard says what was repeated: a message, or listing the chats.
+    expect(describeStreamError({ ...streamError("loop_guard", null), steps: 3, repeated: "message" })).toBe(
+      "Stopped: the model repeated the same message 3 times. Nothing was kept — your message is back in the composer; try rephrasing.",
+    );
+    expect(describeStreamError({ ...streamError("loop_guard", null), steps: 3, repeated: "list_chats" })).toBe(
+      "Stopped: the model listed the chats 3 times. Nothing was kept — your message is back in the composer; try rephrasing.",
+    );
+    expect(describeStreamError({ ...streamError("out_of_room", null), steps: 7 })).toBe(
+      `Ran out of room after 7 steps: what it read didn't fit in this chat. ${BACK} Ask about a smaller part (one folder, or part of a file).`,
+    );
+    expect(describeStreamError({ ...streamError("tool_call_cut_off", null), steps: 2 })).toBe(
+      `Stopped: a tool call was cut off at the output cap after 2 steps. ${BACK}`,
+    );
+    for (const code of ["step_limit", "loop_guard", "out_of_room", "tool_call_cut_off"]) {
+      expect(isTurnEnd(code)).toBe(true);
+      expect(describeStreamError({ ...streamError(code, null), steps: 1 })).not.toMatch(/^Send failed/);
+    }
+    expect(isTurnEnd("upstream_rejected")).toBe(false);
+    expect(isTurnEnd(undefined)).toBe(false);
+  });
+
+  it("an end after the reply ran out of pictures names the limit, on the stream and in a buffered body", () => {
+    const ROOM = `the model kept asking to see pictures after this reply had shown as many as one send can carry. ${BACK} Ask about fewer pages at once.`;
+    const REPLY = `the model kept asking to see pictures after this reply had shown the most pictures one reply may. ${BACK} Ask about fewer pages at once.`;
+    expect(describeStreamError({ ...streamError("loop_guard", null), steps: 4, pictures_exhausted: "byte_room" })).toBe(
+      `Stopped after 4 steps: ${ROOM}`,
+    );
+    expect(describeStreamError({ ...streamError("loop_guard", null), steps: 4, pictures_exhausted: "reply_limit" })).toBe(
+      `Stopped after 4 steps: ${REPLY}`,
+    );
+    expect(describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, pictures_exhausted: "reply_limit" })).toBe(
+      `Stopped after 20 steps: ${REPLY}`,
+    );
+    expect(describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, pictures_exhausted: "byte_room" })).toBe(
+      `Stopped after 20 steps: ${ROOM}`,
+    );
+    /* An older server's bare true is the send's room. */
+    expect(describeTurnEnd({ error: "loop_guard", steps: 4, pictures_exhausted: true })).toBe(`Stopped after 4 steps: ${ROOM}`);
+    for (const [value, words] of [
+      ["reply_limit", REPLY],
+      ["byte_room", ROOM],
+      [true, ROOM],
+    ] as const) {
+      const body = { error: "loop_guard", detail: "x", steps: 3, draft: "hi", pictures_exhausted: value };
+      const end = turnEndOf(new ApiError(422, body.detail, body));
+      expect(end).toMatchObject({ error: "loop_guard", steps: 3, pictures_exhausted: value === true ? "byte_room" : value });
+      expect(describeSendError(new ApiError(422, body.detail, body))).toBe(`Stopped after 3 steps: ${words}`);
+    }
+    /* Controls: false, absent or an unknown value keeps the codes' own
+     * words; other ends never take it. */
+    const REPEATED =
+      "Stopped: the model repeated the same file call 3 times. Nothing was kept — your message is back in the composer; try rephrasing.";
+    expect(describeTurnEnd({ error: "loop_guard", steps: 2, pictures_exhausted: false })).toBe(REPEATED);
+    expect(picturesExhaustedOf("elsewhere")).toBeNull();
+    const plain = { error: "loop_guard", detail: "x", steps: 3, draft: "hi" };
+    expect(turnEndOf(new ApiError(422, plain.detail, plain))).not.toHaveProperty("pictures_exhausted");
+    const listed = { error: "loop_guard", detail: "Stopped", steps: 3, draft: "hi", repeated: "list_chats" };
+    expect(turnEndOf(new ApiError(422, listed.detail, listed))?.repeated).toBe("list_chats");
+    expect(turnEndOf(new ApiError(422, plain.detail, plain))).not.toHaveProperty("repeated");
+    const odd = { ...plain, pictures_exhausted: "elsewhere" };
+    expect(turnEndOf(new ApiError(422, odd.detail, odd))).not.toHaveProperty("pictures_exhausted");
+    expect(describeTurnEnd({ error: "out_of_room", steps: 1, pictures_exhausted: "reply_limit" })).toMatch(/^Ran out of room/);
+  });
+
+  it("the room notice names the pictures when the reply had viewed some", () => {
+    expect(describeTurnEnd({ error: "out_of_room", steps: 2, pictures_viewed: true })).toBe(
+      `Ran out of room after 2 steps: what it read and the pictures it viewed didn't fit in this chat. ${BACK} Ask about fewer pages, or a smaller part (one folder, or part of a file).`,
+    );
+    const body = { error: "out_of_room", steps: 2, detail: "x", draft: "d", pictures_viewed: true };
+    expect(turnEndOf(new ApiError(422, body.detail, body))).toMatchObject({ pictures_viewed: true });
+    const plain = { error: "out_of_room", steps: 2, detail: "x", draft: "d" };
+    expect(turnEndOf(new ApiError(422, plain.detail, plain))).not.toHaveProperty("pictures_viewed");
+  });
+
+  it("the room notice suggests Compact only when it can run", () => {
+    expect(describeTurnEnd({ error: "out_of_room", steps: 1 }, true)).toBe(
+      `Ran out of room after 1 step: what it read didn't fit in this chat. ${BACK} Ask about a smaller part (one folder, or part of a file), or Compact and send again.`,
+    );
+  });
+
+  it("the step count: none before the first step, singular, plural", () => {
+    expect(afterSteps(0)).toBe("");
+    expect(afterSteps(undefined)).toBe("");
+    expect(afterSteps(null)).toBe("");
+    expect(afterSteps(1)).toBe(" after 1 step");
+    expect(afterSteps(3)).toBe(" after 3 steps");
+    expect(describeTurnEnd({ error: "tool_call_cut_off", steps: 0 })).toBe(
+      `Stopped: a tool call was cut off at the output cap. ${BACK}`,
+    );
+  });
+
+  it("an upstream failure partway keeps today's words, after N steps", () => {
+    expect(describeStreamError({ ...streamError("upstream_rejected", 400), steps: 3 })).toBe(
+      "Send failed after 3 steps — x.",
+    );
+    expect(describeStreamError({ ...streamError("upstream_timeout", null), steps: 1 })).toBe(
+      `Send failed after 1 step — ${REACHED_BUT_SLOW}.`,
+    );
+    /* Control: no steps, today's line exactly. */
+    expect(describeStreamError(streamError("upstream_rejected", 400))).toBe("Send failed — x.");
+    const body = { error: "upstream_rejected", status: 400, code: null, detail: "upstream rejected (400)", draft: "d", steps: 2 };
+    expect(describeSendError(new ApiError(502, body.detail, body))).toBe(
+      "Send failed after 2 steps — upstream rejected (400).",
+    );
+  });
+
+  it("Stop names the steps; the plain wording before any", () => {
+    expect(stoppedNotice(3)).toBe("Stopped after 3 steps — your message is back in the composer.");
+    expect(stoppedNotice(0)).toBe("Stopped — your message is back in the composer.");
+    expect(stoppedNotice(undefined)).toBe("Stopped — your message is back in the composer.");
+  });
+
+  it("an attachment dropped because its file or its version was deleted, by name", () => {
+    expect(
+      droppedNotice([
+        { id: "a1", filename: "notes/a.md", why: "file_deleted" },
+        { id: "a2", filename: "b.md", why: "version_deleted" },
+      ]),
+    ).toBe(
+      "“a.md” was deleted from the project, so it's no longer attached. " +
+        "The version of “b.md” you attached was deleted, so it's no longer attached. Attach the current one from project files.",
+    );
+    expect(droppedNotice([])).toBe("");
+    expect(droppedNotice(undefined)).toBe("");
+  });
+
+  it("a buffered refusal's body: the code at the top level or in detail, with steps, limit, draft and drops", () => {
+    const top = {
+      error: "step_limit",
+      detail: "Stopped: the reply was still using tools after 20 steps.",
+      steps: 20,
+      limit: 20,
+      draft: "hi",
+      dropped_attachments: [{ id: "a1", filename: "a.md", why: "file_deleted" }],
+    };
+    expect(turnEndOf(new ApiError(422, top.detail, top))).toEqual({
+      error: "step_limit",
+      steps: 20,
+      limit: 20,
+      draft: "hi",
+      dropped_attachments: top.dropped_attachments,
+    });
+    const nested = { detail: { error: "loop_guard", steps: 4, draft: "hi" } };
+    expect(turnEndOf(new ApiError(422, nested.detail, nested))).toMatchObject({ error: "loop_guard", steps: 4, limit: null });
+    expect(describeSendError(new ApiError(422, top.detail, top))).toBe(describeTurnEnd(top));
+    const off = { error: "project_mode_off", detail: "Project Mode is turned off.", steps: 2, draft: "hi" };
+    expect(turnEndOf(new ApiError(403, off.detail, off))?.error).toBe("project_mode_off");
+    /* Controls: an overflow, a 502, something that is not an API error. */
+    const overflow = { error: "context_overflow", estimate: 1, room: 1, context_length: 1, reserved: 1 };
+    expect(turnEndOf(new ApiError(422, overflow, { detail: overflow }))).toBeNull();
+    expect(turnEndOf(send502("upstream_rejected", 400))).toBeNull();
+    expect(turnEndOf(new Error("step_limit"))).toBeNull();
+  });
+});
+
+describe("an early end that changed files", () => {
+  const FILES = { undone: [{ file_id: "f1", path: "notes/plan.md" }], removed: [{ file_id: "f2", path: "ideas.md" }] };
+  const SAID =
+    "The reply's change to “plan.md” was undone; the file's History keeps what the reply wrote. " +
+    "“ideas.md”, which the reply created, was deleted.";
+  const PENDING =
+    "The reply couldn't be taken back just now, so it and its file changes are still here. Press Undo to try again.";
+  const text = (parts: Array<{ text: string }>) => parts.map((part) => part.text).join("");
+
+  it("never 'Nothing was kept': the message sentence, then the files, then the advice", () => {
+    expect(describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, files: FILES })).toBe(
+      `Stopped: the reply was still using tools after 20 steps, the most allowed. Your message is back in the composer. ${SAID} Try asking for less at once.`,
+    );
+    expect(describeTurnEnd({ error: "loop_guard", steps: 3, files: FILES })).toBe(
+      `Stopped: the model repeated the same file call 3 times. Your message is back in the composer. ${SAID} Try rephrasing.`,
+    );
+    expect(describeTurnEnd({ error: "out_of_room", steps: 3, files: FILES }, true)).toBe(
+      `Ran out of room after 3 steps: what it read didn't fit in this chat. Your message is back in the composer. ${SAID} Ask about a smaller part (one folder, or part of a file), or Compact and send again.`,
+    );
+    expect(describeTurnEnd({ error: "tool_call_cut_off", steps: 2, files: FILES })).toBe(
+      `Stopped: a tool call was cut off at the output cap after 2 steps. Your message is back in the composer. ${SAID}`,
+    );
+    expect(describeTurnEnd({ error: "project_mode_off", steps: 2, files: FILES })).toBe(
+      `Stopped after 2 steps: Project Mode was turned off. Your message is back in the composer. ${SAID}`,
+    );
+    for (const error of ["step_limit", "loop_guard", "out_of_room", "tool_call_cut_off", "project_mode_off"]) {
+      expect(describeTurnEnd({ error, steps: 1, files: FILES }), error).not.toContain("Nothing was kept");
+    }
+    /* Control: a turn that changed no file keeps today's words. */
+    expect(describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, files: { undone: [] } })).toContain(
+      "Nothing was kept — your message is back in the composer.",
+    );
+  });
+
+  it("the changed file's name is a link; the deleted one's is not", () => {
+    const parts = turnEndParts({ error: "step_limit", steps: 20, limit: 20, files: FILES });
+    expect(parts.filter((part) => part.file !== undefined)).toEqual([{ text: "plan.md", file: "f1" }]);
+  });
+
+  it("the loop guard and the step limit are worded by their own code: a reply at its change limit is kept instead", () => {
+    const said = {
+      loop_guard: `Stopped: the model repeated the same file call 3 times. Your message is back in the composer. ${SAID} Try rephrasing.`,
+      step_limit: `Stopped: the reply was still using tools after 20 steps, the most allowed. Your message is back in the composer. ${SAID} Try asking for less at once.`,
+    };
+    for (const [error, words] of Object.entries(said)) {
+      const body = { error, detail: "x", steps: 20, limit: 20, draft: "hi", changes_exhausted: true, files: FILES };
+      const end = turnEndOf(new ApiError(422, body.detail, body));
+      expect(end).toMatchObject({ files: FILES });
+      expect(end).not.toHaveProperty("changes_exhausted");
+      /* The stream hands its frame over as it came. */
+      expect(describeTurnEnd(body), error).toBe(words);
+    }
+    const plain = { error: "loop_guard", detail: "x", steps: 3, draft: "hi" };
+    expect(turnEndOf(new ApiError(422, plain.detail, plain))).not.toHaveProperty("files");
+  });
+
+  it("the file changes couldn't be taken back: the reply is still there and nothing is back in the composer", () => {
+    const said = describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, files_pending: true });
+    expect(said).toBe(`Stopped: the reply was still using tools after 20 steps, the most allowed. ${PENDING}`);
+    expect(said).not.toContain("composer");
+    /* The loop guard too, with no report at all. */
+    const guard = describeTurnEnd({ error: "loop_guard", steps: 3, files_pending: true });
+    expect(guard).toBe(`Stopped: the model repeated the same file call 3 times. ${PENDING}`);
+    expect(guard).not.toContain("composer");
+    const body = { error: "step_limit", detail: "x", steps: 20, limit: 20, draft: "hi", files_pending: true };
+    expect(turnEndOf(new ApiError(422, body.detail, body))).toMatchObject({ files_pending: true });
+    expect(filesPendingOf(new ApiError(422, body.detail, body))).toBe(true);
+    expect(filesPendingOf(new ApiError(422, "x", { error: "step_limit" }))).toBe(false);
+  });
+
+  it("Stop: its notice with the files; pending instead of the composer", () => {
+    expect(text(stoppedParts(3, FILES, false))).toBe(
+      `Stopped after 3 steps — your message is back in the composer. ${SAID}`,
+    );
+    expect(text(stoppedParts(3, FILES, true))).toBe(`Stopped after 3 steps. ${PENDING}`);
+    expect(text(stoppedParts(0, undefined, undefined))).toBe("Stopped — your message is back in the composer.");
+  });
+
+  it("Stop of a send that gave the composer nothing (waiting notes alone): it doesn't say the message is back", () => {
+    expect(text(stoppedParts(0, undefined, false, false))).toBe("Stopped.");
+    expect(text(stoppedParts(3, FILES, false, false))).toBe(`Stopped after 3 steps. ${SAID}`);
+    expect(text(stoppedParts(3, FILES, true, false))).toBe(`Stopped after 3 steps. ${PENDING}`);
+  });
+
+  it("a send of waiting notes alone: its two refusals in their own words, never a bare HTTP status", () => {
+    const tooBig = new ApiError(422, { error: "mail_does_not_fit", waiting: 3 }, { detail: { error: "mail_does_not_fit", waiting: 3 } });
+    expect(mailDoesNotFitOf(tooBig)).toBe(3);
+    expect(describeSendError(tooBig)).toBe(
+      "The messages from other chats waiting here don't fit in this chat's window, so nothing was sent. Compact to make room, or use Don't send.",
+    );
+    expect(describeSendError(new ApiError(422, { error: "mail_does_not_fit", waiting: 1 }))).toBe(
+      "The message from another chat waiting here doesn't fit in this chat's window, so nothing was sent. Compact to make room, or use Don't send.",
+    );
+    const gone = new ApiError(409, "Conflict", { error: "mail_unavailable", draft: "" });
+    expect(isMailUnavailable(gone)).toBe(true);
+    expect(describeSendError(gone)).toBe("The messages from other chats waiting here went meanwhile — nothing was sent.");
+    expect(
+      describeStreamError({ error: "mail_unavailable", status: null, detail: "the notes it was to carry are no longer waiting" }),
+    ).toBe("The messages from other chats waiting here went meanwhile — nothing was sent.");
+    /* Controls: other 422s and 409s are not these. */
+    expect(mailDoesNotFitOf(new ApiError(422, "content must not be empty"))).toBeNull();
+    expect(mailDoesNotFitOf(new ApiError(409, { error: "mail_does_not_fit" }))).toBeNull();
+    expect(isMailUnavailable(new ApiError(409, { error: "model_unavailable", reason: "model_disabled" }))).toBe(false);
+    expect(isMailUnavailable(new ApiError(422, "x", { error: "mail_unavailable" }))).toBe(false);
+  });
+
+  it("a send whose question needs more room than there is (answering: true): worded as the question, not notes", () => {
+    const refusal = { error: "mail_does_not_fit", waiting: 2, answering: true };
+    const cause = new ApiError(422, refusal, { detail: refusal });
+    expect(mailDoesNotFitAnswering(cause)).toBe(true);
+    expect(describeSendError(cause)).toBe(
+      "The question this message answers, or what arrived for it, doesn't fit in this chat's window, so nothing was sent. Compact to make room.",
+    );
+    /* Controls: the plain refusal, and answering read only off this refusal. */
+    expect(mailDoesNotFitAnswering(new ApiError(422, { error: "mail_does_not_fit", waiting: 2 }))).toBe(false);
+    expect(mailDoesNotFitAnswering(new ApiError(422, { error: "context_overflow", answering: true }))).toBe(false);
+  });
+
+  it("a send answering a question that no longer waited: its own words, never a reply running elsewhere", () => {
+    const gone = new ApiError(409, { error: "request_unavailable" }, { detail: { error: "request_unavailable" } });
+    expect(isRequestUnavailable(gone)).toBe(true);
+    expect(describeSendError(gone)).toBe("That question was withdrawn or already answered.");
+    expect(
+      describeStreamError({ error: "request_unavailable", status: null, detail: "the question no longer waits" }),
+    ).toBe("That question was withdrawn or already answered.");
+    /* Controls: another 409, and the notes' own refusal, are not this. */
+    expect(isRequestUnavailable(new ApiError(409, { error: "already_generating" }))).toBe(false);
+    expect(isRequestUnavailable(new ApiError(409, "Conflict", { error: "mail_unavailable" }))).toBe(false);
+    expect(isRequestUnavailable(new ApiError(422, { error: "request_unavailable" }))).toBe(false);
+  });
+
+  it("any other end: its sentence, then the files", () => {
+    expect(text(withFileParts("Send failed after 2 steps — x.", FILES, false))).toBe(`Send failed after 2 steps — x. ${SAID}`);
+    expect(text(withFileParts("Send failed after 2 steps — x.", FILES, true))).toBe(`Send failed after 2 steps — x. ${PENDING}`);
+    const body = { error: "upstream_rejected", status: 400, code: null, detail: "d", draft: "d", steps: 2, files: FILES };
+    expect(filesOf(new ApiError(502, body.detail, body))).toEqual(FILES);
+    expect(filesOf(new ApiError(502, "d", { error: "upstream_rejected", files: { undone: [] } }))).toBeNull();
+    expect(filesOf(new Error("x"))).toBeNull();
+  });
+
+  it("a send whose pre-flight couldn't take an earlier reply back: busy, worded, never 'HTTP 503'", () => {
+    const busy = new ApiError(503, { error: "busy" }, { detail: { error: "busy" } });
+    expect(isBusy(busy)).toBe(true);
+    expect(describeSendError(busy)).toBe(EARLIER_REPLY_BUSY);
+    expect(EARLIER_REPLY_BUSY).toBe("This chat's last reply couldn't be taken back just now; try again in a moment.");
+    /* Controls: another 503, another code. */
+    expect(isBusy(new ApiError(503, "Service Unavailable"))).toBe(false);
+    expect(isBusy(new ApiError(409, { error: "busy" }))).toBe(false);
+  });
+
+  it("a refusal after the pre-flight took an earlier reply back carries its notice beside the detail", () => {
+    const notice = { code: "earlier_reply_undone", detail: "", files: FILES };
+    const refused = new ApiError(404, "attachment not found", { detail: "attachment not found", notices: [notice] });
+    expect(earlierOf(refused)).toEqual(notice);
+    /* An object detail keeps its own shape; the notices sit beside it. */
+    const unavailable = { detail: { error: "model_unavailable", reason: "model_disabled" }, notices: [notice] };
+    expect(earlierOf(new ApiError(409, unavailable.detail, unavailable))).toEqual(notice);
+    expect(describeSendError(new ApiError(409, unavailable.detail, unavailable))).toBe(
+      "Send failed — this model was disabled by an admin.",
+    );
+    /* Controls: other notices, none, not an API error. */
+    expect(earlierOf(new ApiError(404, "x", { detail: "x", notices: [{ code: "queued", detail: "d" }] }))).toBeNull();
+    expect(earlierOf(new ApiError(404, "x", { detail: "x" }))).toBeNull();
+    expect(earlierOf(new Error("x"))).toBeNull();
+  });
+});
+
+describe("an end the relayed-text rule brought about (relayed_refusals)", () => {
+  const BACK = "Nothing was kept — your message is back in the composer.";
+  const KEPT_TRYING = "it kept trying to change files, which replies in this chat can only propose";
+
+  it("a step-limit end names the rule, with no advice that wouldn't help", () => {
+    expect(describeStreamError({ ...streamError("step_limit", null), steps: 20, limit: 20, relayed_refusals: 4 })).toBe(
+      `Stopped: the reply was still using tools after 20 steps, the most allowed; ${KEPT_TRYING}. ${BACK}`,
+    );
+    /* One refused call: said as one. */
+    expect(describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, relayed_refusals: 1 })).toBe(
+      `Stopped: the reply was still using tools after 20 steps, the most allowed; it tried to change a file, which replies in this chat can only propose. ${BACK}`,
+    );
+    /* With files taken back, or not: the same sentence, then what happened to them. */
+    expect(describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, relayed_refusals: 2, files_pending: true })).toBe(
+      `Stopped: the reply was still using tools after 20 steps, the most allowed; ${KEPT_TRYING}. The reply couldn't be taken back just now, so it and its file changes are still here. Press Undo to try again.`,
+    );
+    expect(describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, relayed_refusals: 2, files: { undone: [{ file_id: "f1", path: "a.md" }] } })).toBe(
+      `Stopped: the reply was still using tools after 20 steps, the most allowed; ${KEPT_TRYING}. Your message is back in the composer. The reply's change to “a.md” was undone; the file's History keeps what the reply wrote.`,
+    );
+  });
+
+  it("a loop-guard end is never put down to the rule (refused writes aren't counted): its own words and advice", () => {
+    expect(describeStreamError({ ...streamError("loop_guard", null), steps: 3, repeated: "list_chats", relayed_refusals: 1 })).toBe(
+      "Stopped: the model listed the chats 3 times. Nothing was kept — your message is back in the composer; try rephrasing.",
+    );
+    expect(describeTurnEnd({ error: "loop_guard", steps: 3, relayed_refusals: 2, files: { undone: [{ file_id: "f1", path: "a.md" }] } })).toBe(
+      "Stopped: the model repeated the same file call 3 times. Your message is back in the composer. The reply's change to “a.md” was undone; the file's History keeps what the reply wrote. Try rephrasing.",
+    );
+  });
+
+  it("a buffered body carries the count to the same words; the count is read only when it is one", () => {
+    const body = { error: "step_limit", detail: "x", steps: 20, limit: 20, draft: "hi", relayed_refusals: 5 };
+    expect(turnEndOf(new ApiError(422, body.detail, body))).toMatchObject({ error: "step_limit", relayed_refusals: 5 });
+    expect(describeSendError(new ApiError(422, body.detail, body))).toBe(
+      `Stopped: the reply was still using tools after 20 steps, the most allowed; ${KEPT_TRYING}. ${BACK}`,
+    );
+    /* Inside an object detail too. */
+    const nested = new ApiError(422, { error: "loop_guard", steps: 3, relayed_refusals: 2 }, { detail: { error: "loop_guard", steps: 3, relayed_refusals: 2 } });
+    expect(turnEndOf(nested)?.relayed_refusals).toBe(2);
+    for (const odd of [0, -1, 1.5, "3", null, true]) {
+      const plain = { error: "loop_guard", detail: "x", steps: 3, draft: "hi", relayed_refusals: odd };
+      expect(turnEndOf(new ApiError(422, plain.detail, plain)), String(odd)).not.toHaveProperty("relayed_refusals");
+      expect(relayedRefusalsOf(odd), String(odd)).toBe(0);
+    }
+    expect(relayedRefusalsOf(3)).toBe(3);
+  });
+
+  it("controls: without it, today's words; the other ends and a picture end keep their own", () => {
+    expect(describeTurnEnd({ error: "step_limit", steps: 20, limit: 20, relayed_refusals: 0 })).toBe(
+      `Stopped: the reply was still using tools after 20 steps, the most allowed. ${BACK} Try asking for less at once.`,
+    );
+    expect(describeTurnEnd({ error: "loop_guard", steps: 3, relayed_refusals: null })).toBe(
+      "Stopped: the model repeated the same file call 3 times. Nothing was kept — your message is back in the composer; try rephrasing.",
+    );
+    expect(describeTurnEnd({ error: "out_of_room", steps: 7, relayed_refusals: 2 })).toBe(
+      `Ran out of room after 7 steps: what it read didn't fit in this chat. ${BACK} Ask about a smaller part (one folder, or part of a file).`,
+    );
+    expect(describeTurnEnd({ error: "loop_guard", steps: 4, relayed_refusals: 2, pictures_exhausted: "byte_room" })).toMatch(
+      /^Stopped after 4 steps: the model kept asking to see pictures/,
+    );
   });
 });

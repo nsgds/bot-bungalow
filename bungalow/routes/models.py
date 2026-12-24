@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 
-from bungalow import reasoning
+from bungalow import attachments, reasoning
 from bungalow.availability import Listing, probe_listing
 from bungalow.db import DbConnection
 from bungalow.identity import CurrentUser
@@ -21,7 +21,8 @@ async def list_picker_models(
     """Models available to the new-conversation picker.
 
     Response: ``[{endpoint_id, endpoint_name, model, display_name, vision,
-    live, reasoning: {shape, levels, default}}]`` — one entry per ENABLED
+    tools, tool_pictures, tool_writes, picture_tokens, live, reasoning:
+    {shape, levels, default}}]`` — one entry per ENABLED
     model_settings row across all endpoints (``display_name`` falls back to
     the model id). ``live`` is observed on this request, one ``/v1/models``
     probe per endpoint (``availability.probe_listing``): ``true`` when the
@@ -32,11 +33,22 @@ async def list_picker_models(
     each such model's last known state instead of hiding it. Never an
     error. ``reasoning`` is the row's config as the composer control
     needs it — the new-chat composer seeds its level from ``default``.
+    ``tools``: a project chat on the model is offered the file tools (a
+    Simple chat never is); ``tool_pictures``: such a chat is also offered
+    ``view_file`` (the row's box, with tools and vision both on, as
+    ``tools.pictures_offered``); ``tool_writes``: such a chat may also change
+    the project's files — ``tools`` on an endpoint whose
+    ``send_include_usage`` is on (``tools.writes_offered``: without usage a
+    cut-off call can't be seen); ``picture_tokens``: what each picture
+    counts for on it (``attachments.picture_cost``, never below the fixed
+    estimate).
     Disabled models are invisible here.
     """
     cursor = await db.execute(
         "SELECT e.id AS endpoint_id, e.name AS endpoint_name, e.base_url, e.api_key,"
-        " ms.id, ms.model, ms.display_name, ms.vision, ms.reasoning_shape,"
+        " e.send_include_usage, ms.id, ms.model, ms.display_name, ms.vision, ms.tools,"
+        " ms.tool_pictures,"
+        " ms.picture_tokens, ms.reasoning_shape,"
         " ms.reasoning_levels, ms.reasoning_default, ms.reasoning_fragments,"
         " ms.resend_reasoning"
         " FROM model_settings ms JOIN endpoints e ON e.id = ms.endpoint_id"
@@ -61,6 +73,12 @@ async def list_picker_models(
                 "model": row["model"],
                 "display_name": row["display_name"] or row["model"],
                 "vision": bool(row["vision"]),
+                "tools": bool(row["tools"]),
+                # As offered (tools.pictures_offered): never without both.
+                "tool_pictures": bool(row["tools"] and row["tool_pictures"] and row["vision"]),
+                # As offered (tools.writes_offered): never without usage.
+                "tool_writes": bool(row["tools"] and row["send_include_usage"]),
+                "picture_tokens": attachments.picture_cost(row),
                 "live": listings[endpoint_id].live(row["model"]),
                 "reasoning": reasoning.config_from_row(row).wire(),
             }

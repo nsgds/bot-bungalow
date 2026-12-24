@@ -45,6 +45,7 @@ import {
   levelsText,
   listedModels,
   matchingPreset,
+  matrixHeading,
   mergeModels,
   modelCounts,
   modelFormFrom,
@@ -53,20 +54,29 @@ import {
   noRuns,
   parseLevels,
   parsePositiveInt,
+  pictureCost,
+  pictureRows,
+  picturesRefused,
+  pictureUsageSeen,
   PROBE_ALREADY_RUNNING,
   PROBE_COST_NOTE,
   probeOutcomeClass,
   probeStepText,
   probeVerdict,
+  RESERVED_FRAGMENT_KEYS,
+  TEMPLATE_RESERVED_KEYS,
   reasoningStructOf,
   reasoningSummary,
   reshapeForm,
   runningSteps,
   stepExtras,
   stepMatrix,
+  stepNote,
   stepSeries,
   structEquals,
+  toolsRefused,
   unmeasuredLabel,
+  unmeasuredNote,
   validateEndpointForm,
   validateFragment,
   validateModelForm,
@@ -172,6 +182,7 @@ function row(model: string, extra: Partial<ModelSettings> = {}): ModelSettings {
     enabled: false,
     context_length: 32768,
     vision: false,
+    tools: false,
     max_output_tokens: 4096,
     display_name: null,
     ...ALWAYS_ON,
@@ -387,7 +398,17 @@ describe("verified badge", () => {
     expect(unmeasuredLabel("resend_reasoning")).toBe("replay");
     expect(unmeasuredLabel("reasoning")).toBe("reasoning");
     expect(unmeasuredLabel("vision")).toBe("vision");
+    expect(unmeasuredLabel("tools")).toBe("tools");
     expect(unmeasuredLabel("something_new")).toBe("something_new");
+  });
+
+  it("a run from before the tools step reads verified except: tools", () => {
+    const old = verifiedBadge({ status: "partial", unmeasured: ["tools"], ran_at: "2026-09-03T10:00:00Z" });
+    expect(old.status).toBe("partial");
+    expect(old.label).toBe("verified except: tools");
+    expect(
+      verifiedBadge({ status: "partial", unmeasured: ["resend_reasoning", "tools"], ran_at: null }).label,
+    ).toBe("verified except: replay, tools");
   });
 });
 
@@ -473,6 +494,9 @@ describe("model settings form", () => {
       enabled: false,
       context_length: "",
       vision: false,
+      tools: false,
+      tool_pictures: false,
+      picture_tokens: null,
       max_output_tokens: "", // M5.2: blank = the server's default (a quarter of the window)
       display_name: "",
       reasoning_shape: "none",
@@ -540,6 +564,7 @@ describe("model settings form", () => {
       enabled: true,
       context_length: 8192,
       vision: true,
+      tools: true,
       display_name: "M",
     });
     const form = modelFormFrom(settings);
@@ -554,6 +579,8 @@ describe("model settings form", () => {
       enabled: true,
       context_length: 8192,
       vision: true,
+      tools: true,
+      tool_pictures: false,
       max_output_tokens: 4096,
       display_name: "M",
       ...preset("switch_enable_thinking"),
@@ -598,6 +625,52 @@ describe("model settings form", () => {
     expect(applied.context_length).toBe("131072");
     expect(applied.max_output_tokens).toBe("2048");
     expect(formStruct(applied)).toEqual(preset("switch_enable_thinking"));
+  });
+
+  it("applyProposal takes the proposed tools both ways; a run older than the tools step leaves the form's", () => {
+    const off = { ...modelFormFrom(null), context_length: "8192", tools: false };
+    const on = { ...off, tools: true };
+    expect(applyProposal(off, { ...ALWAYS_ON, vision: false, tools: true }).tools).toBe(true);
+    expect(applyProposal(on, { ...ALWAYS_ON, vision: false, tools: false }).tools).toBe(false);
+    /* No key at all: never undefined, never a silent switch-off. */
+    expect(applyProposal(on, { ...ALWAYS_ON, vision: false }).tools).toBe(true);
+    expect(applyProposal(off, { ...ALWAYS_ON, vision: false }).tools).toBe(false);
+    expect(modelPayload(applyProposal(on, { ...ALWAYS_ON, vision: false })).tools).toBe(true);
+  });
+
+  it("the form carries the row's tools and always sends them; a row from an older server reads off", () => {
+    expect(modelFormFrom(row("m", { tools: true })).tools).toBe(true);
+    expect(modelFormFrom(row("m")).tools).toBe(false);
+    const older = { ...row("m") } as Partial<ModelSettings>;
+    delete older.tools;
+    expect(modelFormFrom(older as ModelSettings).tools).toBe(false);
+    expect(modelPayload({ ...modelFormFrom(null), context_length: "8192" }).tools).toBe(false);
+  });
+
+  it("tool pictures: the row's setting and cost seed the form; the PUT sends pictures only with tools, and an unmeasured cost not at all", () => {
+    const form = modelFormFrom(row("m", { tools: true, tool_pictures: true, picture_tokens: 3712 }));
+    expect([form.tool_pictures, form.picture_tokens]).toEqual([true, 3712]);
+    const older = { ...row("m") } as Partial<ModelSettings>;
+    delete older.tool_pictures;
+    delete older.picture_tokens;
+    expect([modelFormFrom(older as ModelSettings).tool_pictures, modelFormFrom(older as ModelSettings).picture_tokens]).toEqual([false, null]);
+    const payload = modelPayload({ ...form, context_length: "8192" });
+    expect([payload.tool_pictures, payload.picture_tokens]).toEqual([true, 3712]);
+    /* Tools off hides the box, and what is hidden is sent as off. */
+    expect(modelPayload({ ...form, tools: false }).tool_pictures).toBe(false);
+    expect(modelPayload({ ...form, tool_pictures: false }).tool_pictures).toBe(false);
+    /* Not measured: omitted, so the row keeps what it has. */
+    expect("picture_tokens" in modelPayload({ ...form, picture_tokens: null })).toBe(false);
+  });
+
+  it("applyProposal takes the proposed tool pictures and cost; a run older than the picture step leaves the form's", () => {
+    const form = { ...modelFormFrom(null), context_length: "8192", tools: true, tool_pictures: false, picture_tokens: 1500 };
+    const measured = applyProposal(form, { ...ALWAYS_ON, vision: true, tools: true, tool_pictures: true, picture_tokens: 1024 });
+    expect([measured.tool_pictures, measured.picture_tokens]).toEqual([true, 1024]);
+    const refused = applyProposal({ ...form, tool_pictures: true }, { ...ALWAYS_ON, vision: true, tools: true, tool_pictures: false, picture_tokens: null });
+    expect([refused.tool_pictures, refused.picture_tokens]).toEqual([false, null]);
+    const older = applyProposal({ ...form, tool_pictures: true }, { ...ALWAYS_ON, vision: true, tools: true });
+    expect([older.tool_pictures, older.picture_tokens]).toEqual([true, 1500]);
   });
 
   it("reshapeForm seeds the levels a shape can hold and keeps what fits", () => {
@@ -709,6 +782,59 @@ describe("model settings form", () => {
     expect(formStruct(badFragments)).toBeNull();
   });
 
+  it("the reserved-key mirror refuses the tools keys, the legacy function-calling pair included", () => {
+    expect([...RESERVED_FRAGMENT_KEYS]).toEqual([
+      "model",
+      "messages",
+      "stream",
+      "stream_options",
+      "n",
+      "max_tokens",
+      "max_completion_tokens",
+      "tools",
+      "tool_choice",
+      "parallel_tool_calls",
+      "functions",
+      "function_call",
+    ]);
+    const base = { ...modelFormFrom(null), context_length: "8192" };
+    for (const key of ["tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"]) {
+      const problem = validateReasoning({
+        ...base,
+        reasoning_fragments: { on: JSON.stringify({ [key]: "auto" }) },
+      }).reasoning_fragments;
+      expect(problem, key).toBe(
+        `Fragment for "on": must not set "${key}" — a fragment is merged over the whole request, and that key names the pinned model, the conversation, the transport, the output cap or the tools.`,
+      );
+    }
+    /* Control: a key of the same family that is no request parameter passes. */
+    expect(
+      validateReasoning({ ...base, reasoning_fragments: { on: '{"tool_use": true}' } }).reasoning_fragments,
+    ).toBeUndefined();
+  });
+
+  it("the tools keys are refused inside chat_template_kwargs too; the template's own keys pass", () => {
+    expect([...TEMPLATE_RESERVED_KEYS]).toEqual(["tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"]);
+    const base = { ...modelFormFrom(null), context_length: "8192" };
+    for (const key of TEMPLATE_RESERVED_KEYS) {
+      const fragment = { chat_template_kwargs: { enable_thinking: true, [key]: [{ type: "function", function: { name: "x" } }] } };
+      expect(
+        validateReasoning({ ...base, reasoning_fragments: { on: JSON.stringify(fragment) } }).reasoning_fragments,
+        key,
+      ).toBe(
+        `Fragment for "on": must not set "chat_template_kwargs.${key}" — the chat template reads it as the tools, which only the app sets.`,
+      );
+    }
+    /* Controls: the template's thinking switch, and a non-object kwargs left to the server. */
+    expect(
+      validateReasoning({ ...base, reasoning_fragments: { on: '{"chat_template_kwargs": {"enable_thinking": true}}' } })
+        .reasoning_fragments,
+    ).toBeUndefined();
+    expect(
+      validateReasoning({ ...base, reasoning_fragments: { on: '{"chat_template_kwargs": ["tools"]}' } }).reasoning_fragments,
+    ).toBeUndefined();
+  });
+
   it("validateFragment accepts objects only", () => {
     expect(validateFragment("{}")).toBeNull();
     expect(validateFragment('{"a": {"b": true}}')).toBeNull();
@@ -721,7 +847,7 @@ describe("model settings form", () => {
 });
 
 describe("wizard report readers", () => {
-  it("knows the seven steps in order and falls back to the id", () => {
+  it("knows the nine steps in order, the tools and picture steps before the context length, and falls back to the id", () => {
     expect([...WIZARD_STEP_IDS]).toEqual([
       "reachability",
       "cap",
@@ -729,12 +855,17 @@ describe("wizard report readers", () => {
       "shape",
       "vision",
       "replay",
+      "tools",
+      "tool_pictures",
       "context_length",
     ]);
     expect(wizardStepLabel("cap")).toBe("Cap parameter");
     expect(wizardStepLabel("replay")).toBe("Replay prior reasoning");
+    expect(wizardStepLabel("tools")).toBe("Tool calls");
+    expect(wizardStepLabel("tool_pictures")).toBe("Tool pictures");
     expect(wizardStepLabel("future_step")).toBe("future_step");
-    expect(wizardConfirmText("m")).toMatch(/45 requests/);
+    expect(wizardConfirmText("m")).toMatch(/About 70 requests of up to 1,024 output tokens each/);
+    expect(wizardConfirmText("m")).toMatch(/up to 20 of them with page-sized pictures/);
     expect(wizardConfirmText("m")).toMatch(/4–8 minutes/);
   });
 
@@ -744,6 +875,8 @@ describe("wizard report readers", () => {
     const fresh = runningSteps([]);
     expect(fresh.map((step) => step.state)).toEqual([
       "running",
+      "queued",
+      "queued",
       "queued",
       "queued",
       "queued",
@@ -763,6 +896,8 @@ describe("wizard report readers", () => {
       "done",
       "done",
       "running",
+      "queued",
+      "queued",
       "queued",
       "queued",
       "queued",
@@ -883,6 +1018,163 @@ describe("wizard report readers", () => {
     ]);
     expect(stepSeries({ C: "not a series" })).toBeNull();
     expect(stepSeries(null)).toBeNull();
+  });
+
+  it("the unmeasured line: a default for every field but tools, which keeps the current setting", () => {
+    expect(unmeasuredNote(["vision"])).toBe("Not measurable this run: vision — the proposal carries a default there.");
+    expect(unmeasuredNote(["tools"])).toBe("Not measurable this run: tools — the proposal keeps the current setting there.");
+    expect(unmeasuredNote(["resend_reasoning", "tools"])).toBe(
+      "Not measurable this run: replay, tools — the proposal carries a default there (for tools, the current setting).",
+    );
+  });
+
+  it("tool pictures unmeasured: named in words, and kept at the current setting like tools", () => {
+    expect(unmeasuredLabel("tool_pictures")).toBe("tool pictures");
+    expect(unmeasuredNote(["tool_pictures"])).toBe(
+      "Not measurable this run: tool pictures — the proposal keeps the current setting there.",
+    );
+    expect(unmeasuredNote(["tools", "tool_pictures"])).toBe(
+      "Not measurable this run: tools, tool pictures — the proposal keeps the current setting there.",
+    );
+    expect(unmeasuredNote(["vision", "tool_pictures"])).toBe(
+      "Not measurable this run: vision, tool pictures — the proposal carries a default there (for tool pictures, the current setting).",
+    );
+    expect(unmeasuredNote(["resend_reasoning", "tools", "tool_pictures"])).toBe(
+      "Not measurable this run: replay, tools, tool pictures — the proposal carries a default there (for tools and tool pictures, the current setting).",
+    );
+    expect(verifiedBadge({ status: "partial", unmeasured: ["tool_pictures"], ran_at: "2026-09-28T00:00:00Z" }).label).toBe(
+      "verified except: tool pictures",
+    );
+  });
+
+  it("the picture step: its levels as rows of pictures seen, its figures never as raw keys, and no usage a caveat", () => {
+    const accepted = (usage: Record<string, number> | null) => ({ outcome: "absent", chars: 0, usage });
+    const trial = (outcome: string, usage: Record<string, number> | null = { prompt_tokens: 1300 }) => ({
+      kind: "split",
+      pictures: 1,
+      outcome,
+      named: outcome === "seen",
+      in_order: outcome === "seen",
+      per_picture: usage === null ? null : 268,
+      request: accepted(usage),
+      retry: null,
+    });
+    const data = {
+      tool: "show_picture",
+      size: [1448, 2048],
+      rounds: 3,
+      matrix: {
+        off: { fragment: {}, control: accepted({ prompt_tokens: 1032 }), trials: [trial("seen"), trial("seen")], seen: 2, outcome: "seen" },
+        on: { fragment: {}, control: accepted({ prompt_tokens: 1032 }), trials: [trial("seen"), trial("not seen")], seen: 1, outcome: "not seen" },
+      },
+      cost: { measured: 268, picture_tokens: 1024 },
+    };
+    expect(pictureRows(data)).toEqual([
+      { level: "off", seen: "2 of 2", outcome: "seen" },
+      { level: "on", seen: "1 of 2", outcome: "not seen" },
+    ]);
+    expect(pictureRows({ matrix: { off: { outcome: "error" } } })).toEqual([{ level: "off", seen: "—", outcome: "error" }]);
+    expect(pictureRows(null)).toBeNull();
+    expect(stepExtras(data, "tool_pictures")).toEqual([["tool", "show_picture"]]);
+    expect(pictureUsageSeen(data)).toBe(true);
+    expect(stepNote(data, "tool_pictures")).toBeNull();
+    /* Every accepted request without usage: the caveat. */
+    const blind = {
+      ...data,
+      matrix: { off: { fragment: {}, control: accepted(null), trials: [trial("seen", null), trial("seen", null)], seen: 2, outcome: "seen" } },
+      cost: { measured: null, picture_tokens: null },
+    };
+    expect(pictureUsageSeen(blind)).toBe(false);
+    expect(stepNote(blind, "tool_pictures")).toBe("What a picture costs can't be measured on this endpoint (no usage).");
+    /* Nothing accepted (every request timed out): nothing to judge by. */
+    const dead = { matrix: { off: { control: { outcome: "timed out", usage: null }, trials: [{ outcome: "timed out", request: { outcome: "timed out", usage: null }, retry: null }], seen: 0, outcome: "timed out" } } };
+    expect(pictureUsageSeen(dead)).toBeNull();
+    expect(stepNote(dead, "tool_pictures")).toBeNull();
+    /* A stated usage_seen wins; a skipped step says nothing. */
+    expect(pictureUsageSeen({ ...data, usage_seen: false })).toBe(false);
+    expect(stepNote(null, "tool_pictures")).toBeNull();
+    /* The same keys on another step still show (control), and the tools
+     * step's own caveat is unchanged. */
+    expect(stepExtras({ cost: 1, rounds: 2 }, "vision")).toEqual([["cost", "1"], ["rounds", "2"]]);
+    expect(stepNote({ usage_seen: false }, "tools")).toBe("Truncation can't be detected on this endpoint (no usage).");
+    expect(stepNote({ usage_seen: false }, "tool_pictures")).toBe("What a picture costs can't be measured on this endpoint (no usage).");
+  });
+
+  it("pictureCost: the counted figure, or that it wasn't measured", () => {
+    expect(pictureCost(1024)).toBe("about 1,024 tokens per picture");
+    expect(pictureCost(3712)).toBe("about 3,712 tokens per picture");
+    expect(pictureCost(null)).toBe("not measured, counted as 1,024 tokens per picture");
+    expect(pictureCost(undefined)).toBe("not measured, counted as 1,024 tokens per picture");
+  });
+
+  it("picturesRefused: a picture step that failed with a measured false — never skipped, unmeasured, passed or missing", () => {
+    const run = (
+      status: "pass" | "fail" | "info" | "skipped" | "inconclusive" | null,
+      proposed: Record<string, unknown> | null,
+      unmeasured: string[] = [],
+    ): WizardReport => ({
+      ran_at: "2026-09-28T00:00:00Z",
+      report: {
+        steps: status === null ? [] : [{ id: "tool_pictures", status, detail: "", data: null }],
+        endpoint_flags: [],
+      },
+      proposed: proposed === null ? null : ({ ...ALWAYS_ON, vision: true, tools: true, ...proposed } as WizardReport["proposed"]),
+      unmeasured,
+    });
+    expect(picturesRefused(run("fail", { tool_pictures: false }))).toBe(true);
+    expect(picturesRefused(run("info", { tool_pictures: false }))).toBe(true);
+    expect(picturesRefused(run("fail", { tool_pictures: false }, ["tool_pictures"]))).toBe(false);
+    expect(picturesRefused(run("skipped", { tool_pictures: false }))).toBe(false);
+    expect(picturesRefused(run("inconclusive", { tool_pictures: false }, ["tool_pictures"]))).toBe(false);
+    expect(picturesRefused(run("pass", { tool_pictures: true }))).toBe(false);
+    expect(picturesRefused(run(null, { tool_pictures: false }))).toBe(false);
+    expect(picturesRefused(run("fail", null))).toBe(false);
+    expect(picturesRefused(null)).toBe(false);
+    expect(picturesRefused(undefined)).toBe(false);
+  });
+
+  it("the tools step: its matrix is by level, its overhead stays out, and no usage is a caveat", () => {
+    const data = {
+      tool: "get_code_word",
+      matrix: {
+        off: {
+          fragment: { chat_template_kwargs: { enable_thinking: false } },
+          baseline: { outcome: "present", chars: 0 },
+          cold: { outcome: "answered", detail: "", calls: 1 },
+          warm: { outcome: "no call", detail: "replied in prose", calls: 0 },
+          outcome: "no call",
+        },
+      },
+      overhead: { measured: 402, reckoned: 990 },
+      usage_seen: false,
+    };
+    expect(stepMatrix(data)).toEqual([
+      { form: "off", cold: "answered", warm: "no call: replied in prose", outcome: "no call" },
+    ]);
+    expect(matrixHeading("tools")).toBe("Level");
+    expect(matrixHeading("shape")).toBe("Form");
+    expect(stepExtras(data)).toEqual([["tool", "get_code_word"]]);
+    expect(stepNote(data)).toBe("Truncation can't be detected on this endpoint (no usage).");
+    expect(stepNote({ ...data, usage_seen: true })).toBeNull();
+    expect(stepNote(null)).toBeNull();
+    /* Another step's data is untouched (control). */
+    expect(stepNote({ usage_arrived: false })).toBeNull();
+  });
+
+  it("toolsRefused: only a measured false — never an unmeasured one, a run older than the step, or no proposal", () => {
+    const run = (proposed: Record<string, unknown> | null, unmeasured: string[] = []): WizardReport => ({
+      ran_at: "2026-09-28T00:00:00Z",
+      report: { steps: [], endpoint_flags: [] },
+      proposed: proposed === null ? null : ({ ...ALWAYS_ON, vision: false, ...proposed } as WizardReport["proposed"]),
+      unmeasured,
+    });
+    expect(toolsRefused(run({ tools: false }))).toBe(true);
+    expect(toolsRefused(run({ tools: false }, ["tools"]))).toBe(false);
+    expect(toolsRefused(run({ tools: true }))).toBe(false);
+    expect(toolsRefused(run({}))).toBe(false);
+    expect(toolsRefused(run(null))).toBe(false);
+    expect(toolsRefused(null)).toBe(false);
+    expect(toolsRefused(undefined)).toBe(false);
   });
 
   it("stepExtras still shows the usage step's single cold/warm samples", () => {

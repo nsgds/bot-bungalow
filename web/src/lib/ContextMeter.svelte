@@ -4,7 +4,8 @@
    * without a usage count still gets a meter, marked as an estimate).
    * The colour nudges — neutral, amber past 80 %, red when the next turn
    * would not fit (M5.3: red also SAYS so, in the title and the menu, and
-   * names Compact as the remedy); Compact is offered from the "…" menu at
+   * names Compact as the remedy — or, when only the notes from other chats
+   * waiting here would not fit, says that); Compact is offered from the "…" menu at
    * every level and disabled with the reason shown rather than hidden. A
    * non-default rung (M5.3: the server's plan keeps fewer than two
    * exchanges verbatim) asks once more inside the menu before running. The
@@ -14,7 +15,7 @@
     compactConfirmText,
     meterBand,
     meterFigures,
-    RED_ADVICE,
+    redAdvice,
     type MeterCompactPlan,
     meterLabel,
     meterTitle,
@@ -28,6 +29,7 @@
     plan = null,
     onCompact,
     attachmentTokens = 0,
+    mailTokens = 0,
   }: {
     context: MeterContext;
     /* The composer draft's length: charged at ceil(chars/4) like the server. */
@@ -39,14 +41,16 @@
     onCompact: () => void;
     /* Token estimates of uploads waiting in the composer, charged as added. */
     attachmentTokens?: number;
+    /* What the messages from other chats waiting here add to the next message. */
+    mailTokens?: number;
   } = $props();
 
-  const figures = $derived(meterFigures(context, draftChars, attachmentTokens));
+  const figures = $derived(meterFigures(context, draftChars, attachmentTokens, mailTokens));
   const band = $derived(meterBand(figures.used, figures.room));
   const percent = $derived(
     figures.room > 0 ? Math.min(100, Math.max(0, Math.round((100 * figures.used) / figures.room))) : 100,
   );
-  const title = $derived(band === "red" ? `${meterTitle(figures)} ${RED_ADVICE}` : meterTitle(figures));
+  const title = $derived(band === "red" ? `${meterTitle(figures)} ${redAdvice(figures)}` : meterTitle(figures));
   const confirmText = $derived(compactConfirmText(plan));
 
   let menuOpen = $state(false);

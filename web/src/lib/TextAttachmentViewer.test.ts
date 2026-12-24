@@ -3,16 +3,21 @@
  * file stays literal — with the filename, the size and the download link
  * inside the dialog; loading and error states in place. A .md/.markdown
  * name opens rendered (sanitized like a reply) with a Rendered/Source
- * switch; every other name gets the <pre> and no switch. The api module is
- * scripted; jsdom's missing showModal falls back to the `open` attribute. */
+ * switch; every other name gets the <pre> and no switch. A project
+ * attachment's version line tops the body: where its version stands, "Open
+ * it in Files" when a newer one exists, and where the file is now after a
+ * move or rename. The api module is scripted; jsdom's missing showModal
+ * falls back to the `open` attribute. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
-import { ApiError } from "./api";
+import { ApiError, type AttachmentProject, type FileEntry, type PathStep } from "./api";
 import { MARKDOWN_RENDER_MAX_CHARS } from "./attachments";
 
 const state = vi.hoisted(() => ({
   calls: [] as string[],
   settle: { resolve: (_text: string) => {}, reject: (_cause: unknown) => {} },
+  fileGets: [] as string[],
+  file: null as null | ((projectId: string, fileId: string) => Promise<{ entry: FileEntry; path: PathStep[] }>),
 }));
 
 vi.mock("./api", async (importOriginal) => {
@@ -29,6 +34,13 @@ vi.mock("./api", async (importOriginal) => {
             state.calls.push(id);
             state.settle = { resolve, reject };
           }),
+      },
+      files: {
+        ...actual.api.files,
+        get: (projectId: string, fileId: string) => {
+          state.fileGets.push(`${projectId}/${fileId}`);
+          return state.file === null ? Promise.reject(new Error("unscripted")) : state.file(projectId, fileId);
+        },
       },
     },
   };
@@ -62,6 +74,8 @@ beforeEach(() => {
   document.body.innerHTML = "";
   onclose = vi.fn();
   state.calls = [];
+  state.fileGets = [];
+  state.file = null;
 });
 
 afterEach(() => {
@@ -268,5 +282,130 @@ describe("TextAttachmentViewer", () => {
     state.settle.resolve("late");
     await settle();
     expect(document.querySelector("pre.text")).toBeNull();
+  });
+
+  describe("a project attachment", () => {
+    const project = (overrides: Partial<AttachmentProject> = {}): AttachmentProject => ({
+      project_id: "p1",
+      file_id: "f1",
+      number: 3,
+      latest: 3,
+      newer: false,
+      ...overrides,
+    });
+    const line = () => dialog().querySelector(".version-line");
+    const squash = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, " ").trim() ?? null;
+    const fileAt = (folders: string[], name: string) => async () => ({
+      entry: { id: "f1", name } as FileEntry,
+      path: folders.map((folder, i) => ({ id: `d${i}`, name: folder })),
+    });
+    function reopen(props: Record<string, unknown>): void {
+      if (component !== null) unmount(component);
+      component = null;
+      document.body.innerHTML = "";
+      open(props);
+    }
+
+    it("the path in the header, the base name as the download's, and the version line above the body", () => {
+      open({ id: "a1", filename: "notes/decisions.md", size: 10, project: project() });
+      expect(document.getElementById("attachment-title")?.textContent).toBe("notes/decisions.md");
+      expect(dialog().querySelector("a.download")?.getAttribute("download")).toBe("decisions.md");
+      expect(dialog().querySelector("a.download")?.getAttribute("href")).toBe("/api/attachments/a1");
+      const shown = line()!;
+      expect(shown.compareDocumentPosition(dialog().querySelector(".state")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(shown.closest("header")).toBeNull();
+    });
+
+    it("the five version lines: current, current at version 1, newer (with Open it in Files), the same content, deleted", () => {
+      open({ id: "a1", filename: "a.md", size: 1, project: project() });
+      expect(squash(line())).toBe("Sent as version 3, the current version.");
+      expect(line()?.querySelector("a")).toBeNull();
+      expect(line()?.classList.contains("newer")).toBe(false);
+      reopen({ id: "a1", filename: "a.md", size: 1, project: project({ number: 1, latest: 1 }) });
+      expect(squash(line())).toBe("Sent as version 1, the current version.");
+      reopen({ id: "a1", filename: "a.md", size: 1, project: project({ latest: 5, newer: true }) });
+      expect(squash(line())).toBe("A newer version exists (version 5). Open it in Files");
+      expect(line()?.querySelector("a")?.getAttribute("href")).toBe("/p/p1/files/f1");
+      expect(line()?.classList.contains("newer")).toBe(true);
+      reopen({ id: "a1", filename: "a.md", size: 1, project: project({ latest: 5, newer: false }) });
+      expect(squash(line())).toBe("The current version (5) has the same content.");
+      expect(line()?.querySelector("a")).toBeNull();
+      state.fileGets = [];
+      reopen({ id: "a1", filename: "a.md", size: 1, project: project({ file_id: null, latest: null }) });
+      expect(squash(line())).toBe(
+        "The file has since been deleted from the project; this chat keeps the copy it was sent.",
+      );
+      expect(line()?.querySelector("a")).toBeNull();
+      /* Nothing to look up for a deleted file. */
+      expect(state.fileGets).toEqual([]);
+    });
+
+    it("one GET of the file on open adds where it is now after a move or a rename; the same path adds nothing", async () => {
+      state.file = fileAt(["docs"], "decisions.md");
+      open({ id: "a1", filename: "notes/decisions.md", size: 1, project: project() });
+      expect(state.fileGets).toEqual(["p1/f1"]);
+      expect(line()?.querySelector(".now")).toBeNull();
+      await settle();
+      expect(squash(line()?.querySelector(".now"))).toBe("Now “docs/decisions.md”.");
+      state.file = fileAt(["notes"], "choices.md");
+      reopen({ id: "a1", filename: "notes/decisions.md", size: 1, project: project({ latest: 4, newer: true }) });
+      await settle();
+      expect(squash(line())).toBe("A newer version exists (version 4). Open it in Files Now “notes/choices.md”.");
+      state.file = fileAt(["notes"], "decisions.md");
+      reopen({ id: "a1", filename: "notes/decisions.md", size: 1, project: project() });
+      await settle();
+      expect(line()?.querySelector(".now")).toBeNull();
+      /* A label shortened at attach compares by its tail. */
+      state.file = fileAt(["a", "b", "c"], "d.md");
+      reopen({ id: "a1", filename: "…/c/d.md", size: 1, project: project() });
+      await settle();
+      expect(line()?.querySelector(".now")).toBeNull();
+      state.file = fileAt(["a", "x"], "d.md");
+      reopen({ id: "a1", filename: "…/c/d.md", size: 1, project: project() });
+      await settle();
+      expect(squash(line()?.querySelector(".now"))).toBe("Now “a/x/d.md”.");
+    });
+
+    it("a failed GET of the file adds nothing", async () => {
+      state.file = async () => {
+        throw new ApiError(404, "file not found", { detail: "file not found" });
+      };
+      open({ id: "a1", filename: "notes/decisions.md", size: 1, project: project({ latest: 4, newer: true }) });
+      await settle();
+      expect(squash(line())).toBe("A newer version exists (version 4). Open it in Files");
+      expect(line()?.querySelector(".now")).toBeNull();
+    });
+
+    it("Open it in Files closes the viewer, then navigates; a modified click is the browser's", () => {
+      const order: string[] = [];
+      const onnavigate = vi.fn(() => order.push("navigate"));
+      onclose = vi.fn(() => order.push("close"));
+      open({ id: "a1", filename: "a.md", size: 1, project: project({ latest: 4, newer: true }), onnavigate });
+      const link = line()!.querySelector<HTMLAnchorElement>("a")!;
+      const taken = (init: MouseEventInit) => {
+        let prevented = false;
+        const after = (event: Event) => {
+          prevented = event.defaultPrevented;
+          event.preventDefault();
+        };
+        document.addEventListener("click", after);
+        link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...init }));
+        document.removeEventListener("click", after);
+        return prevented;
+      };
+      expect(taken({ ctrlKey: true })).toBe(false);
+      expect(order).toEqual([]);
+      expect(taken({})).toBe(true);
+      expect(order).toEqual(["close", "navigate"]);
+      expect(onnavigate).toHaveBeenCalledWith({ kind: "project", id: "p1", file: "f1" });
+    });
+
+    it("no version line for an upload that owns its bytes, nor an id-only stub", () => {
+      open({ id: "s1", filename: "notes.txt", size: 1, project: null });
+      expect(line()).toBeNull();
+      reopen({ id: "stub" });
+      expect(line()).toBeNull();
+      expect(state.fileGets).toEqual([]);
+    });
   });
 });

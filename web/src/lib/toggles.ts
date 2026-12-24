@@ -120,8 +120,8 @@ export function scopedUid(): Promise<string | null> {
   return storageUid();
 }
 
-/* uid-scoped localStorage for the other bungalow.* keys (NewChat's draft and
- * last-used model). Async because the uid is. */
+/* uid-scoped localStorage for the other bungalow.* keys (NewChat's draft,
+ * title and last-used model). Async because the uid is. */
 export async function readScopedItem(base: string): Promise<string | null> {
   const uid = await storageUid();
   return uid === null ? null : readSync(base, uid);

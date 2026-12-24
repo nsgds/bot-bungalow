@@ -384,6 +384,10 @@ async def test_picker_lists_enabled_models_only(app: FastAPI, client: httpx.Asyn
             "model": "test-model",
             "display_name": "test-model",  # falls back to the model id
             "vision": False,
+            "tools": False,
+            "tool_pictures": False,
+            "tool_writes": False,
+            "picture_tokens": 1024,  # unmeasured: the fixed estimate
             "live": True,
             # A bare row is the Always-on preset (no composer control).
             "reasoning": {"shape": "none", "levels": ["on"], "default": "on"},
@@ -391,19 +395,43 @@ async def test_picker_lists_enabled_models_only(app: FastAPI, client: httpx.Asyn
     ]
 
 
-async def test_picker_display_name_and_vision_come_from_settings(
+async def test_picker_display_name_vision_and_tools_come_from_settings(
     app: FastAPI, client: httpx.AsyncClient
 ) -> None:
     await seed_model(app)
     await _exec(
         app,
-        "UPDATE model_settings SET display_name = 'Friendly', vision = 1 WHERE model = ?",
+        "UPDATE model_settings SET display_name = 'Friendly', vision = 1, tools = 1,"
+        " tool_pictures = 1, picture_tokens = 3700 WHERE model = ?",
         "test-model",
     )
     response = await client.get("/api/models", headers=as_user("alice"))
     entry = response.json()[0]
     assert entry["display_name"] == "Friendly"
     assert entry["vision"] is True
+    assert entry["tools"] is True
+    assert entry["tool_pictures"] is True
+    assert entry["picture_tokens"] == 3700
+    # A measured figure under the estimate still counts as the estimate.
+    await _exec(app, "UPDATE model_settings SET picture_tokens = 270 WHERE model = ?", "test-model")
+    entry = (await client.get("/api/models", headers=as_user("alice"))).json()[0]
+    assert entry["picture_tokens"] == 1024
+    # Tool pictures as offered: never without vision (or tools).
+    for off in ("vision", "tools"):
+        await _exec(app, f"UPDATE model_settings SET {off} = 0 WHERE model = ?", "test-model")
+        entry = (await client.get("/api/models", headers=as_user("alice"))).json()[0]
+        assert entry["tool_pictures"] is False
+        await _exec(app, f"UPDATE model_settings SET {off} = 1 WHERE model = ?", "test-model")
+    # Writes as offered: tools on an endpoint that reports usage.
+    entry = (await client.get("/api/models", headers=as_user("alice"))).json()[0]
+    assert entry["tool_writes"] is True
+    await _exec(app, "UPDATE endpoints SET send_include_usage = 0")
+    entry = (await client.get("/api/models", headers=as_user("alice"))).json()[0]
+    assert (entry["tools"], entry["tool_writes"]) == (True, False)
+    await _exec(app, "UPDATE endpoints SET send_include_usage = 1")
+    await _exec(app, "UPDATE model_settings SET tools = 0")
+    entry = (await client.get("/api/models", headers=as_user("alice"))).json()[0]
+    assert entry["tool_writes"] is False
 
 
 async def test_unparseable_base_url_row_degrades_not_500(

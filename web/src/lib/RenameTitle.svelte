@@ -5,7 +5,16 @@
    * is the parent's `onsave`; a rejection shows a short error here. */
   import { tick } from "svelte";
 
-  let { title, onsave }: { title: string; onsave: (title: string) => Promise<void> } = $props();
+  let {
+    title,
+    onsave,
+    kind = "conversation",
+  }: {
+    title: string;
+    onsave: (title: string) => Promise<void>;
+    /* What is being renamed, for the controls' names. */
+    kind?: "conversation" | "project";
+  } = $props();
 
   let editing = $state(false);
   let draft = $state("");
@@ -67,7 +76,7 @@
     class="rename"
     bind:this={input}
     bind:value={draft}
-    aria-label="Conversation title"
+    aria-label={kind === "project" ? "Project name" : "Conversation title"}
     onkeydown={onkeydown}
     onblur={() => commit(false)}
   />
@@ -77,7 +86,12 @@
       {title}
     </button>
   </h1>
-  <button class="pencil" type="button" aria-label="Rename conversation" onclick={start}>
+  <button
+    class="pencil"
+    type="button"
+    aria-label={kind === "project" ? "Rename project" : "Rename conversation"}
+    onclick={start}
+  >
     <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
       <path
         d="M11.3 2.3a1 1 0 0 1 1.4 0l1 1a1 1 0 0 1 0 1.4L6 12.4l-3 .6.6-3z"
@@ -94,8 +108,10 @@
 {/if}
 
 <style>
+  /* The button's padding is offset on the heading: negative margins on the
+   * button left the heading too narrow for it and cut every title short. */
   h1 {
-    margin: 0;
+    margin: 0 0 0 -0.3rem;
     min-width: 0;
     font-size: 1rem;
     font-weight: 600;
@@ -109,7 +125,7 @@
     background: none;
     border: 0;
     padding: 0.1rem 0.3rem;
-    margin: 0 -0.3rem;
+    margin: 0;
     border-radius: 6px;
     color: inherit;
     font: inherit;

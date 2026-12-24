@@ -9,9 +9,17 @@
     type SystemPromptSnapshot,
     type UploadResult,
   } from "./api";
-  import { partitionForModel, type UploadTarget } from "./attachments";
+  import {
+    baseName,
+    isProjectAttachment,
+    partitionForModel,
+    PICTURE_TOKENS_FLOOR,
+    type ProjectAttach,
+    type UploadTarget,
+  } from "./attachments";
   import Composer from "./Composer.svelte";
   import { describeApiError, sortByName } from "./format";
+  import { messagingOfModel, type MentionContext } from "./mentions";
   import { resolveLevel } from "./reasoningControl";
   import { build, plainLeftClick } from "./router";
   import {
@@ -27,6 +35,10 @@
     isAdmin,
     oncreated,
     navigate = undefined,
+    projectId = null,
+    chats = null,
+    chatsFailed = false,
+    onrefreshchats = undefined,
   }: {
     models: ModelOption[] | null;
     isAdmin: boolean;
@@ -43,6 +55,15 @@
     /* In-app routing for the admin empty state's link; without it the link
      * is a plain navigation (the SPA fallback serves it). */
     navigate?: ((path: string) => void) | undefined;
+    /* A new chat in this project, with its own last model, draft and title. */
+    projectId?: string | null;
+    /* That project's chats, newest first (the shell's list), for the @
+     * picker; null while unknown. */
+    chats?: readonly Conversation[] | null;
+    /* That list's last load failed. */
+    chatsFailed?: boolean;
+    /* Asks the shell for that list afresh (the picker opening). */
+    onrefreshchats?: (() => void) | undefined;
   } = $props();
 
   /* Both keys are uid-scoped through toggles.ts's storage helpers — a
@@ -52,6 +73,15 @@
   /* No conversation row exists yet, so this draft is localStorage-only —
    * server-synced drafts start once the conversation does (ChatView). */
   const NEW_DRAFT_KEY = "bungalow.newChatDraft";
+  /* The typed title rides beside the draft, same scoping and lifetime. */
+  const NEW_TITLE_KEY = "bungalow.newChatTitle";
+  /* A project's new-chat page keeps its own of each; the model falls back
+   * to the user's last one. Fixed for the component's life (the shell
+   * keys it on the project). */
+  const perProject = (base: string) => (projectId === null ? base : `${base}.project.${projectId}`);
+  const modelKey = untrack(() => perProject(LAST_MODEL_KEY));
+  const draftKey = untrack(() => perProject(NEW_DRAFT_KEY));
+  const titleKey = untrack(() => perProject(NEW_TITLE_KEY));
   /* M3 remembered the last-used system prompt under this key; since M3.5 a
    * new chat starts at None (a pinned prompt changes how the assistant
    * behaves — a heavier inheritance than the model). The key is cleared on
@@ -61,11 +91,15 @@
    * here so the refusal names the field instead of arriving as a bare 422. */
   const PROMPT_NAME_MAX = 80;
   const PROMPT_BODY_MAX = 32000;
+  /* The server's TITLE_MAX_CHARS. */
+  const TITLE_MAX = 60;
 
   /* The <select>'s value: None, a library row, or a one-off custom. */
   type Choice = "" | "custom" | `preset:${string}` | `mine:${string}`;
 
   let draft = $state("");
+  /* Optional; blank leaves the title to the first message. */
+  let title = $state("");
   /* Uploaded-and-ready attachments. Not persisted with the draft: the
    * ids are validated per model and the server janitor reaps unlinked
    * uploads after 24h, so a restored list could be stale either way. */
@@ -80,6 +114,9 @@
    * remembered anywhere — the model memory covers the model, not its level. */
   let reasoningLevel = $state<string | null>(null);
   let lastModel = $state<string | null>(null);
+  /* On a project's page: the user's own last model, tried when the
+   * project's remembered one is no longer offered. */
+  let fallbackModel = $state<string | null>(null);
   /* Reads wait on the uid (/api/me); nothing is persisted before the initial
    * restore lands, so the boot-time "" cannot clobber a stored draft. */
   let storageLoaded = $state(false);
@@ -166,13 +203,17 @@
    * storage. The composer stays hidden until models load — about when the
    * uid lands — so the late seed is rarely visible. */
   async function restore() {
-    const [storedDraft, storedModel, storedToggles] = await Promise.all([
-      readScopedItem(NEW_DRAFT_KEY),
-      readScopedItem(LAST_MODEL_KEY),
+    const [storedDraft, storedTitle, storedModel, userModel, storedToggles] = await Promise.all([
+      readScopedItem(draftKey),
+      readScopedItem(titleKey),
+      readScopedItem(modelKey),
+      modelKey === LAST_MODEL_KEY ? Promise.resolve(null) : readScopedItem(LAST_MODEL_KEY),
       loadStoredToggles(),
     ]);
     if (storedDraft !== null && draft === "") draft = storedDraft;
+    if (storedTitle !== null && title === "") title = storedTitle;
     lastModel = storedModel;
+    fallbackModel = userModel;
     toggles = storedToggles;
     storageLoaded = true;
     void writeScopedItem(LEGACY_LAST_PROMPT_KEY, null);
@@ -193,7 +234,16 @@
     const value = draft;
     if (!storageLoaded) return;
     const timer = setTimeout(() => {
-      void writeScopedItem(NEW_DRAFT_KEY, value === "" ? null : value);
+      void writeScopedItem(draftKey, value === "" ? null : value);
+    }, 300);
+    return () => clearTimeout(timer);
+  });
+
+  $effect(() => {
+    const value = title;
+    if (!storageLoaded) return;
+    const timer = setTimeout(() => {
+      void writeScopedItem(titleKey, value.trim() === "" ? null : value);
     }, 300);
     return () => clearTimeout(timer);
   });
@@ -222,7 +272,9 @@
     if (listing === null || !storageLoaded) return;
     if (selected !== "" && liveModels.some((option) => keyOf(option) === selected)) return;
     const candidate =
-      liveModels.find((option) => keyOf(option) === lastModel) ?? liveModels[0];
+      liveModels.find((option) => keyOf(option) === lastModel) ??
+      liveModels.find((option) => keyOf(option) === fallbackModel) ??
+      liveModels[0];
     if (candidate) selected = keyOf(candidate);
   });
 
@@ -312,8 +364,42 @@
       : { endpoint_id: selectedModel.endpoint_id, model: selectedModel.model },
   );
   const vision = $derived(selectedModel?.vision ?? false);
+  const pictureTokens = $derived(selectedModel?.picture_tokens ?? PICTURE_TOKENS_FLOOR);
+  /* On a project's page files are saved into the project and attached for
+   * the picked model. */
+  const projectAttach = $derived<ProjectAttach | null>(
+    projectId !== null && uploadTarget !== null ? { projectId, target: uploadTarget } : null,
+  );
   /* The picked option's reasoning config drives the composer's control. */
   const reasoning = $derived(selectedModel?.reasoning ?? null);
+  /* On a project's page, a first message may mention the project's chats:
+   * whether the new chat can message them follows the picked model. */
+  const mentions = $derived<MentionContext | null>(
+    projectId === null
+      ? null
+      : {
+          chats,
+          failed: chatsFailed,
+          self: null,
+          messaging: messagingOfModel(selectedModel),
+          refresh: onrefreshchats,
+        },
+  );
+  /* On a project's page: whether the picked model reads the project's
+   * files itself, changes them too (its server reports reply length), and
+   * sees their pictures — offered only with vision too (nothing when the
+   * list doesn't say). */
+  const toolsHint = $derived.by((): string | null => {
+    if (projectId === null || typeof selectedModel?.tools !== "boolean") return null;
+    if (!selectedModel.tools) return "Can't read files on its own; attach them with the paperclip.";
+    const pictures = selectedModel.tool_pictures === true && selectedModel.vision === true;
+    if (selectedModel.tool_writes === true) {
+      return pictures
+        ? "Reads and changes this project's files, and sees pictures."
+        : "Reads and changes this project's files on its own.";
+    }
+    return pictures ? "Reads this project's files and sees pictures." : "Reads this project's files on its own.";
+  });
 
   /* Re-seed the level from the picked option's default on every picker
    * change (the preselect included). Keyed on the pick and the config's
@@ -332,17 +418,23 @@
   /* Switching to a model without vision drops the images already uploaded
    * (the server would 422 them at send); text files ride along to any
    * model. Tracks only the vision flag — attachments are read untracked so
-   * an upload landing does not re-run this. */
+   * an upload landing does not re-run this. A project file only leaves the
+   * message: it stays in the project. */
   $effect(() => {
     const canSee = vision;
     untrack(() => {
       const { kept, dropped } = partitionForModel(attachments, canSee);
       if (dropped.length === 0) return;
       attachments = kept;
-      notice =
-        dropped.length === 1
-          ? `Removed ${dropped[0].filename} — this model can't see images.`
-          : `Removed ${dropped.length} images — this model can't see images.`;
+      const one = dropped.length === 1;
+      const stays = !dropped.every(isProjectAttachment)
+        ? ""
+        : one
+          ? " It stays in the project's files."
+          : " They stay in the project's files.";
+      notice = one
+        ? `Removed ${baseName(dropped[0].filename)} — this model can't see images.${stays}`
+        : `Removed ${dropped.length} images — this model can't see images.${stays}`;
     });
   });
 
@@ -401,12 +493,16 @@
           selectedModel.endpoint_id,
           selectedModel.model,
           snapshot,
+          title.trim() === "" ? null : title.trim(),
+          projectId,
         );
       } catch (cause) {
         throw new Error(describeApiError(cause, "Could not start the conversation"));
       }
-      void writeScopedItem(LAST_MODEL_KEY, keyOf(selectedModel));
-      void writeScopedItem(NEW_DRAFT_KEY, null);
+      void writeScopedItem(modelKey, keyOf(selectedModel));
+      void writeScopedItem(draftKey, null);
+      void writeScopedItem(titleKey, null);
+      title = ""; // a debounced write still pending would put it back
       oncreated(conversation, content, attachmentIds, level);
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
@@ -432,13 +528,20 @@
     {:else}
       <div class="picker">
         <label for="model-select">Model</label>
-        <select id="model-select" bind:value={selected}>
+        <select
+          id="model-select"
+          bind:value={selected}
+          aria-describedby={toolsHint === null ? undefined : "model-tools-hint"}
+        >
           {#each liveModels as option (keyOf(option))}
             <option value={keyOf(option)}>{label(option)}</option>
           {/each}
         </select>
         {#if liveModels.length === 0}
           <p class="hint">All models are currently unavailable.</p>
+        {/if}
+        {#if toolsHint !== null}
+          <p class="hint tools-hint" id="model-tools-hint">{toolsHint}</p>
         {/if}
 
         <label for="prompt-select">System prompt</label>
@@ -504,6 +607,16 @@
             </div>
           {/if}
         {/if}
+
+        <label for="title-input">Title</label>
+        <input
+          id="title-input"
+          class="title-field"
+          type="text"
+          placeholder="Optional — defaults to your first message"
+          maxlength={TITLE_MAX}
+          bind:value={title}
+        />
       </div>
     {/if}
   </div>
@@ -530,7 +643,10 @@
         {reasoning}
         bind:reasoningLevel
         {uploadTarget}
+        project={projectAttach}
         {vision}
+        {pictureTokens}
+        {mentions}
         disabled={selectedModel === null}
         {busy}
         placeholder="Send a message to start"
@@ -600,7 +716,8 @@
 
   select,
   .preview,
-  .name {
+  .name,
+  .title-field {
     background: var(--bg-elev);
     color: var(--fg);
     border: 1px solid var(--border);
@@ -611,7 +728,8 @@
 
   select:focus,
   .preview:focus,
-  .name:focus {
+  .name:focus,
+  .title-field:focus {
     outline: none;
     border-color: var(--accent);
   }
@@ -666,6 +784,12 @@
 
   .picker .hint {
     margin: 0;
+  }
+
+  .picker .tools-hint {
+    max-width: none;
+    text-align: left;
+    font-size: 0.85rem;
   }
 
   .bottom {

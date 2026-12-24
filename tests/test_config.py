@@ -10,6 +10,7 @@ fallback admins — test_auth pins both — and ``BUNGALOW_DATA_DIR`` is read
 literally, so an empty value names the current directory (an explicit path
 never falls back)."""
 
+import re
 from pathlib import Path
 
 import httpx
@@ -37,6 +38,9 @@ EMPTY_MEANS_DEFAULT: list[tuple[str, str, object, str, object]] = [
     ("BUNGALOW_MAX_IMAGE_DIM", "max_image_dim", 2048, "1024", 1024),
     ("BUNGALOW_PDF_MAX_PAGES", "pdf_max_pages", 20, "7", 7),
     ("BUNGALOW_MAX_BODY_KB", "max_body_kb", 256, "64", 64),
+    ("BUNGALOW_PROJECT_FILE_MAX_MB", "project_file_max_mb", 1024, "10", 10),
+    ("BUNGALOW_PROJECT_QUOTA_MB", "project_quota_mb", 10240, "100", 100),
+    ("BUNGALOW_MIN_FREE_DISK_MB", "min_free_disk_mb", 20480, "8192", 8192),
     # The header NAME defaults; the secret itself is off when empty
     # (test_auth pins that beside the other meaningful empties).
     (
@@ -119,7 +123,13 @@ async def test_identity_resolves_under_each_empty_header_setting(tmp_path: Path,
     # With no groups header: the separator path must not raise.
     response = await _me(settings, as_user("u-alice"))
     assert response.status_code == 200
-    assert response.json() == {"uid": "u-alice", "username": "u-alice", "is_admin": False}
+    assert response.json() == {
+        "uid": "u-alice",
+        "username": "u-alice",
+        "is_admin": False,
+        "may_create_projects": True,
+        "modes": {"project": False},
+    }
     # With a groups header naming the admin group: the control that the
     # default separator really is in force and admin is still reachable.
     response = await _me(settings, as_user("u-alice", groups=["admins", "users"]))
@@ -133,3 +143,29 @@ async def test_headerless_stays_401_with_defaults_restored(tmp_path: Path) -> No
     settings = _settings_from_env(tmp_path, BUNGALOW_UID_HEADER="")
     assert (await _me(settings, {})).status_code == 401
     assert (await _me(settings, {UID_HEADER: ""})).status_code == 401
+
+
+# Read by config.py but deliberately not passed through by compose.yml.
+NOT_IN_COMPOSE: frozenset[str] = frozenset()
+
+
+def test_compose_passes_every_variable_config_reads() -> None:
+    # compose.yml's environment is an allow-list: a variable missing from it
+    # never reaches the container, however the operator sets it.
+    root = Path(__file__).resolve().parent.parent
+    read = set(re.findall(r'"(BUNGALOW_[A-Z0-9_]+)"', (root / "bungalow/config.py").read_text()))
+    compose = (root / "compose.yml").read_text()
+    passed = set(re.findall(r"^\s+- (BUNGALOW_[A-Z0-9_]+)\s*$", compose, re.MULTILINE))
+    assert "BUNGALOW_MAX_TOOL_STEPS" in read  # control: the scan finds the reads
+    assert read - NOT_IN_COMPOSE - passed == set()
+
+
+def test_compose_rotates_the_container_log() -> None:
+    # json-file's default never rotates; the block is read as compose lays it out.
+    compose = (Path(__file__).resolve().parent.parent / "compose.yml").read_text()
+    block = re.search(r"^    logging:\n((?:      .*\n)+)", compose, re.MULTILINE)
+    assert block is not None
+    body = block.group(1)
+    assert re.search(r"^      driver: json-file$", body, re.MULTILINE)
+    assert re.search(r'^        max-size: "10m"$', body, re.MULTILINE)
+    assert re.search(r'^        max-file: "5"$', body, re.MULTILINE)

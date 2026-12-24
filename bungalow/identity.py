@@ -30,6 +30,7 @@ class Identity:
     uid: str
     username: str
     is_admin: bool
+    may_create_projects: bool = True
 
 
 def _require_proxy_secret(request: Request, settings: Settings) -> None:
@@ -64,7 +65,11 @@ def _resolve_headers(request: Request, settings: Settings) -> Identity:
     is_admin = (
         bool(settings.admin_group) and settings.admin_group in groups
     ) or uid in settings.admin_users
-    return Identity(uid=uid, username=username, is_admin=is_admin)
+    # Empty means everyone, like every empty-string setting.
+    may_create_projects = not settings.projects_group or settings.projects_group in groups
+    return Identity(
+        uid=uid, username=username, is_admin=is_admin, may_create_projects=may_create_projects
+    )
 
 
 async def _upsert_user(db: aiosqlite.Connection, identity: Identity) -> None:
@@ -101,6 +106,8 @@ async def resolve_identity(request: Request, db: DbConnection) -> Identity:
     groups or uid is in ``settings.admin_users`` (empty admin_group ⇒ no group
     grants admin) — evaluated from the live request headers every time, never
     from the DB (``users.is_seen_admin`` is a display cache only).
+    ``may_create_projects`` is true when ``settings.projects_group`` is empty
+    or among the groups (always true in single-user mode).
 
     Side effect (both modes, one shared code path): lazy upsert into ``users``
     — insert on first sight, otherwise refresh username, is_seen_admin, and

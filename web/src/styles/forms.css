@@ -99,7 +99,8 @@
   min-width: 0;
 }
 
-.forms input:focus,
+/* Not a checkbox: its border can't show focus, so it keeps the browser's ring. */
+.forms input:not([type="checkbox"]):focus,
 .forms textarea:focus {
   outline: none;
   border-color: var(--accent);

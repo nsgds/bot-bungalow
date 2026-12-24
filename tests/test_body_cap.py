@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
-from conftest import app_with, as_user, seed_model, upload_attachment
+from conftest import UPLOAD_HEADERS, app_with, as_user, seed_model, upload_attachment
 from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 
@@ -140,3 +140,32 @@ async def test_multipart_upload_route_keeps_its_own_cap(
             headers={**as_user("alice"), **JSON},
         )
         assert response.status_code == 413
+
+
+async def test_only_a_real_upload_skips_the_cap(tmp_path: Path, fake_openai: FakeOpenAI) -> None:
+    """M9.2a: the cap is skipped for an upload route only with that route's
+    own Content-Type AND the upload header. JSON at the attachment route is
+    capped like any other body, and the stream route's real uploads are not
+    (they count against their declared length, the per-file cap and the
+    quota)."""
+    async with app_with(tmp_path, fake_openai, max_body_kb=1) as (_, client):
+        big_json = json.dumps({"file": "a" * 3000}).encode()
+        capped = await client.post(
+            "/api/attachments", content=big_json, headers={**as_user("alice"), **JSON}
+        )
+        assert capped.status_code == 413  # the route itself would answer 400
+        assert capped.json() == {"detail": BODY_TOO_LARGE_DETAIL}
+        project = await client.post("/api/projects", json={"name": "P"}, headers=as_user("alice"))
+        url = f"/api/projects/{project.json()['id']}/files"
+        uploaded = await client.post(
+            url,
+            content=b"a" * 3000,
+            headers={
+                **as_user("alice"),
+                **UPLOAD_HEADERS,
+                "Content-Type": "application/octet-stream",
+                "X-Bungalow-Filename": "big.txt",
+            },
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        assert uploaded.json()["entry"]["size"] == 3000

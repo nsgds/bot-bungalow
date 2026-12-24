@@ -5,6 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  relativeTime,
   dayKey,
   isSameLocalDay,
   noteServerDate,
@@ -107,5 +108,51 @@ describe("local-day helpers (M3 separators)", () => {
     expect(thisYear).toMatch(/20/); // the day of month is in there, whatever the locale order
     const lastYear = separatorLabel(local(2025, 4, 20, 12), now);
     expect(lastYear).toMatch(/\b2025\b/);
+  });
+});
+
+describe("relativeTime", () => {
+  const now = new Date(2026, 8, 25, 15, 0, 0); // Fri 25 Sep 2026, 15:00 local
+
+  function at(y: number, m: number, d: number, h: number, min = 0): string {
+    return new Date(y, m, d, h, min).toISOString();
+  }
+
+  it("counts minutes, then hours within the same day", () => {
+    expect(relativeTime(at(2026, 8, 25, 14, 59), now)).toBe("1 min ago");
+    expect(relativeTime(new Date(now.getTime() - 20_000).toISOString(), now)).toBe("just now");
+    expect(relativeTime(at(2026, 8, 25, 12, 0), now)).toBe("3 h ago");
+    expect(relativeTime(at(2026, 8, 25, 0, 30), now)).toBe("14 h ago");
+  });
+
+  it("names yesterday, then a weekday within the week, then the date", () => {
+    expect(relativeTime(at(2026, 8, 24, 23, 0), now)).toBe("Yesterday");
+    expect(relativeTime(at(2026, 8, 21, 9, 0), now)).toBe(
+      new Date(2026, 8, 21).toLocaleDateString(undefined, { weekday: "short" }),
+    );
+    expect(relativeTime(at(2026, 8, 10, 9, 0), now)).toBe(
+      new Date(2026, 8, 10).toLocaleDateString(undefined, { month: "short", day: "numeric" }),
+    );
+  });
+
+  it("spells out the year of a date in another year, so last year's never reads as upcoming", () => {
+    const label = relativeTime(at(2025, 8, 26, 9, 0), now);
+    expect(label).toMatch(/\b2025\b/);
+    expect(label).toBe(
+      new Date(2025, 8, 26).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }),
+    );
+    expect(relativeTime(at(2026, 0, 2, 9, 0), now)).not.toMatch(/\b2026\b/);
+  });
+
+  it("measures against the server's clock by default, not a skewed device's", () => {
+    const started = new Date(Date.now() - 30_000).toISOString();
+    expect(relativeTime(started)).toBe("just now");
+    /* The device runs ten minutes slow: the server is ahead. */
+    noteServerDate(new Date(Date.now() + 10 * 60_000).toUTCString());
+    try {
+      expect(relativeTime(started)).toBe("10 min ago");
+    } finally {
+      noteServerDate(new Date(Date.now()).toUTCString());
+    }
   });
 });

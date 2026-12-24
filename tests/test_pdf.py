@@ -95,6 +95,7 @@ async def test_a_pdf_becomes_a_document_row_plus_one_image_row_per_page(
     assert body["token_estimate"] == 3 * attachments.IMAGE_TOKEN_ESTIMATE
     assert body["source_id"] is None and body["page"] is None
     assert [p["page"] for p in body["pages"]] == [1, 2, 3]
+    assert body["project"] is None
     document = (await rows(app, "SELECT * FROM attachments WHERE id = ?", body["id"]))[0]
     assert document["kind"] == "document" and document["message_id"] is None
     assert document["stored_path"].endswith(".pdf")
@@ -183,8 +184,8 @@ async def test_renders_are_bounded_app_wide(
     await seed(app)
     real = pdf.worker_argv
 
-    def slow(source: Path, out_dir: Path, max_dim: int, max_pages: int) -> list[str]:
-        argv = real(source, out_dir, max_dim, max_pages)
+    def slow(source: Path, out_dir: Path, max_dim: int, max_pages: int, *mode: Any) -> list[str]:
+        argv = real(source, out_dir, max_dim, max_pages, *mode)
         return ["sh", "-c", "sleep 0.4; exec \"$@\"", "sh", *argv]
 
     monkeypatch.setattr(pdf, "worker_argv", slow)
@@ -398,7 +399,7 @@ async def test_the_janitor_sweeps_pages_with_their_document(
         removed = await attachments.sweep_orphans(db, app.state.settings.data_dir)
     finally:
         await db.close()
-    assert removed == 3
+    assert removed["count"] == 3
     assert await rows(app, "SELECT id FROM attachments") == []
     assert stored_files(app) == []
     assert body["pages"]

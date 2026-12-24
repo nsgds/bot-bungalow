@@ -10,14 +10,28 @@
    * a strip of its first pages — that opens the one-page viewer; its pages
    * are gathered under it by `groupAttachments` and not listed twice.
    * `filename` is the client's display name, sanitized server-side; the
-   * stored name is the server id, so nothing here exposes a path. */
+   * stored name is the server id, so nothing here exposes a storage path.
+   * A project file's `filename` is its path in the project when attached:
+   * the base name is shown, the path is the title. Under one that is out of
+   * date, or whose file was deleted, one muted line says so; nothing under
+   * a current one. A tool's PDF may hold only some pages: the card then
+   * says which ("pages 5–8 of 200") and every page opens at its own
+   * number. */
   import { attachmentUrl, type Attachment, type PageRef } from "./api";
-  import { type DocumentGroup, formatSize, groupAttachments, pageCount } from "./attachments";
+  import { baseName, type DocumentGroup, formatSize, groupAttachments, pageSetLabel } from "./attachments";
   import Icon from "./Icon.svelte";
   import PdfViewer from "./PdfViewer.svelte";
+  import { build, plainLeftClick, type Route } from "./router";
   import TextAttachmentViewer from "./TextAttachmentViewer.svelte";
 
-  let { attachments }: { attachments: Array<Attachment & { pages?: PageRef[] }> } = $props();
+  let {
+    attachments,
+    onnavigate = undefined,
+  }: {
+    attachments: Array<Attachment & { pages?: PageRef[] }>;
+    /* The shell's in-app navigation, for "Open in Files". */
+    onnavigate?: ((route: Route) => void) | undefined;
+  } = $props();
 
   const grouped = $derived(groupAttachments(attachments));
 
@@ -27,10 +41,67 @@
   let reading = $state<{ group: DocumentGroup; page: number } | null>(null);
 
   const STRIP = 4;
+
+  /* The muted line a project attachment needs: its file deleted (no
+   * route), or a newer version (the file's route); null for a current one
+   * and for an upload that owns its bytes. */
+  function captionOf(attachment: Attachment): { route: Route | null } | null {
+    const project = attachment.project;
+    if (project === undefined || project === null) return null;
+    if (project.file_id === null) return { route: null };
+    if (!project.newer) return null;
+    return { route: { kind: "project", id: project.project_id, file: project.file_id } };
+  }
+
+  function follow(event: MouseEvent, route: Route): void {
+    if (onnavigate === undefined || !plainLeftClick(event)) return;
+    event.preventDefault();
+    onnavigate(route);
+  }
 </script>
+
+{#snippet caption(attachment: Attachment, note: { route: Route | null })}
+  {#if note.route === null}
+    <p class="caption">Deleted from the project</p>
+  {:else}
+    {@const route = note.route}
+    <p class="caption">
+      A newer version exists ·
+      <a href={build(route)} onclick={(event) => follow(event, route)}
+        >Open in Files<span class="sr-only">: {baseName(attachment.filename)}</span></a
+      >
+    </p>
+  {/if}
+{/snippet}
+
+{#snippet item(attachment: Attachment)}
+  {#if attachment.kind === "image"}
+    <a
+      class="thumb"
+      href={attachmentUrl(attachment.id)}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={attachment.filename}
+    >
+      <img src={attachmentUrl(attachment.id)} alt={baseName(attachment.filename)} loading="lazy" />
+    </a>
+  {:else}
+    <button
+      type="button"
+      class="chip"
+      title={attachment.filename}
+      onclick={() => (viewing = attachment)}
+    >
+      <Icon name="file" />
+      <span class="name">{baseName(attachment.filename)}</span>
+      <span class="size">· {formatSize(attachment.size)}</span>
+    </button>
+  {/if}
+{/snippet}
 
 <div class="attachments">
   {#each grouped.documents as group (group.document.id)}
+    {@const note = captionOf(group.document)}
     <div class="document">
       <button
         type="button"
@@ -39,11 +110,11 @@
         onclick={() => (reading = { group, page: 1 })}
       >
         <Icon name="file" />
-        <span class="name">{group.document.filename}</span>
-        <span class="size">· {pageCount(group.pages.length)}</span>
+        <span class="name">{baseName(group.document.filename)}</span>
+        <span class="size">· {pageSetLabel(group)}</span>
       </button>
       {#if group.pages.length > 0}
-        <div class="strip" role="group" aria-label={`Pages of ${group.document.filename}`}>
+        <div class="strip" role="group" aria-label={`Pages of ${baseName(group.document.filename)}`}>
           {#each group.pages.slice(0, STRIP) as page (page.id)}
             <button
               type="button"
@@ -58,37 +129,27 @@
             <button
               type="button"
               class="more"
-              onclick={() => (reading = { group, page: STRIP + 1 })}
+              onclick={() => (reading = { group, page: group.pages[STRIP].page ?? STRIP + 1 })}
             >
               +{group.pages.length - STRIP} more
             </button>
           {/if}
         </div>
       {/if}
+      {#if note !== null}
+        {@render caption(group.document, note)}
+      {/if}
     </div>
   {/each}
   {#each grouped.others as attachment (attachment.id)}
-    {#if attachment.kind === "image"}
-      <a
-        class="thumb"
-        href={attachmentUrl(attachment.id)}
-        target="_blank"
-        rel="noopener noreferrer"
-        title={attachment.filename}
-      >
-        <img src={attachmentUrl(attachment.id)} alt={attachment.filename} loading="lazy" />
-      </a>
+    {@const note = captionOf(attachment)}
+    {#if note === null}
+      {@render item(attachment)}
     {:else}
-      <button
-        type="button"
-        class="chip"
-        title={attachment.filename}
-        onclick={() => (viewing = attachment)}
-      >
-        <Icon name="file" />
-        <span class="name">{attachment.filename}</span>
-        <span class="size">· {formatSize(attachment.size)}</span>
-      </button>
+      <div class="captioned">
+        {@render item(attachment)}
+        {@render caption(attachment, note)}
+      </div>
     {/if}
   {/each}
 </div>
@@ -97,7 +158,9 @@
     id={viewing.id}
     filename={viewing.filename}
     size={viewing.size}
+    project={viewing.project ?? null}
     onclose={() => (viewing = null)}
+    {onnavigate}
   />
 {/if}
 {#if reading !== null}
@@ -106,6 +169,7 @@
     pages={reading.group.pages}
     start={reading.page}
     onclose={() => (reading = null)}
+    {onnavigate}
   />
 {/if}
 
@@ -220,5 +284,34 @@
     font: inherit;
     font-size: 0.75rem;
     cursor: pointer;
+  }
+
+  /* An attachment with its caption under it, the pair one flex item. */
+  .captioned {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.2rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .caption {
+    margin: 0;
+    font-size: 0.75rem;
+    color: var(--fg-dim);
+  }
+
+  .caption a {
+    color: var(--accent-text);
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 </style>

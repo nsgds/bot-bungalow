@@ -3,8 +3,8 @@
  * and TextEncoder as globals. */
 
 import { describe, expect, it } from "vitest";
-import type { StreamEvent } from "./api";
-import { parseSSE } from "./sse";
+import type { FeedEvent, StreamEvent } from "./api";
+import { EVENT_TYPES, FEED_EVENT_TYPES, parseSSE, TERMINAL_TYPES } from "./sse";
 
 const encoder = new TextEncoder();
 
@@ -152,6 +152,39 @@ describe("parseSSE event vocabulary", () => {
     const events = await collect([": ping\n\n" + frame({ type: "content", text: "x" })]);
     expect(events).toEqual([{ type: "content", text: "x" }]);
   });
+
+  it("yields a tool turn's step, tool_call and tool_result; an unknown type is still dropped", async () => {
+    const step = { type: "step", n: 1, limit: 20 };
+    const call = { type: "tool_call", step: 1, index: 0, call_id: "call_a", name: "read_file", summary: "Reading a.md" };
+    const result = { type: "tool_result", step: 1, call_id: "call_a", row_id: "r1", ok: true, summary: "Read a.md" };
+    const events = await collect([
+      frame(call) + frame({ type: "tool_progress", step: 1 }) + frame(result) + frame(step),
+    ]);
+    expect(events).toEqual([call, result, step]);
+  });
+
+  it("passes a write's change, a deferred call, the terminals' files and the earlier-reply notice through whole", async () => {
+    const changed = { type: "tool_result", step: 1, call_id: "a", row_id: "r1", ok: true, summary: "Edited a.md", change: { file_id: "f1", action: "edited" } };
+    const deferred = { type: "tool_result", step: 1, call_id: "b", row_id: "r2", ok: false, summary: "Read b.md", deferred: true };
+    const earlier = { type: "notice", code: "earlier_reply_undone", files: { undone: [{ file_id: "f1", path: "a.md" }] } };
+    const cancelled = { type: "cancelled", draft: "hi", steps: 1, files: { removed: [{ file_id: "f2", path: "n.md" }] } };
+    const pending = { type: "error", error: "step_limit", status: null, code: null, detail: "x", files_pending: true };
+    const events = await collect([frame(earlier) + frame(changed) + frame(deferred) + frame(cancelled) + frame(pending)]);
+    expect(events).toEqual([earlier, changed, deferred, cancelled, pending]);
+  });
+
+  it("lists the four terminals among the types, and nothing else as one", () => {
+    expect([...TERMINAL_TYPES].sort()).toEqual(["cancelled", "compacted", "done", "error"]);
+    expect([...TERMINAL_TYPES].every((type) => EVENT_TYPES.has(type))).toBe(true);
+    expect([...EVENT_TYPES].filter((type) => !TERMINAL_TYPES.has(type)).sort()).toEqual([
+      "content",
+      "notice",
+      "reasoning",
+      "step",
+      "tool_call",
+      "tool_result",
+    ]);
+  });
 });
 
 describe("parseSSE stream close", () => {
@@ -190,5 +223,63 @@ describe("parseSSE stream close", () => {
       break; // abandon the generator mid-stream
     }
     expect(cancelled).toBe(true);
+  });
+});
+
+describe("parseSSE with another vocabulary (the activity feed)", () => {
+  async function collectFeed(chunks: string[]): Promise<FeedEvent[]> {
+    const events: FeedEvent[] = [];
+    for await (const event of parseSSE<FeedEvent>(streamOf(chunks), FEED_EVENT_TYPES)) events.push(event);
+    return events;
+  }
+
+  it("yields every feed type, the snapshot first, and skips pings; the design's other names are not the feed's", async () => {
+    const events = await collectFeed([
+      frame({ type: "snapshot", projects: {}, chats: {} }) +
+        ": ping\n\n" +
+        frame({ type: "turn_started", project: "p1", chat: "c1", origin: "auto", for: null, generation_id: "g1" }) +
+        frame({ type: "turn_ended", project: "p1", chat: "c1", outcome: "done" }) +
+        frame({ type: "mail", project: "p1", chat: "c2", waiting_requests: 1, waiting_messages: 0 }) +
+        frame({ type: "queue", project: "p1", queued: 2, cause: "project" }) +
+        frame({ type: "paused", project: "p1", chain: "k1", reason: "budget" }) +
+        frame({ type: "resumed", project: "p1", chain: "k1" }) +
+        frame({ type: "files", project: "p1" }) +
+        "event: chat\n" +
+        frame({ type: "chat", project: "p1", chat: "c2", unread: true, waiting_requests: 0, waiting_answers: 1 }) +
+        "event: project\n" +
+        frame({ type: "project", project: "p1", auto_paused: null, paused: [], needs_you: 1 }) +
+        frame({ type: "resync" }),
+    ]);
+    expect(events.map((event) => event.type)).toEqual([
+      "snapshot",
+      "turn_started",
+      "turn_ended",
+      "queue",
+      "files",
+      "chat",
+      "project",
+      "resync",
+    ]);
+    expect([...FEED_EVENT_TYPES].sort()).toEqual([
+      "chat",
+      "files",
+      "project",
+      "queue",
+      "resync",
+      "snapshot",
+      "turn_ended",
+      "turn_started",
+    ]);
+  });
+
+  it("drops the relay's types under the feed's set, and the feed's under the default", async () => {
+    const mixed = [
+      frame({ type: "content", text: "reply text" }) +
+        frame({ type: "done", content: "x", reasoning: null, finish_reason: "stop" }) +
+        frame({ type: "queue", project: "p1", queued: 1, cause: "server" }),
+    ];
+    expect((await collectFeed(mixed)).map((event) => event.type)).toEqual(["queue"]);
+    expect((await collect(mixed)).map((event) => event.type)).toEqual(["content", "done"]);
+    for (const type of FEED_EVENT_TYPES) expect(EVENT_TYPES.has(type), type).toBe(false);
   });
 });

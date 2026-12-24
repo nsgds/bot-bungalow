@@ -1,5 +1,9 @@
 """Attachment storage: byte sniffing, image transcoding, text inlining,
-the uid-scoped on-disk layout, and the orphan janitor.
+the uid-scoped on-disk layout, the row fragment every reader of attachment
+rows shares (with the project file version a row may reference), and the
+janitor (orphan uploads, crash leftovers, and — through
+``bungalow.filestore`` and ``bungalow.copies`` — the project store, its
+preview cache and the attachment copies).
 
 Shared by the upload/serve routes and the send path (history assembly).
 Classification is two synchronous phases — ``sniff`` (a header parse or a
@@ -16,9 +20,12 @@ import io
 import math
 import os
 import re
+import stat
+import time
 import unicodedata
 import urllib.parse
 from collections.abc import Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -59,14 +66,28 @@ Image.MAX_IMAGE_PIXELS = None
 # non-Latin scripts run denser. Used for the upload-time budget check and the
 # on-upload estimate shown to the user, never as ground truth.
 CHARS_PER_TOKEN = 4
-# Fixed per-image prompt cost: stored as an image's ``token_estimate`` at
-# upload and charged per ``image_url`` part by ``upstream.est_prompt_tokens``
-# (the output-cap clamp and the send-time fit check). Real costs vary by
-# engine and resolution, and downscaling makes them roughly constant — this
-# only keeps an image from counting as free.
+# Fixed per-image prompt cost, the floor of every picture's count: charged
+# per ``image_url`` part by ``upstream.est_prompt_tokens`` (the output-cap
+# clamp, the fit checks, the meter) unless the model's measured cost is
+# higher (``picture_cost``). Real costs vary by engine and resolution; this
+# keeps an image from counting as free on a model nobody measured.
 IMAGE_TOKEN_ESTIMATE = 1024
 
 FILENAME_MAX_CHARS = 255
+
+
+def picture_cost(model_row: Mapping[str, Any] | None) -> int:
+    """What one picture counts for on a model: its ``picture_tokens`` (the
+    wizard's measured cost at the copy size), never below
+    ``IMAGE_TOKEN_ESTIMATE``; the estimate when unmeasured, when the row has
+    no such column, or when no model is known."""
+    if model_row is None:
+        return IMAGE_TOKEN_ESTIMATE
+    try:
+        measured = model_row["picture_tokens"]
+    except (KeyError, IndexError):
+        measured = None
+    return max(IMAGE_TOKEN_ESTIMATE, int(measured or 0))
 
 _SAFE_UID = re.compile(r"[A-Za-z0-9._-]+")
 _BACKTICK_RUN = re.compile(r"`+")
@@ -121,7 +142,9 @@ class Processed:
     mime: str
     data: bytes
     extension: str
-    token_estimate: int  # text: ceil(chars / 4); image: IMAGE_TOKEN_ESTIMATE
+    # text: ceil(chars / 4); image: IMAGE_TOKEN_ESTIMATE, which the upload
+    # route replaces with the model's picture_cost.
+    token_estimate: int
 
 
 @dataclass(frozen=True)
@@ -167,31 +190,94 @@ def estimate_tokens(text: str) -> int:
     return math.ceil(len(text) / CHARS_PER_TOKEN)
 
 
-def inline_text_block(filename: str, text: str, *, preceding: str = "") -> str:
+def longest_backtick_run(text: str) -> int:
+    return max((len(m.group()) for m in _BACKTICK_RUN.finditer(text)), default=0)
+
+
+def inline_text_block(
+    filename: str, text: str, *, preceding: str = "", longest_before: int = 0
+) -> str:
     """The upstream representation of a text attachment, appended after the
     user's content: a fenced block whose info string names the file
     (``text name="…"``) and whose backtick run is one longer than the longest
     run in ``text`` AND in ``preceding`` — the message text it is appended
-    to — with a minimum of 3. The file cannot close its own fence, and a
-    fence the user left open in ``preceding`` cannot swallow the block: an
-    opener carrying an info string is never a closer (CommonMark), and this
-    block's closer is long enough to close the user's, so the file text ends
-    inside a fence the model sees closed. The name rides in the info string
-    — no bracket label a ``]`` in the filename could truncate — with quotes
-    and backticks removed (a backtick fence's info string may hold neither)."""
-    runs = (len(m.group()) for m in _BACKTICK_RUN.finditer(preceding + "\n" + text))
-    fence = "`" * max(3, max(runs, default=0) + 1)
+    to, or ``longest_before`` from a caller that tracks it — with a minimum
+    of 3. The file cannot close its own fence, and a fence the user left
+    open in ``preceding`` cannot swallow the block: an opener carrying an
+    info string is never a closer (CommonMark), and this block's closer is
+    long enough to close the user's, so the file text ends inside a fence
+    the model sees closed. The name rides in the info string — no bracket
+    label a ``]`` in the filename could truncate — with quotes and backticks
+    removed (a backtick fence's info string may hold neither)."""
+    longest = max(longest_before, longest_backtick_run(preceding), longest_backtick_run(text))
+    fence = "`" * max(3, longest + 1)
     name = sanitize_filename(filename).replace('"', "").replace("`", "").strip() or "file"
     return f'\n\n{fence}text name="{name}"\n{text}\n{fence}'
 
 
 
+# Every read of attachment rows that the send path, the wire or the GET
+# uses: the row, plus — for a row made from a project file — the version it
+# references. ``LATEST`` adds the file's current version, for the wire's
+# ``project`` (``rows_out``); page rows skip it, and a deleted file's
+# version (entry_id NULL) finds none.
+ATTACHMENT_ROW = (
+    "a.id, a.message_id, a.kind, a.filename, a.mime, a.size, a.stored_path,"
+    " a.token_estimate, a.source_id, a.page, a.version_id, a.copy_dim, a.origin,"
+    " v.project_id AS v_project, v.entry_id AS v_entry, v.number AS v_number,"
+    " v.blob_id AS v_blob, v.text_encoding AS v_encoding, v.pdf_pages AS v_pages"
+)
+# ``attachments.origin`` of a picture a tool showed the model; NULL is the
+# person's own row. Such a row belongs to its tool row: never claimable,
+# and deleted wherever it is found unsent.
+TOOL_ORIGIN = "tool"
+VERSION_JOIN = (
+    " LEFT JOIN project_file_versions v ON v.owner_uid = a.user_uid AND v.id = a.version_id"
+)
+LATEST_COLS = ", l.number AS l_number, l.blob_id AS l_blob"
+LATEST_JOIN = (
+    " LEFT JOIN project_file_versions l ON a.source_id IS NULL AND l.id = ("
+    "SELECT w.id FROM project_file_versions w"
+    " WHERE w.entry_id = v.entry_id AND w.hidden_at IS NULL"
+    " ORDER BY w.number DESC LIMIT 1)"
+)
+
+
+def project_out(row: Mapping[str, Any] | aiosqlite.Row) -> dict[str, Any] | None:
+    """A top-level row made from a project file: ``{project_id, file_id,
+    number, latest, newer}`` — ``file_id`` and ``latest`` null once the
+    file (or a folder above it) was deleted; ``newer`` when the file's
+    current version is a later one with other bytes. None for pages and
+    for rows that own their bytes."""
+    if _row_get(row, "version_id") is None or _row_get(row, "source_id") is not None:
+        return None
+    number = _row_get(row, "v_number")
+    file_id = _row_get(row, "v_entry")
+    latest = _row_get(row, "l_number") if file_id is not None else None
+    return {
+        "project_id": _row_get(row, "v_project"),
+        "file_id": file_id,
+        "number": number,
+        "latest": latest,
+        "newer": (
+            latest is not None
+            and number is not None
+            and latest > number
+            and _row_get(row, "l_blob") != _row_get(row, "v_blob")
+        ),
+    }
+
+
 def rows_out(rows: Iterable[Mapping[str, Any] | aiosqlite.Row]) -> list[dict[str, Any]]:
     """The ``attachments`` array carried by every message object. A page of a
     PDF carries ``source_id`` (its document row) and ``page`` (1-based);
-    everything else has both null."""
-    return [
-        {
+    everything else has both null. ``project`` is ``project_out``'s. A
+    picture a tool showed adds ``origin: "tool"``, and its PDF's document row
+    ``page_total`` — the file's page count, of which the tool row holds only
+    the pages shown (null when not known)."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item: dict[str, Any] = {
             "id": row["id"],
             "kind": row["kind"],
             "filename": row["filename"],
@@ -199,9 +285,14 @@ def rows_out(rows: Iterable[Mapping[str, Any] | aiosqlite.Row]) -> list[dict[str
             "size": row["size"],
             "source_id": _row_get(row, "source_id"),
             "page": _row_get(row, "page"),
+            "project": project_out(row),
         }
-        for row in rows
-    ]
+        if _row_get(row, "origin") == TOOL_ORIGIN:
+            item["origin"] = TOOL_ORIGIN
+            if row["kind"] == "document":
+                item["page_total"] = _row_get(row, "v_pages")
+        out.append(item)
+    return out
 
 
 def _row_get(row: Mapping[str, Any] | aiosqlite.Row, key: str) -> Any:
@@ -416,9 +507,14 @@ def new_stored_path(uid: str, attachment_id: str, extension: str) -> str:
     return f"{ATTACHMENTS_DIR}/{uid_segment(uid)}/{attachment_id}.{extension}"
 
 
-def stored_file(data_dir: Path, stored_path: str) -> Path:
+def stored_file(data_dir: Path, stored_path: str | None) -> Path:
     """Resolve a stored_path, refusing anything that lands outside
-    ``data_dir/attachments`` (absolute paths, ``..`` segments, symlinks out)."""
+    ``data_dir/attachments`` (absolute paths, ``..`` segments, symlinks out).
+    A row that references a project file version owns no bytes here:
+    ``None`` is refused the same way, so every reader treats it as a file
+    that is not available."""
+    if not stored_path:
+        raise ValueError("no stored bytes")
     root = attachments_root(data_dir).resolve()
     candidate = (data_dir / stored_path).resolve()
     if candidate == root or not candidate.is_relative_to(root):
@@ -462,11 +558,14 @@ async def read_text(path: Path) -> str:
     return await asyncio.to_thread(lambda: path.read_bytes().decode("utf-8-sig"))
 
 
-def delete_files(data_dir: Path, stored_paths: Iterable[str]) -> int:
+def delete_files(data_dir: Path, stored_paths: Iterable[str | None]) -> int:
     """Best-effort unlink; returns how many were removed. Already-missing files
-    are not failures. Logs counts only."""
+    are not failures, and a row that owns no bytes (``None``) is skipped.
+    Logs counts only."""
     removed = failed = 0
     for stored_path in stored_paths:
+        if not stored_path:
+            continue
         try:
             stored_file(data_dir, stored_path).unlink()
             removed += 1
@@ -482,35 +581,127 @@ def delete_files(data_dir: Path, stored_paths: Iterable[str]) -> int:
 # --- orphan janitor ----------------------------------------------------------
 
 
+def removed(count: int = 0, size: int = 0) -> dict[str, int]:
+    """One line of the janitor's report: what a job removed."""
+    return {"count": count, "bytes": size}
+
+
+# Unsent rows the janitor deletes per transaction: the write lock is never
+# held for more than this many.
+ORPHAN_BATCH = 500
+
+
 async def sweep_orphans(
     conn: aiosqlite.Connection, data_dir: Path, *, older_than_s: float = ORPHAN_TTL_S
-) -> int:
+) -> dict[str, int]:
     """Delete unlinked attachments (``message_id IS NULL``) created more than
-    ``older_than_s`` ago — rows first, files after the commit — and return the
-    count. Each DELETE re-checks the unlinked predicate: a send can link an
-    upload between the SELECT and the DELETE, and a linked row's file must
-    survive. A crash between commit and unlink leaves a row-less file, which
-    nothing here reclaims (shell cleanup)."""
+    ``older_than_s`` ago, and at once any unlinked row of tool origin (it
+    belonged to a tool row that is gone) — rows first, files after the
+    commit — and return ``removed(rows, their files' bytes)``. ``ORPHAN_BATCH`` rows per
+    transaction, oldest first, until a batch comes back short. Each DELETE
+    re-checks the unlinked predicate: a send can link an upload between the
+    SELECT and the DELETE, and a linked row's file must survive. A crash
+    between commit and unlink leaves a row-less file, which nothing here
+    reclaims (shell cleanup). A deleted row that referenced a project file
+    version (and owned no bytes) may have been the last thing keeping a
+    version its owner already deleted: in the same transaction the owner's
+    versions are released (``filestore.release_versions`` — the janitor's
+    one write to project tables), and their blobs unlinked after the
+    commit."""
+    from bungalow import filestore  # filestore imports this module
+
     cutoff = (datetime.now(UTC) - timedelta(seconds=older_than_s)).isoformat(
         timespec="microseconds"
     )
-    cursor = await conn.execute(
-        "SELECT id, stored_path FROM attachments WHERE message_id IS NULL AND created_at < ?",
-        (cutoff,),
-    )
-    candidates = await cursor.fetchall()
-    doomed: list[str] = []
-    for row in candidates:
+    rows = size = blobs = 0
+    while True:
         cursor = await conn.execute(
-            "DELETE FROM attachments WHERE id = ? AND message_id IS NULL", (row["id"],)
+            "SELECT id, user_uid, stored_path, size FROM attachments"
+            " WHERE message_id IS NULL AND (created_at < ? OR origin = ?)"
+            " ORDER BY created_at LIMIT ?",
+            (cutoff, TOOL_ORIGIN, ORPHAN_BATCH),
         )
-        if cursor.rowcount == 1:
-            doomed.append(row["stored_path"])
+        candidates = await cursor.fetchall()
+        doomed: list[str | None] = []
+        releasing: set[str] = set()
+        for row in candidates:
+            cursor = await conn.execute(
+                "DELETE FROM attachments WHERE id = ? AND message_id IS NULL", (row["id"],)
+            )
+            if cursor.rowcount == 1:
+                doomed.append(row["stored_path"])
+                if row["stored_path"] is None:
+                    releasing.add(row["user_uid"])
+                else:
+                    size += row["size"]
+        blob_ids: list[str] = []
+        for uid in sorted(releasing):
+            blob_ids.extend(await filestore.release_versions(conn, uid))
+        await conn.commit()
+        if doomed:
+            await asyncio.to_thread(delete_files, data_dir, doomed)
+        if blob_ids:
+            await asyncio.to_thread(filestore.unlink_blobs, data_dir, blob_ids)
+        rows += len(doomed)
+        blobs += len(blob_ids)
+        if len(candidates) < ORPHAN_BATCH:
+            break
+    if rows:
+        logger.info("attachment janitor removed %d orphan upload(s)", rows)
+    if blobs:
+        logger.info("attachment janitor released %d project blob(s)", blobs)
+    return removed(rows, size)
+
+
+async def drop_tool_orphans(conn: aiosqlite.Connection, data_dir: Path) -> int:
+    """The startup check of the invariant that a tool's pictures exist only
+    while their tool row does: every unlinked row of tool origin is deleted
+    (pages with their document), the versions nothing keeps any more are
+    released and their blobs unlinked after the commit. Returns the count,
+    logged as a warning when any: no path should leave one."""
+    from bungalow import filestore  # filestore imports this module
+
+    cursor = await conn.execute(
+        "SELECT DISTINCT user_uid FROM attachments WHERE message_id IS NULL AND origin = ?",
+        (TOOL_ORIGIN,),
+    )
+    owners = [row["user_uid"] for row in await cursor.fetchall()]
+    if not owners:
+        return 0
+    cursor = await conn.execute(
+        "DELETE FROM attachments WHERE message_id IS NULL AND origin = ?", (TOOL_ORIGIN,)
+    )
+    count = cursor.rowcount
+    released: list[str] = []
+    for uid in sorted(owners):
+        released.extend(await filestore.release_versions(conn, uid))
     await conn.commit()
-    if doomed:
-        await asyncio.to_thread(delete_files, data_dir, doomed)
-        logger.info("attachment janitor removed %d orphan upload(s)", len(doomed))
-    return len(doomed)
+    if released:
+        await asyncio.to_thread(filestore.unlink_blobs, data_dir, released)
+    logger.warning("startup: %d unsent tool picture row(s) found and deleted", count)
+    return count
+
+
+def sweep_partials(data_dir: Path, older_than_s: float) -> dict[str, int]:
+    """Remove ``write_file``'s temp files (``.<name>.part``) a crash left
+    mid-write, once older than ``older_than_s`` — nothing else reclaims
+    them. Synchronous, for a thread. Returns ``removed(files, bytes)``."""
+    cutoff = time.time() - older_than_s
+    count = size = 0
+    for path in attachments_root(data_dir).glob("*/.*.part"):
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                path.unlink()
+                count += 1
+                size += info.st_size
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning("attachment janitor: a partial file could not be removed")
+    if count:
+        logger.info("attachment janitor removed %d partial file(s)", count)
+    return removed(count, size)
 
 
 # Bound on WAITING for an in-progress sweep when the janitor is cancelled
@@ -519,32 +710,78 @@ async def sweep_orphans(
 SWEEP_WIND_DOWN_S = 2.0
 
 
-async def _sweep_once(data_dir: Path, older_than_s: float) -> None:
+def janitor_state() -> dict[str, Any]:
+    """The janitor's figures before its first sweep (``app.state.store_janitor``);
+    ``copies_bytes`` is None until the copies are measured."""
+    return {
+        "brake": False,
+        "strays": None,
+        "cache_bytes": 0,
+        "cache_reckoned": 0,
+        "copies_bytes": None,
+        "cache_measured_at": None,
+        "swept_at": None,
+    }
+
+
+async def _sweep_once(
+    data_dir: Path, older_than_s: float, live: AbstractSet[str], state: dict[str, Any]
+) -> dict[str, dict[str, int]]:
+    """One sweep, and its report: what each job removed (or, for the stray
+    blobs the brake holds back, left), as ``removed(count, bytes)``."""
+    from bungalow import copies, filestore  # both import this module
+
     conn = await connect(db_path(data_dir))
     try:
-        await sweep_orphans(conn, data_dir, older_than_s=older_than_s)
+        orphans = await sweep_orphans(conn, data_dir, older_than_s=older_than_s)
+        partials = await asyncio.to_thread(sweep_partials, data_dir, filestore.PART_TTL_S)
+        store = await filestore.sweep_store(conn, data_dir, live, state)
+        cache = await filestore.sweep_cache(conn, data_dir, state)
+        made = await copies.sweep(conn, data_dir, state)
+        state["swept_at"] = now_iso()
     finally:
         await conn.close()
+    return {"unsent_uploads": orphans, "partial_files": partials, **store, **cache, **made}
 
 
 async def run_janitor(
     data_dir: Path,
     *,
+    live: AbstractSet[str] = frozenset(),
+    state: dict[str, Any] | None = None,
+    lock: asyncio.Lock | None = None,
     interval_s: float = JANITOR_INTERVAL_S,
     older_than_s: float = ORPHAN_TTL_S,
 ) -> None:
     """Sweep at startup, then every ``interval_s``; ends only by cancellation
-    (a failed sweep is logged by type and the loop continues).
+    (a failed sweep is logged by type and the loop continues). A sweep:
+    the orphan uploads, ``write_file``'s crash leftovers, then the project
+    store (``filestore.sweep_store``: stale ``.part`` uploads and row-less
+    blobs, never an id in ``live`` — ``app.state.store_live``), its
+    preview cache (``filestore.sweep_cache``) and the attachment copies
+    (``copies.sweep``). ``state`` is
+    ``app.state.store_janitor``: the brake and the strays it holds back, the
+    cache's size and when it was measured, the attachment copies' size,
+    and when the last sweep finished, for the admin page. Each sweep waits for ``lock``
+    (``app.state.janitor_lock``) and holds it until the sweep ends: the
+    admin's actions take it only when it is free, so a sweep never runs
+    beside a cleanup or another admin action.
 
     Cancel-safe in the D8 sense: a cancel landing mid-sweep waits for the
     sweep to finish — up to ``SWEEP_WIND_DOWN_S``; one still running at the
-    bound is abandoned to loop teardown, not cancelled — before the
-    CancelledError propagates. Interrupting it would leave aiosqlite's
-    connector thread resolving a future on a loop that is closing (the "Event
-    loop is closed" thread death) and could strand a DELETE short of its
-    commit."""
+    bound is abandoned to loop teardown, not cancelled (it still releases the
+    lock when it ends) — before the CancelledError propagates. Interrupting
+    it would leave aiosqlite's connector thread resolving a future on a loop
+    that is closing (the "Event loop is closed" thread death) and could
+    strand a DELETE short of its commit."""
+    if state is None:
+        state = janitor_state()
+    if lock is None:
+        lock = asyncio.Lock()
     while True:
-        sweep = asyncio.ensure_future(_sweep_once(data_dir, older_than_s))
+        await lock.acquire()
+        sweep = asyncio.ensure_future(_sweep_once(data_dir, older_than_s, live, state))
+        sweep.add_done_callback(lambda _: lock.release())
         try:
             await asyncio.shield(sweep)
         except asyncio.CancelledError:

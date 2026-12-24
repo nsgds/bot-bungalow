@@ -22,7 +22,7 @@ from typing import Any, Literal, NamedTuple, get_args
 
 import aiosqlite
 import httpx
-from fastapi import Request
+from fastapi import FastAPI
 
 from bungalow import upstream
 
@@ -112,7 +112,7 @@ class Availability(NamedTuple):
 
 
 async def check_availability(
-    request: Request,
+    app: FastAPI,
     db: aiosqlite.Connection,
     conversation: aiosqlite.Row,
 ) -> Availability:
@@ -134,7 +134,7 @@ async def check_availability(
         "SELECT * FROM endpoints WHERE id = ?", (conversation["endpoint_id"],)
     )
     endpoint = await cursor.fetchone()
-    listing = await probe_listing(dict(endpoint), client=request.app.state.http)
+    listing = await probe_listing(dict(endpoint), client=app.state.http)
     if listing.models is None:
         return Availability(listing.available, listing.reason, endpoint, settings_row)
     if conversation["model"] not in listing.models:

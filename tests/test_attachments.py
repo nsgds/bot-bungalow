@@ -48,10 +48,9 @@ from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 from PIL import Image, PngImagePlugin, features
 
-from bungalow import attachments
+from bungalow import attachments, filestore, gates
 from bungalow.db import connect, db_path, run_migrations
 from bungalow.main import create_app
-from bungalow.routes import attachments as attachment_routes
 
 FIELDS = {"endpoint_id": "ep-1", "model": "test-model"}
 
@@ -366,6 +365,7 @@ def test_rows_out_shape() -> None:
             "size": 3,
             "source_id": None,
             "page": None,
+            "project": None,
         }
     ]
 
@@ -427,6 +427,9 @@ async def test_migration_004_attachments_schema(tmp_path: Path) -> None:
             "created_at",
             "source_id",  # 011 rebuilds the table with the two PDF-page columns
             "page",
+            "version_id",  # 016 rebuilds it again: a row may reference a file version
+            "copy_dim",  # 017: the size a version row's picture copy was made at
+            "origin",  # 019: NULL for the person's own rows, 'tool' for a tool's pictures
         }
         cursor = await db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'attachments'"
@@ -486,6 +489,7 @@ async def test_png_stays_png(app: FastAPI, client: httpx.AsyncClient) -> None:
     assert body["token_estimate"] == attachments.IMAGE_TOKEN_ESTIMATE == 1024
     assert body["context_length"] == 8192
     assert body["filename"] == "pic.png" and body["size"] > 0
+    assert body["project"] is None  # a Simple upload owns its bytes
     row = await fetch_row(app, body["id"])
     assert row is not None and row["token_estimate"] == attachments.IMAGE_TOKEN_ESTIMATE
     got = await client.get(f"/api/attachments/{body['id']}", headers=as_user("alice"))
@@ -924,7 +928,7 @@ async def test_decodes_run_at_most_two_at_a_time(
     )
     assert [r.status_code for r in responses] == [201] * 6
     # == not <=: two DID overlap, so the bound (not serial luck) is what capped it.
-    assert peak == attachment_routes.TRANSCODE_CONCURRENCY == 2
+    assert peak == gates.TRANSCODE_CONCURRENCY == 2
 
 
 async def test_text_uploads_and_other_users_never_queue_behind_a_decode(
@@ -1038,8 +1042,8 @@ def test_compose_memory_limit_covers_two_decodes_at_the_cap() -> None:
     limit = int(match.group(1)) * (1024**3 if match.group(2) == "g" else 1024**2)
     per_decode = attachments.MAX_IMAGE_PIXELS * 4 * attachments.DECODE_PEAK_MULTIPLIER
     baseline = 128 * 1024**2  # the idle app measured under 100 MB RSS
-    uploads = attachment_routes.TRANSCODE_CONCURRENCY * 20 * 1024**2  # default upload cap
-    envelope = baseline + attachment_routes.TRANSCODE_CONCURRENCY * per_decode + uploads
+    uploads = gates.TRANSCODE_CONCURRENCY * 20 * 1024**2  # default upload cap
+    envelope = baseline + gates.TRANSCODE_CONCURRENCY * per_decode + uploads
     assert limit >= envelope, (limit, envelope)
 
 
@@ -1289,8 +1293,8 @@ async def test_sweep_orphans_deletes_only_old_unlinked_rows(app: FastAPI) -> Non
     )
     db = await connect(db_path(data_dir))
     try:
-        assert await attachments.sweep_orphans(db, data_dir) == 1
-        assert await attachments.sweep_orphans(db, data_dir) == 0  # idempotent
+        assert await attachments.sweep_orphans(db, data_dir) == {"count": 1, "bytes": 7}
+        assert await attachments.sweep_orphans(db, data_dir) == {"count": 0, "bytes": 0}
     finally:
         await db.close()
     assert await fetch_row(app, old_orphan) is None and not old_orphan_file.exists()
@@ -1325,7 +1329,7 @@ async def test_janitor_cancel_waits_out_a_slow_sweep_without_cancelling_it(
     release = asyncio.Event()
     inner: list[asyncio.Task[None]] = []
 
-    async def parked(data_dir: Path, older_than_s: float) -> None:
+    async def parked(data_dir: Path, older_than_s: float, *_: Any) -> None:
         task = asyncio.current_task()
         assert task is not None
         inner.append(task)
@@ -1445,3 +1449,207 @@ async def test_upload_logs_carry_neither_filename_nor_content(
     assert any(ok.json()["id"] in message for message in messages)  # control: something was logged
     for message in messages:
         assert "SECRET-" not in message, message
+
+
+# --- rows that own no bytes (M9.2a) ------------------------------------------
+# An attachment may reference a project file version instead of owning a
+# file; nothing creates one yet, so these rows are made by hand.
+
+
+async def insert_version(
+    data_dir: Path, *, uid: str = "alice", hidden: bool = False
+) -> tuple[str, Path]:
+    """A project, a file entry and one version on its own blob (row and
+    file) for ``uid``; returns the version id and the blob's path."""
+    now = datetime.now(UTC).isoformat()
+    project_id, entry_id, version_id, blob_id = (uuid4().hex for _ in range(4))
+    blob = filestore.blob_path(data_dir, blob_id)
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    blob.write_bytes(b"project bytes")
+    db = await connect(db_path(data_dir))
+    try:
+        await db.execute(
+            "INSERT OR IGNORE INTO users (uid, username, is_seen_admin, last_seen)"
+            " VALUES (?, ?, 0, ?)",
+            (uid, uid, now),
+        )
+        await db.execute(
+            "INSERT INTO projects (id, owner_uid, name, created_at, updated_at)"
+            " VALUES (?, ?, 'P', ?, ?)",
+            (project_id, uid, now, now),
+        )
+        await db.execute(
+            "INSERT INTO project_entries (id, project_id, owner_uid, parent_id, kind, name,"
+            " name_key, created_at, updated_at) VALUES (?, ?, ?, NULL, 'file', 'a.txt', 'a.txt',"
+            " ?, ?)",
+            (entry_id, project_id, uid, now, now),
+        )
+        await db.execute(
+            "INSERT INTO file_blobs (id, owner_uid, sha256, size, created_at)"
+            " VALUES (?, ?, ?, 13, ?)",
+            (blob_id, uid, blob_id, now),
+        )
+        await db.execute(
+            "INSERT INTO project_file_versions (id, project_id, owner_uid, entry_id, number,"
+            " blob_id, size, action, reader, hidden_at, created_at)"
+            " VALUES (?, ?, ?, ?, 1, ?, 13, 'uploaded', 'text', ?, ?)",
+            (version_id, project_id, uid, entry_id, blob_id, now if hidden else None, now),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    return version_id, blob
+
+
+async def insert_byteless(
+    data_dir: Path,
+    version_id: str,
+    *,
+    uid: str = "alice",
+    age_s: float = 0,
+    message_id: str | None = None,
+) -> str:
+    attachment_id = uuid4().hex
+    created = (datetime.now(UTC) - timedelta(seconds=age_s)).isoformat(timespec="microseconds")
+    db = await connect(db_path(data_dir))
+    try:
+        await db.execute(
+            "INSERT INTO attachments (id, message_id, user_uid, kind, filename, mime, size,"
+            " stored_path, token_estimate, created_at, version_id)"
+            " VALUES (?, ?, ?, 'text', 'a.txt', 'text/plain', 13, NULL, 4, ?, ?)",
+            (attachment_id, message_id, uid, created, version_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    return attachment_id
+
+
+async def version_exists(data_dir: Path, version_id: str) -> bool:
+    db = await connect(db_path(data_dir))
+    try:
+        cursor = await db.execute(
+            "SELECT 1 FROM project_file_versions WHERE id = ?", (version_id,)
+        )
+        return await cursor.fetchone() is not None
+    finally:
+        await db.close()
+
+
+def test_a_row_without_stored_bytes_resolves_to_nothing(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no stored bytes"):
+        attachments.stored_file(tmp_path, None)
+    real = attachments.write_file(tmp_path, "attachments/u/a.txt", b"x")
+    assert attachments.delete_files(tmp_path, [None, "", "attachments/u/a.txt"]) == 1
+    assert not real.exists()
+
+
+async def test_a_version_row_is_served_and_sent_until_its_blob_is_gone(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    from bungalow.turnrun import _history_message
+
+    data_dir = app.state.settings.data_dir
+    version_id, blob = await insert_version(data_dir)
+    attachment_id = await insert_byteless(data_dir, version_id)
+    db = await connect(db_path(data_dir))
+    try:
+        await db.execute(
+            "UPDATE project_file_versions SET text_encoding = 'utf-8' WHERE id = ?", (version_id,)
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    async def row_and_message() -> tuple[httpx.Response, dict[str, Any]]:
+        db = await connect(db_path(data_dir))
+        try:
+            cursor = await db.execute(
+                f"SELECT {attachments.ATTACHMENT_ROW} FROM attachments a"
+                f"{attachments.VERSION_JOIN} WHERE a.id = ?",
+                (attachment_id,),
+            )
+            row = await cursor.fetchone()
+        finally:
+            await db.close()
+        message = await _history_message(
+            {"role": "user", "content": "read this"}, [row], data_dir, vision=True
+        )
+        response = await client.get(
+            f"/api/attachments/{attachment_id}", headers=as_user("alice")
+        )
+        return response, message
+
+    response, message = await row_and_message()
+    assert (response.status_code, response.content) == (200, b"project bytes")
+    assert message["content"] == "read this" + attachments.inline_text_block(
+        "a.txt", "project bytes"
+    )
+    blob.unlink()
+    response, message = await row_and_message()
+    assert response.status_code == 404
+    assert message["content"] == "read this\n\n[Attached file: a.txt — no longer available]"
+
+
+async def test_the_janitor_releases_a_hidden_version_with_its_last_staged_row(
+    app: FastAPI,
+) -> None:
+    data_dir = app.state.settings.data_dir
+    hidden, hidden_blob = await insert_version(data_dir, hidden=True)
+    visible, visible_blob = await insert_version(data_dir)
+    stale_hidden = await insert_byteless(data_dir, hidden, age_s=25 * 3600)
+    stale_visible = await insert_byteless(data_dir, visible, age_s=25 * 3600)
+    fresh_hidden_version, fresh_blob = await insert_version(data_dir, hidden=True)
+    fresh = await insert_byteless(data_dir, fresh_hidden_version, age_s=60)
+    old_file_row, old_file = await insert_attachment(data_dir, age_s=25 * 3600)
+    db = await connect(db_path(data_dir))
+    try:
+        # Three rows; only the plain upload owned a file (7 bytes).
+        assert await attachments.sweep_orphans(db, data_dir) == {"count": 3, "bytes": 7}
+    finally:
+        await db.close()
+    for gone in (stale_hidden, stale_visible, old_file_row):
+        assert await fetch_row(app, gone) is None
+    assert not old_file.exists()
+    # The hidden version lost its last reference: released, blob and all.
+    assert not await version_exists(data_dir, hidden) and not hidden_blob.exists()
+    # A visible version is the user's file: only the staged row went.
+    assert await version_exists(data_dir, visible) and visible_blob.exists()
+    # A row too young to sweep still holds its hidden version.
+    assert await fetch_row(app, fresh) is not None
+    assert await version_exists(data_dir, fresh_hidden_version) and fresh_blob.exists()
+
+
+async def test_chat_delete_releases_what_its_attachments_kept(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    await seed_model(app)
+    data_dir = app.state.settings.data_dir
+    message_id = await insert_message(data_dir)
+    hidden, hidden_blob = await insert_version(data_dir, hidden=True)
+    visible, visible_blob = await insert_version(data_dir)
+    await insert_byteless(data_dir, hidden, message_id=message_id)
+    await insert_byteless(data_dir, visible, message_id=message_id)
+    _, linked_file = await insert_attachment(data_dir, age_s=0, message_id=message_id)
+    db = await connect(db_path(data_dir))
+    try:
+        cursor = await db.execute(
+            "SELECT conversation_id FROM messages WHERE id = ?", (message_id,)
+        )
+        conversation_id = (await cursor.fetchone())[0]
+    finally:
+        await db.close()
+    response = await client.delete(
+        f"/api/conversations/{conversation_id}",
+        headers={**as_user("alice"), "Content-Type": "application/json"},
+    )
+    assert response.status_code == 204
+    db = await connect(db_path(data_dir))
+    try:
+        cursor = await db.execute("SELECT COUNT(*) FROM attachments")
+        assert (await cursor.fetchone())[0] == 0
+    finally:
+        await db.close()
+    assert not linked_file.exists()
+    assert not await version_exists(data_dir, hidden) and not hidden_blob.exists()
+    assert await version_exists(data_dir, visible) and visible_blob.exists()

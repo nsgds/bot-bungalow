@@ -58,7 +58,7 @@ async def test_migration_011_rebuilds_attachments_keeping_rows_links_and_indexes
     db = await connect(db_file)
     try:
         cursor = await db.execute("PRAGMA user_version")
-        assert int((await cursor.fetchone())[0]) == 12
+        assert int((await cursor.fetchone())[0]) == 25
         cursor = await db.execute(
             "SELECT id, message_id, kind, source_id, page FROM attachments ORDER BY rowid"
         )

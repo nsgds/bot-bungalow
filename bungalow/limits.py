@@ -1,14 +1,31 @@
 """Upload limits an admin may change at runtime (M8.7): the per-file byte
-cap and the PDF page cap. The environment (``BUNGALOW_MAX_UPLOAD_MB``,
-``BUNGALOW_PDF_MAX_PAGES``) is the DEFAULT; a row in ``app_settings``
-overrides it; deleting the row falls back. Read per request by the upload
-route, so a change applies to the next upload with no restart.
+cap and the PDF page cap; since M9.2a also the project store's per-file cap,
+per-person quota and low-disk floor; and the tool steps one reply in a
+project chat may take, the file changes it may make and the messages it
+may send to other chats; and the automatic replies between a project's
+chats: how many one message of the user's may lead to (``hop_budget``, a
+chain's budget when it starts) and how many run at once on the whole
+server (``auto_cap``; 0 holds them all: one running finishes, nothing
+starts). The environment
+(``BUNGALOW_MAX_UPLOAD_MB``, ``BUNGALOW_PDF_MAX_PAGES``,
+``BUNGALOW_PROJECT_FILE_MAX_MB``, ``BUNGALOW_PROJECT_QUOTA_MB``,
+``BUNGALOW_MIN_FREE_DISK_MB``, ``BUNGALOW_MAX_TOOL_STEPS``,
+``BUNGALOW_MAX_FILE_CHANGES``, ``BUNGALOW_MAX_MESSAGES``,
+``BUNGALOW_HOP_BUDGET``, ``BUNGALOW_AUTO_CAP``) is the DEFAULT;
+a row in ``app_settings`` overrides it; deleting the row falls back. Read per
+request by the upload routes, so a change applies to the next upload with no
+restart.
 
-M8.8: each cap's CEILING follows the container's memory
+M8.8: each memory cap's CEILING follows the container's memory
 (``bungalow.memory``), and the value in force is the saved value or the
 default clamped to that ceiling — so a downsized container pulls a saved
 100 MB down to what it can carry without touching the row, and an upsized
-one lets it back up. A PUT above the current ceiling is refused."""
+one lets it back up. A PUT above the current ceiling is refused. The disk
+keys never touch memory (project bytes are streamed to disk), so their
+ceiling is the hard cap, and so are the step limit's, the change
+limit's and the message limit's (each read by each send, at its
+pre-flight), and the two automatic ones' (the scheduler reads the cap at
+every wake)."""
 
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -19,8 +36,32 @@ from bungalow import memory
 from bungalow.config import Settings
 from bungalow.log import logger
 
-LimitKey = Literal["max_upload_mb", "pdf_max_pages"]
-KEYS: tuple[str, ...] = ("max_upload_mb", "pdf_max_pages")
+LimitKey = Literal[
+    "max_upload_mb",
+    "pdf_max_pages",
+    "project_file_max_mb",
+    "project_quota_mb",
+    "min_free_disk_mb",
+    "max_tool_steps",
+    "max_file_changes",
+    "max_messages",
+    "hop_budget",
+    "auto_cap",
+]
+KEYS: tuple[str, ...] = (
+    "max_upload_mb",
+    "pdf_max_pages",
+    "project_file_max_mb",
+    "project_quota_mb",
+    "min_free_disk_mb",
+    "max_tool_steps",
+    "max_file_changes",
+    "max_messages",
+    "hop_budget",
+    "auto_cap",
+)
+# The keys whose ceiling follows the container's memory.
+MEMORY_KEYS: tuple[str, ...] = ("max_upload_mb", "pdf_max_pages")
 
 # key → (env default attribute on Settings, floor, hard cap). The floor and
 # the hard cap bound what may ever be stored; the ceiling in force between
@@ -28,6 +69,28 @@ KEYS: tuple[str, ...] = ("max_upload_mb", "pdf_max_pages")
 BOUNDS: dict[str, tuple[str, int, int]] = {
     "max_upload_mb": ("max_upload_mb", 1, 500),
     "pdf_max_pages": ("pdf_max_pages", 4, 200),
+    # Past 100 GB an HTTP upload with no resume is unrealistic.
+    "project_file_max_mb": ("project_file_max_mb", 1, 102400),
+    "project_quota_mb": ("project_quota_mb", 1, 10485760),
+    # What stays free for the rest of the host after the uploads in flight
+    # are reserved (filestore.disk_ok).
+    "min_free_disk_mb": ("min_free_disk_mb", 4096, 1048576),
+    # Each step buffers its deltas for replay and re-reads the history, so
+    # the ceiling stays low; a turn makes at most this many plus one requests.
+    "max_tool_steps": ("max_tool_steps", 1, 50),
+    # A change is a new version or a new folder; each version is a whole
+    # copy of a text file (1 MiB at most), so this bounds a runaway reply.
+    "max_file_changes": ("max_file_changes", 1, 200),
+    # Each message waits in another chat's window until its next reply, so
+    # this bounds what one reply can put into the others.
+    "max_messages": ("max_messages", 1, 64),
+    # The automatic replies one message of the user's may lead to before
+    # they pause for the user's go-ahead ("Allow" adds as many again).
+    "hop_budget": ("hop_budget", 1, 100),
+    # Automatic replies running at once on the whole server (one per
+    # project whatever this says); every one shares the model with people.
+    # 0 holds them all: one running finishes, the rest wait (``held``).
+    "auto_cap": ("auto_cap", 0, 8),
 }
 
 MIB = 1024 * 1024
@@ -104,15 +167,21 @@ def default_of(settings: Settings, key: str) -> int:
 
 
 def ceilings(limit_bytes: int) -> dict[str, int]:
-    """The most each cap may be at this container size, within its bounds."""
+    """The most each memory cap may be at this container size, within its bounds."""
     out: dict[str, int] = {}
-    for key, (_, floor, hard_cap) in BOUNDS.items():
+    for key in MEMORY_KEYS:
+        _, floor, hard_cap = BOUNDS[key]
         if key == "max_upload_mb":
             derived = limit_bytes // UPLOAD_FRACTION // MIB
         else:
             derived = limit_bytes // MIB // MIB_PER_PAGE
         out[key] = max(floor, min(hard_cap, derived))
     return out
+
+
+def ceiling_of(key: str, tops: dict[str, int]) -> int:
+    """``key``'s ceiling: from ``ceilings`` for a memory key, else its hard cap."""
+    return tops.get(key, BOUNDS[key][2])
 
 
 async def stored(db: aiosqlite.Connection) -> dict[str, int]:
@@ -146,8 +215,10 @@ async def effective(db: aiosqlite.Connection, settings: Settings) -> dict[str, A
     """``{limits: {key: {value, saved, default, floor, ceiling, source, clamped}},
     memory: {limit_bytes, source, send_budget_bytes, max_image_bytes}}`` —
     ``value`` is what applies: the saved override (``source: "admin"``) or
-    the env default (``"env"``), clamped to the ceiling the container's
-    memory allows (``clamped`` says when). ``send_budget_bytes`` is what the
+    the env default (``"env"``), held between the key's floor and its
+    ceiling — the container's memory for the upload caps, the hard cap for
+    the rest (``clamped`` says when). Only an env default can be out of
+    bounds: a saved value is checked on PUT. ``send_budget_bytes`` is what the
     send gate has left after the envelope at the upload cap in force, and
     ``max_image_bytes`` the most stored image bytes one conversation may
     carry into a send (the budget over ``WEIGHT_FACTOR``)."""
@@ -160,20 +231,27 @@ async def effective(db: aiosqlite.Connection, settings: Settings) -> dict[str, A
         default = default_of(settings, key)
         saved = overrides.get(key)
         wanted = saved if saved is not None else default
-        value = min(wanted, tops[key])
-        clamped = value < wanted
-        if clamped and (key, wanted, tops[key]) not in _clamp_logged:
-            _clamp_logged.add((key, wanted, tops[key]))
-            logger.warning(
-                "limit %s: %d clamped to %d by the container's memory (%d MiB)",
-                key, wanted, tops[key], limit // MIB,
-            )
+        floor = BOUNDS[key][1]
+        ceiling = ceiling_of(key, tops)
+        value = max(floor, min(wanted, ceiling))
+        clamped = value != wanted
+        if clamped and (key, wanted, value) not in _clamp_logged:
+            _clamp_logged.add((key, wanted, value))
+            if value > wanted:
+                logger.warning("limit %s: %d raised to its floor %d", key, wanted, value)
+            elif key in MEMORY_KEYS:
+                logger.warning(
+                    "limit %s: %d clamped to %d by the container's memory (%d MiB)",
+                    key, wanted, value, limit // MIB,
+                )
+            else:
+                logger.warning("limit %s: %d clamped to its most allowed %d", key, wanted, value)
         out[key] = {
             "value": value,
             "saved": saved,
             "default": default,
-            "floor": BOUNDS[key][1],
-            "ceiling": tops[key],
+            "floor": floor,
+            "ceiling": ceiling,
             "source": "admin" if saved is not None else "env",
             "clamped": clamped,
         }
@@ -193,7 +271,7 @@ async def effective(db: aiosqlite.Connection, settings: Settings) -> dict[str, A
 
 
 async def in_force(db: aiosqlite.Connection, settings: Settings) -> dict[str, int]:
-    """Just the values that apply, for the upload route."""
+    """Just the values that apply, for the upload routes and the send."""
     report = await effective(db, settings)
     return {key: report["limits"][key]["value"] for key in KEYS}
 

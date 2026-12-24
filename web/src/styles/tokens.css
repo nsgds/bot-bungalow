@@ -23,7 +23,7 @@
   --bg-elev: #ffffff;
   --bg-hover: #e9e1f2;
   --fg: #241f2e;
-  --fg-dim: #6f6880;
+  --fg-dim: #69627a; /* also 4.5:1 on --bg-hover and --accent-tint (Project Mode's sidebar) */
   --accent: #8f60c4; /* white on this clears 4.5:1 at 4.53:1 — pinned by the computed contrast test */
   --accent-text: #6e3fa8; /* darkened accent for WCAG text contrast on light bg */
   --accent-tint: #ece2f6;
@@ -81,7 +81,7 @@
 }
 
 [data-scheme="paper"] {
-  /* Paper — light neutral. On --bg: --fg 13.2:1, --fg-dim 5.0:1,
+  /* Paper — light neutral. On --bg: --fg 13.2:1, --fg-dim 5.1:1,
    * --accent-text 6.4:1, --danger 5.5:1; --on-accent on --accent 4.9:1.
    * --logo-body (terracotta against the green accent) 3.4:1 on --bg. */
   --scheme: light;
@@ -89,7 +89,7 @@
   --bg-elev: #fffefb;
   --bg-hover: #ebe7de;
   --fg: #2b2a26;
-  --fg-dim: #6d6a62;
+  --fg-dim: #6b6861; /* also 4.5:1 on --bg-hover and --accent-tint (Project Mode's sidebar) */
   --accent: #3b7d6b;
   --accent-text: #2a6355; /* darkened accent for text; the fill alone is 4.5:1 */
   --accent-tint: #dfece6;

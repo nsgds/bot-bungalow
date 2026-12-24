@@ -14,14 +14,22 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { ApiError, type UploadResult } from "./api";
 import {
   acceptList,
+  baseName,
   describeUploadError,
+  droppedItems,
   filesFrom,
   formatSize,
   formatTokens,
   groupAttachments,
   isFileDrag,
   isMarkdownName,
+  isCompletePageSet,
+  isProjectAttachment,
   pageCount,
+  pageNumbers,
+  pageRanges,
+  pageSetLabel,
+  pastedName,
   isLargeForContext,
   MAX_ATTACHMENTS,
   partitionForModel,
@@ -135,6 +143,10 @@ describe("formatSize / formatTokens", () => {
     expect(formatSize(1536)).toBe("1.5 KB");
     expect(formatSize(3 * 1024 * 1024)).toBe("3 MB");
     expect(formatSize(20.5 * 1024 * 1024)).toBe("20.5 MB");
+    expect(formatSize(1024 ** 3 - 1)).toBe("1024 MB");
+    expect(formatSize(1024 ** 3)).toBe("1 GB");
+    expect(formatSize(2.3 * 1024 ** 3)).toBe("2.3 GB");
+    expect(formatSize(10 * 1024 ** 4)).toBe("10240 GB");
   });
 
   it("marks token counts as estimates and pluralises", () => {
@@ -186,6 +198,30 @@ describe("describeUploadError", () => {
     );
     expect(describeUploadError(new ApiError(403, "Forbidden", null))).toBe(
       "Upload failed (HTTP 403).",
+    );
+  });
+
+  it("passes a structured refusal's message through; the store's statuses get their own lines", () => {
+    const detail = {
+      error: "quota_exceeded",
+      message: "This would pass your 10 GB of project files.",
+      used_bytes: 1,
+      quota_bytes: 2,
+      needed_bytes: 3,
+    };
+    expect(describeUploadError(new ApiError(507, detail, { detail }))).toBe(detail.message);
+    expect(describeUploadError(new ApiError(507, "Insufficient Storage", null))).toBe(
+      "There isn't room to store this file.",
+    );
+    expect(describeUploadError(new ApiError(411, "Length Required", null))).toBe(
+      "The upload's size didn't reach the server. Try again.",
+    );
+    expect(describeUploadError(new ApiError(429, "Too Many Requests", null))).toBe(
+      "Another upload of yours is still running. Try again when it's done.",
+    );
+    /* A message-shaped detail without a JSON body is not trusted (control). */
+    expect(describeUploadError(new ApiError(507, detail, null))).toBe(
+      "There isn't room to store this file.",
     );
   });
 
@@ -247,6 +283,50 @@ describe("slotsLeft", () => {
   });
 });
 
+describe("project attachments", () => {
+  it("baseName: the last segment of a path label; a plain name as it is", () => {
+    expect(baseName("notes/decisions.md")).toBe("decisions.md");
+    expect(baseName("…/deep/er/decisions.md")).toBe("decisions.md");
+    expect(baseName("plain.md")).toBe("plain.md");
+    expect(baseName("")).toBe("");
+    expect(baseName("odd/")).toBe("odd/");
+  });
+
+  it("pastedName: a generically named clipboard image gets a local-time name; a real name keeps it", () => {
+    const now = new Date(2026, 8, 7, 4, 3, 2);
+    expect(pastedName(new File(["x"], "image.png"), now)).toBe("Pasted image 2026-09-07 04.03.02.png");
+    expect(pastedName(new File(["x"], "IMAGE.JPEG"), now)).toBe("Pasted image 2026-09-07 04.03.02.jpeg");
+    expect(pastedName(new File(["x"], "image.tif"), now)).toBe("Pasted image 2026-09-07 04.03.02.tif");
+    expect(pastedName(new File(["x"], "screenshot.png"), now)).toBeNull();
+    expect(pastedName(new File(["x"], "image.svg"), now)).toBeNull();
+    expect(pastedName(new File(["x"], "my image.png"), now)).toBeNull();
+  });
+
+  it("isProjectAttachment: a row made from a project file's version", () => {
+    const project = { project_id: "p1", file_id: "f1", number: 1, latest: 1, newer: false };
+    expect(isProjectAttachment({ project })).toBe(true);
+    expect(isProjectAttachment({ project: null })).toBe(false);
+    expect(isProjectAttachment({})).toBe(false);
+  });
+
+  it("droppedItems: folders by their entries, files by their items; without items, the plain files", () => {
+    const file = new File(["x"], "a.md");
+    const item = (entry: { isDirectory: boolean; name: string } | null, got: File | null) =>
+      ({ kind: "file", webkitGetAsEntry: () => entry, getAsFile: () => got }) as unknown as DataTransferItem;
+    const transfer = {
+      items: [
+        item({ isDirectory: true, name: "docs" }, null),
+        item({ isDirectory: false, name: "a.md" }, file),
+        { kind: "string", getAsFile: () => null } as unknown as DataTransferItem,
+      ],
+      files: [file],
+    } as unknown as DataTransfer;
+    expect(droppedItems(transfer)).toEqual({ files: [file], folders: ["docs"] });
+    expect(droppedItems({ items: [], files: [file] } as unknown as DataTransfer)).toEqual({ files: [file], folders: [] });
+    expect(droppedItems(null)).toEqual({ files: [], folders: [] });
+  });
+});
+
 describe("groupAttachments / pageCount (M8.6)", () => {
   const doc = { id: "d1", kind: "document" as const, filename: "report.pdf", mime: "application/pdf", size: 9, source_id: null, page: null };
   const p2 = { id: "p2", kind: "image" as const, filename: "report p2.png", mime: "image/png", size: 1, source_id: "d1", page: 2 };
@@ -269,10 +349,65 @@ describe("groupAttachments / pageCount (M8.6)", () => {
     expect(fresh.others).toEqual([]);
   });
 
+  it("a project PDF's stand-in pages are named from the file's name, not its path", () => {
+    const fresh = groupAttachments([
+      { ...doc, filename: "notes/scans/report.pdf", pages: [{ id: "p1", page: 1 }] },
+    ]);
+    expect(fresh.documents[0].pages[0].filename).toBe("report.pdf p1");
+  });
+
   it("pageCount", () => {
     expect(pageCount(1)).toBe("1 page");
     expect(pageCount(12)).toBe("12 pages");
     expect(pageCount(0)).toBe("0 pages");
+  });
+});
+
+describe("partial page sets: the pages a tool showed", () => {
+  const doc = { id: "d1", kind: "document" as const, filename: "docs/report.pdf", mime: "application/pdf", size: 9, source_id: null, page: null };
+  const page = (n: number) => ({ id: `p${n}`, kind: "image" as const, filename: `report p${n}.png`, mime: "image/png", size: 1, source_id: "d1", page: n });
+  const group = (numbers: number[], extra: Record<string, unknown> = {}) => ({
+    document: { ...doc, ...extra },
+    pages: numbers.map(page),
+  });
+
+  it("pageNumbers: the real numbers, a page without one by its position", () => {
+    expect(pageNumbers([page(5), page(6)])).toEqual([5, 6]);
+    expect(pageNumbers([{ page: null }, { page: null }])).toEqual([1, 2]);
+  });
+
+  it("pageRanges joins runs of consecutive pages", () => {
+    expect(pageRanges([5, 6, 7, 8])).toBe("5–8");
+    expect(pageRanges([3])).toBe("3");
+    expect(pageRanges([1, 4, 9])).toBe("1, 4, 9");
+    expect(pageRanges([1, 2, 3, 7, 10, 11])).toBe("1–3, 7, 10–11");
+    expect(pageRanges([])).toBe("");
+  });
+
+  it("a whole PDF is complete: pages 1..n, and n is the count when known", () => {
+    expect(isCompletePageSet(group([1, 2, 3]))).toBe(true);
+    expect(isCompletePageSet(group([1, 2, 3], { page_total: 3 }))).toBe(true);
+    expect(isCompletePageSet(group([1, 2, 3, 4], { page_total: 200 }))).toBe(false);
+    expect(isCompletePageSet(group([5, 6, 7, 8], { page_total: 200 }))).toBe(false);
+    expect(isCompletePageSet(group([2, 3]))).toBe(false);
+    /* A tool's pages never claim the whole PDF without its count. */
+    expect(isCompletePageSet(group([1, 2, 3, 4], { origin: "tool" }))).toBe(false);
+    expect(isCompletePageSet(group([1, 2, 3], { origin: "tool", page_total: 3 }))).toBe(true);
+    expect(isCompletePageSet(group([1, 2], { origin: null, page_total: null }))).toBe(true);
+  });
+
+  it("pageSetLabel: an attachment's count as today, a tool's pages by number and the PDF's count", () => {
+    expect(pageSetLabel(group([1, 2, 3]))).toBe("3 pages");
+    expect(pageSetLabel(group([1]))).toBe("1 page");
+    expect(pageSetLabel(group([]))).toBe("0 pages");
+    expect(pageSetLabel(group([5, 6, 7, 8], { origin: "tool", page_total: 200 }))).toBe("pages 5–8 of 200");
+    expect(pageSetLabel(group([1, 2, 3, 4], { origin: "tool", page_total: 200 }))).toBe("pages 1–4 of 200");
+    expect(pageSetLabel(group([3], { origin: "tool", page_total: 200 }))).toBe("page 3 of 200");
+    expect(pageSetLabel(group([1, 4, 9], { origin: "tool", page_total: 1234 }))).toBe("pages 1, 4, 9 of 1,234");
+    expect(pageSetLabel(group([1, 2, 3], { origin: "tool", page_total: 3 }))).toBe("3 pages");
+    /* The count unknown: which pages, and no claim of a whole. */
+    expect(pageSetLabel(group([1, 2, 3, 4], { origin: "tool" }))).toBe("pages 1–4");
+    expect(pageSetLabel(group([5, 6]))).toBe("pages 5–6");
   });
 });
 
@@ -510,7 +645,7 @@ describe("Composer attachments (mounted)", () => {
     /* A failed chip is not in flight: sending the text alone stays possible. */
     expect(sendButton().disabled).toBe(false);
 
-    document.querySelector<HTMLButtonElement>('li.chip.failed button[aria-label="Dismiss"]')!.click();
+    document.querySelector<HTMLButtonElement>('li.chip.failed button[aria-label="Dismiss photo.png"]')!.click();
     flushSync();
     expect(document.querySelector("li.chip.failed")).toBeNull();
   });

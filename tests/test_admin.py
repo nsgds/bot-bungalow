@@ -10,7 +10,7 @@ import json
 from typing import Any
 
 import httpx
-from conftest import as_admin, as_user, seed_prompt
+from conftest import app_with, as_admin, as_user, seed_prompt
 from fake_openai import FakeOpenAI
 from fastapi import FastAPI
 
@@ -316,6 +316,118 @@ async def test_model_settings_defaults_and_update(client: httpx.AsyncClient) -> 
     assert updated["context_length"] == 16384
     assert updated["enabled"] is True
     assert updated["display_name"] == "M"
+
+
+async def test_the_tools_flag_is_kept_when_a_put_leaves_it_out(client: httpx.AsyncClient) -> None:
+    """The model PUT is a full replace except ``tools``: omitted, a new row
+    takes False and an existing row keeps its value (an older admin tab or a
+    headless recipe can't switch project chats' tools off by not knowing
+    the key); sent, it is set."""
+    endpoint = await create_endpoint(client)
+    eid = endpoint["id"]
+    row = (await put_model(client, eid, "m", context_length=8192)).json()
+    assert row["tools"] is False
+    row = (await put_model(client, eid, "m", context_length=8192, tools=True)).json()
+    assert row["tools"] is True
+    resp = await put_model(client, eid, "m", context_length=16384, vision=True)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["tools"] is True and resp.json()["context_length"] == 16384
+    row = (await put_model(client, eid, "m", context_length=16384, tools=False)).json()
+    assert row["tools"] is False
+    assert (await put_model(client, eid, "n", context_length=8192, tools=True)).json()["tools"]
+    listed = await client.get(f"/api/admin/endpoints/{eid}", headers=as_admin())
+    flags = {m["model"]: m["settings"]["tools"] for m in listed.json()["models"] if m["settings"]}
+    assert flags == {"m": False, "n": True}
+
+
+async def test_tool_pictures_and_their_cost_are_kept_when_a_put_leaves_them_out(
+    client: httpx.AsyncClient,
+) -> None:
+    """Like ``tools``: omitted (or null), a new row takes False and NULL and
+    an existing row keeps its values; sent, they are set. The cost is the
+    wizard's figure, never below the fixed estimate."""
+    endpoint = await create_endpoint(client)
+    eid = endpoint["id"]
+    row = (await put_model(client, eid, "m", context_length=8192)).json()
+    assert (row["tool_pictures"], row["picture_tokens"]) == (False, None)
+    row = (
+        await put_model(
+            client,
+            eid,
+            "m",
+            context_length=8192,
+            tools=True,
+            tool_pictures=True,
+            picture_tokens=3700,
+        )
+    ).json()
+    assert (row["tools"], row["tool_pictures"], row["picture_tokens"]) == (True, True, 3700)
+    resp = await put_model(client, eid, "m", context_length=16384, vision=True)
+    assert resp.status_code == 200, resp.text
+    kept = resp.json()
+    assert (kept["tool_pictures"], kept["picture_tokens"], kept["context_length"]) == (
+        True,
+        3700,
+        16384,
+    )
+    resp = await put_model(
+        client, eid, "m", context_length=16384, tool_pictures=None, picture_tokens=None
+    )
+    assert (resp.json()["tool_pictures"], resp.json()["picture_tokens"]) == (True, 3700)
+    row = (
+        await put_model(
+            client, eid, "m", context_length=16384, tool_pictures=False, picture_tokens=1024
+        )
+    ).json()
+    assert (row["tool_pictures"], row["picture_tokens"]) == (False, 1024)
+    for bad in (1023, 0, -5, 1_000_001, "lots", True):
+        resp = await put_model(client, eid, "m", context_length=16384, picture_tokens=bad)
+        assert resp.status_code == 422, bad
+    assert (await put_model(client, eid, "n", context_length=8192, tool_pictures=True)).json()[
+        "tool_pictures"
+    ]
+    listed = await client.get(f"/api/admin/endpoints/{eid}", headers=as_admin())
+    shown = {
+        m["model"]: (m["settings"]["tool_pictures"], m["settings"]["picture_tokens"])
+        for m in listed.json()["models"]
+        if m["settings"]
+    }
+    assert shown == {"m": (False, 1024), "n": (True, None)}
+
+
+async def test_the_step_limit_is_an_admin_setting(
+    app: FastAPI, client: httpx.AsyncClient, tmp_path: Any, fake_openai: FakeOpenAI
+) -> None:
+    async def put(body: dict[str, Any]) -> httpx.Response:
+        return await client.put("/api/admin/settings", json=body, headers=as_admin())
+
+    report = (await client.get("/api/admin/settings", headers=as_admin())).json()
+    assert report["limits"]["max_tool_steps"] == {
+        "value": 20,
+        "saved": None,
+        "default": 20,
+        "floor": 1,
+        "ceiling": 50,
+        "source": "env",
+        "clamped": False,
+    }
+    for bad in (0, 51, "20", 2.5):
+        assert (await put({"max_tool_steps": bad})).status_code == 422, bad
+    resp = await put({"max_tool_steps": 50})
+    assert resp.status_code == 200
+    assert resp.json()["limits"]["max_tool_steps"]["value"] == 50
+    assert resp.json()["limits"]["max_tool_steps"]["source"] == "admin"
+    # Omitted keys stay; null clears back to the default.
+    resp = await put({"pdf_max_pages": 10})
+    assert resp.json()["limits"]["max_tool_steps"]["value"] == 50
+    resp = await put({"max_tool_steps": None})
+    assert resp.json()["limits"]["max_tool_steps"]["value"] == 20
+    # The environment's default, and an empty variable reads as unset.
+    assert load_settings({"BUNGALOW_MAX_TOOL_STEPS": "7"}).max_tool_steps == 7
+    assert load_settings({"BUNGALOW_MAX_TOOL_STEPS": ""}).max_tool_steps == 20
+    async with app_with(tmp_path, fake_openai, max_tool_steps=7) as (_, other):
+        report = (await other.get("/api/admin/settings", headers=as_admin())).json()
+        assert report["limits"]["max_tool_steps"]["default"] == 7
 
 
 async def test_cap_is_bounded_to_half_the_window_and_defaults_to_a_quarter(
@@ -721,16 +833,17 @@ async def test_verified_badge_is_derived_from_the_wizard_run(
     client: httpx.AsyncClient, settings: Settings, fake_openai: FakeOpenAI
 ) -> None:
     """verified iff the run's proposal equals the row's on the measured
-    CAPABILITIES — shape, levels, fragments, resend_reasoning, vision; NOT
-    reasoning_default since M4 (a preference, not a capability) — and its
+    CAPABILITIES — shape, levels, fragments, resend_reasoning, vision, tools;
+    NOT reasoning_default since M4 (a preference, not a capability) — and its
     unmeasured list is empty; partial
-    when equal with a non-empty list; unverified for no run, a proposal-less
+    when equal with a non-empty list — a run from before the tools step
+    reads partial, tools unmeasured; unverified for no run, a proposal-less
     run (a migrated row), or a disagreeing proposal — and nothing is stored:
     the badge follows every write."""
     fake_openai.models = ["m"]
     endpoint = await create_endpoint(client)
     eid = endpoint["id"]
-    proposal = {**SWITCH, "vision": True}
+    proposal = {**SWITCH, "vision": True, "tools": False, "tool_pictures": False}
 
     async def badge() -> dict[str, Any]:
         resp = await client.get(f"/api/admin/endpoints/{eid}", headers=as_admin())
@@ -745,6 +858,23 @@ async def test_verified_badge_is_derived_from_the_wizard_run(
         "ran_at": None,
     }
 
+    # A run from before the tools step: compared without tools (nor tool
+    # pictures, a later step), which it couldn't have measured.
+    await insert_wizard_run(settings, eid, "m", proposed={**SWITCH, "vision": True})
+    assert await badge() == {
+        "status": "partial",
+        "unmeasured": ["tools", "tool_pictures"],
+        "ran_at": "2026-09-03T10:00:00+00:00",
+    }
+    # One from before the picture step: tool pictures alone.
+    await insert_wizard_run(
+        settings, eid, "m", proposed={**SWITCH, "vision": True, "tools": False}
+    )
+    assert await badge() == {
+        "status": "partial",
+        "unmeasured": ["tool_pictures"],
+        "ran_at": "2026-09-03T10:00:00+00:00",
+    }
     await insert_wizard_run(settings, eid, "m", proposed=proposal)
     assert await badge() == {
         "status": "verified",

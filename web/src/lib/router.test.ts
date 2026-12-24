@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 import {
   build,
+  fileOf,
   isAdminRoute,
   panelOf,
   parse,
@@ -18,8 +19,13 @@ import {
 const ROUTES: Array<[Route, string]> = [
   [{ kind: "new" }, "/"],
   [{ kind: "chat", id: "abc123" }, "/c/abc123"],
+  [{ kind: "projects" }, "/p"],
+  [{ kind: "project", id: "p1" }, "/p/p1"],
+  [{ kind: "project", id: "p1", file: "f/1" }, "/p/p1/files/f%2F1"],
+  [{ kind: "project-new", id: "p1" }, "/p/p1/new"],
   [{ kind: "settings" }, "/settings"],
   [{ kind: "admin" }, "/admin"],
+  [{ kind: "admin-disk" }, "/admin/disk"],
   [{ kind: "admin-endpoint", id: "e1" }, "/admin/endpoints/e1"],
   [
     { kind: "admin-endpoint", id: "e1", panel: { kind: "wizard", model: "m/1" } },
@@ -48,12 +54,14 @@ describe("build/parse", () => {
     expect(parse(path)).toEqual({ kind: "chat", id });
     const endpoint = build({ kind: "admin-endpoint", id });
     expect(parse(endpoint)).toEqual({ kind: "admin-endpoint", id });
+    expect(parse(build({ kind: "project-new", id }))).toEqual({ kind: "project-new", id });
   });
 
   it("ignores query and hash, tolerates one trailing slash", () => {
     expect(parse("/settings?x=1")).toEqual({ kind: "settings" });
     expect(parse("/c/abc#frag")).toEqual({ kind: "chat", id: "abc" });
     expect(parse("/admin/")).toEqual({ kind: "admin" });
+    expect(parse("/admin/disk/?x=1")).toEqual({ kind: "admin-disk" });
     expect(parse("/c/abc/")).toEqual({ kind: "chat", id: "abc" });
     expect(parse("/?q")).toEqual({ kind: "new" });
   });
@@ -69,6 +77,16 @@ describe("build/parse", () => {
       "/admin/endpoints",
       "/admin/endpoints/e1/x",
       "/admin/x/e1",
+      "/admin/disk/x",
+      "/admin/disks",
+      "/disk",
+      "/p/p1/old",
+      "/p/p1/new/x",
+      "/p/p1/files",
+      "/p/p1/files/",
+      "/p/p1/files/f1/x",
+      "/p/p1/file/f1",
+      "/p/p1/new/f1",
       "/api/me",
       "/C/abc",
       "relative",
@@ -85,9 +103,11 @@ describe("build/parse", () => {
 });
 
 describe("isAdminRoute / sameRoute", () => {
-  it("flags exactly the two admin routes", () => {
+  it("flags exactly the three admin routes, the Disk page included", () => {
     const flags = ROUTES.map(([route]) => isAdminRoute(route));
-    expect(flags).toEqual([false, false, false, true, true, true, true]);
+    expect(flags).toEqual([false, false, false, false, false, false, false, true, true, true, true, true]);
+    expect(isAdminRoute({ kind: "admin-disk" })).toBe(true);
+    expect(sameRoute({ kind: "admin-disk" }, { kind: "admin" })).toBe(false);
   });
 
   it("ignores the panel suffix — opening or closing a panel is the same route", () => {
@@ -104,6 +124,17 @@ describe("isAdminRoute / sameRoute", () => {
     /* Only the two panel kinds parse; four segments never do. */
     expect(parse("/admin/endpoints/e1/report/m")).toBeNull();
     expect(parse("/admin/endpoints/e1/wizard")).toBeNull();
+  });
+
+  it("ignores the file suffix — opening or closing a file is the same project page", () => {
+    const bare: Route = { kind: "project", id: "p1" };
+    const open: Route = { kind: "project", id: "p1", file: "f1" };
+    expect(sameRoute(bare, open)).toBe(true);
+    expect(sameRoute(open, { kind: "project", id: "p2", file: "f1" })).toBe(false);
+    expect(fileOf(bare)).toBeNull();
+    expect(fileOf(open)).toBe("f1");
+    expect(fileOf({ kind: "chat", id: "f1" })).toBeNull();
+    expect(parse("/p/p1/files/f1/")).toEqual(open);
   });
 
   it("compares kind and id", () => {

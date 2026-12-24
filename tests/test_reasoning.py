@@ -298,19 +298,31 @@ def run_row(
 
 
 def test_badge_fields_are_the_capabilities_without_the_default() -> None:
-    assert reasoning.MEASURED_FIELDS == (*reasoning.STRUCT_FIELDS, "vision")
+    assert reasoning.MEASURED_FIELDS == (
+        *reasoning.STRUCT_FIELDS,
+        "vision",
+        "tools",
+        "tool_pictures",
+    )
     assert reasoning.BADGE_FIELDS == (
         "reasoning_shape",
         "reasoning_levels",
         "reasoning_fragments",
         "resend_reasoning",
         "vision",
+        "tools",
+        "tool_pictures",
     )
 
 
 def test_derive_verified_matrix() -> None:
     row = row_of(preset_values("switch_enable_thinking"), vision=1)
-    proposal = {**preset_values("switch_enable_thinking"), "vision": True}
+    proposal = {
+        **preset_values("switch_enable_thinking"),
+        "vision": True,
+        "tools": False,
+        "tool_pictures": False,
+    }
     none = {"status": "unverified", "unmeasured": [], "ran_at": None}
 
     assert derive_verified(row, None) == none
@@ -373,6 +385,106 @@ def test_derive_verified_matrix() -> None:
         run_row({**proposal, "reasoning_levels": ["on", "off"]}),
     ):
         assert derive_verified(row, garbage)["status"] == "unverified"
+
+
+def test_tools_join_the_badge_and_an_old_run_reads_partial() -> None:
+    values = preset_values("switch_enable_thinking")
+    row = row_of(values, vision=1, tools=0)
+    old = {**values, "vision": True}  # a run from before the tools step
+    # Compared without tools (nor tool pictures, a later step still) and
+    # reported as unmeasured — never verified on a missing key read as False,
+    # never unverified on None against False.
+    assert derive_verified(row, run_row(old)) == {
+        "status": "partial",
+        "unmeasured": ["tools", "tool_pictures"],
+        "ran_at": "t",
+    }
+    # Listed once, beside what the run itself could not measure.
+    assert derive_verified(row, run_row(old, ["tools", "vision"]))["unmeasured"] == [
+        "tools",
+        "vision",
+        "tool_pictures",
+    ]
+    assert derive_verified(row, run_row(old, ["vision"]))["unmeasured"] == [
+        "vision",
+        "tools",
+        "tool_pictures",
+    ]
+    # A hand-ticked Tools against an old run reads partial too.
+    assert derive_verified({**row, "tools": 1}, run_row(old))["status"] == "partial"
+    # With the keys the run is compared on them.
+    current = {**old, "tool_pictures": False}
+    assert derive_verified(row, run_row({**current, "tools": False}))["status"] == "verified"
+    assert derive_verified({**row, "tools": 1}, run_row({**current, "tools": True})) == {
+        "status": "verified",
+        "unmeasured": [],
+        "ran_at": "t",
+    }
+    assert derive_verified({**row, "tools": 1}, run_row({**current, "tools": False}))["status"] == (
+        "unverified"
+    )
+    assert derive_verified(row, run_row({**current, "tools": True}))["status"] == "unverified"
+    # A row without the columns reads False.
+    bare = row_of(values, vision=1)
+    assert derive_verified(bare, run_row({**current, "tools": False}))["status"] == "verified"
+    # No proposal stays unverified with nothing added.
+    assert derive_verified(row, run_row(None)) == {
+        "status": "unverified",
+        "unmeasured": [],
+        "ran_at": "t",
+    }
+
+
+def test_tool_pictures_join_the_badge_and_a_run_from_before_the_step_reads_partial() -> None:
+    values = preset_values("switch_enable_thinking")
+    row = row_of(values, vision=1, tools=1, tool_pictures=0)
+    before = {**values, "vision": True, "tools": True}  # a run from before the picture step
+    assert derive_verified(row, run_row(before)) == {
+        "status": "partial",
+        "unmeasured": ["tool_pictures"],
+        "ran_at": "t",
+    }
+    # A hand-ticked box against that run is compared without it: partial.
+    assert derive_verified({**row, "tool_pictures": 1}, run_row(before))["status"] == "partial"
+    # With the key, it is a capability like the others.
+    measured = {**before, "tool_pictures": True, "picture_tokens": 3700}
+    ticked = {**row, "tool_pictures": 1, "picture_tokens": 3700}
+    assert derive_verified(ticked, run_row(measured)) == {
+        "status": "verified",
+        "unmeasured": [],
+        "ran_at": "t",
+    }
+    assert derive_verified({**ticked, "tool_pictures": 0}, run_row(measured))["status"] == (
+        "unverified"
+    )
+    assert (
+        derive_verified(ticked, run_row({**measured, "tool_pictures": False}))["status"]
+        == "unverified"
+    )
+    # The cost counts one way: a row counting pictures below the last
+    # measurement (none counts 1,024) un-badges; a higher figure keeps it.
+    for cost, status in ((None, "unverified"), (1024, "unverified"), (3699, "unverified")):
+        held = {**ticked, "picture_tokens": cost}
+        assert derive_verified(held, run_row(measured))["status"] == status
+    for cost in (3700, 5000):
+        held = {**ticked, "picture_tokens": cost}
+        assert derive_verified(held, run_row(measured))["status"] == "verified"
+    # A measurement under the floor is the floor: an unmeasured row agrees.
+    floor = {**measured, "picture_tokens": 1024}
+    assert derive_verified({**ticked, "picture_tokens": None}, run_row(floor))["status"] == (
+        "verified"
+    )
+    # Nothing measured (a carried null) compares nothing.
+    carried = {**measured, "picture_tokens": None}
+    assert derive_verified({**ticked, "picture_tokens": None}, run_row(carried))["status"] == (
+        "verified"
+    )
+    # Unmeasured this run: listed once.
+    assert derive_verified(ticked, run_row(measured, ["tool_pictures"])) == {
+        "status": "partial",
+        "unmeasured": ["tool_pictures"],
+        "ran_at": "t",
+    }
 
 
 # --- upstream.fragment_for_level ----------------------------------------------

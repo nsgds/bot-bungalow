@@ -10,7 +10,9 @@
  * `oncreated` explicitly. The list is refetched on mount and on
  * visibilitychange → visible, and a model's `live: null` (an inconclusive
  * probe) counts as shown on first sight but keeps the model's previous
- * shown/hidden state on a later refetch. */
+ * shown/hidden state on a later refetch. On a project's page files are
+ * attached for the picked model, and a switch to a model without vision
+ * drops image chips, which stay in the project's files. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import type { Conversation, ModelOption, Prompt, SystemPromptSnapshot } from "./api";
@@ -18,6 +20,8 @@ import type { Conversation, ModelOption, Prompt, SystemPromptSnapshot } from "./
 const state = vi.hoisted(() => ({
   calls: [] as string[],
   createCalls: [] as Array<{ endpoint_id: string; model: string; system_prompt: unknown }>,
+  /* The title argument of each conversations.create, in order. */
+  createTitles: [] as Array<string | null>,
   promptCreateCalls: [] as Array<{ name: string; body: string }>,
   listFails: false,
   /* The next conversations.create rejects (a model disabled meanwhile). */
@@ -27,6 +31,10 @@ const state = vi.hoisted(() => ({
    * repeats); empty = the refetch fails and the current list stands. */
   modelsResults: [] as ModelOption[][],
   modelsCalls: 0,
+  /* The project_id argument of each conversations.create. */
+  createProjects: [] as Array<string | null>,
+  /* Each files.attach: project, file, version and target. */
+  attachCalls: [] as Array<{ projectId: string; fileId: string; versionId: string; target: unknown }>,
 }));
 
 vi.mock("./api", async (importOriginal) => {
@@ -67,15 +75,70 @@ vi.mock("./api", async (importOriginal) => {
           return { id: "u2", name, body, shared: false, updated_at: "2026-09-02T00:00:00Z" };
         },
       },
+      files: {
+        ...actual.api.files,
+        list: async () => ({
+          folder: { id: null, name: null, path: [] },
+          project_entries: 3,
+          entries: ["notes.md", "photo.png", "scan.png"].map((name) => ({
+            id: `f-${name}`,
+            kind: "file",
+            name,
+            parent_id: null,
+            created_at: "",
+            updated_at: "",
+            size: 4,
+            version_count: 1,
+            latest: {
+              id: `v-${name}`,
+              number: 1,
+              size: 4,
+              action: "uploaded",
+              restored_from: null,
+              created_at: "",
+              reader: name.endsWith(".png") ? "image" : "text",
+              reader_note: null,
+              format: null,
+              text_encoding: null,
+              text_chars: 4,
+              pdf_pages: null,
+              image_width: null,
+              image_height: null,
+              same_as_current: true,
+              frees_bytes: 0,
+            },
+          })),
+        }),
+        attach: async (projectId: string, fileId: string, versionId: string, target: unknown) => {
+          state.attachCalls.push({ projectId, fileId, versionId, target });
+          const name = fileId.slice(2);
+          return {
+            id: `a-${name}`,
+            kind: name.endsWith(".png") ? "image" : "text",
+            filename: `pics/${name}`,
+            mime: name.endsWith(".png") ? "image/png" : "text/plain",
+            size: 4,
+            source_id: null,
+            page: null,
+            token_estimate: name.endsWith(".png") ? 1024 : 1,
+            context_length: 32768,
+            project: { project_id: projectId, file_id: fileId, number: 1, latest: 1, newer: false },
+          };
+        },
+      },
       conversations: {
         ...actual.api.conversations,
         create: async (
           endpoint_id: string,
           model: string,
           system_prompt: SystemPromptSnapshot | null = null,
+          title: string | null = null,
+          project_id: string | null = null,
         ): Promise<Conversation> => {
           state.calls.push("conversations.create");
           state.createCalls.push({ endpoint_id, model, system_prompt });
+          state.createTitles.push(title);
+          state.createProjects.push(project_id);
           if (state.createFailsOnce) {
             state.createFailsOnce = false;
             throw new actual.ApiError(422, "model disabled", { detail: "model disabled" });
@@ -86,6 +149,8 @@ vi.mock("./api", async (importOriginal) => {
             model,
             title: "New chat",
             system_prompt_name: system_prompt?.name ?? null,
+            project_id,
+            project_number: project_id === null ? null : 1,
             created_at: "2026-09-02T00:00:00Z",
             updated_at: "2026-09-02T00:00:00Z",
           };
@@ -268,12 +333,15 @@ beforeEach(() => {
   document.body.innerHTML = "";
   state.calls = [];
   state.createCalls = [];
+  state.createTitles = [];
   state.promptCreateCalls = [];
   state.listFails = false;
   state.createFailsOnce = false;
   state.store.clear();
   state.modelsResults = [];
   state.modelsCalls = 0;
+  state.createProjects = [];
+  state.attachCalls = [];
   oncreated = vi.fn();
 });
 
@@ -324,6 +392,52 @@ describe("NewChat prompt picker", () => {
     expect(state.store.has("bungalow.lastPrompt")).toBe(false);
     expect(oncreated).toHaveBeenCalledTimes(1);
     expect(oncreated.mock.calls[0][1]).toBe("hello");
+  });
+
+  it("a typed title goes to the create trimmed; a blank one leaves it to the first message", async () => {
+    await mountNewChat();
+    const field = document.querySelector<HTMLInputElement>("#title-input");
+    expect(field?.maxLength).toBe(60);
+    field!.value = "  Soup ideas  ";
+    field!.dispatchEvent(new Event("input", { bubbles: true }));
+    typeMessage("hello");
+    sendButton().click();
+    await until(() => oncreated.mock.calls.length === 1, "the handover");
+    expect(state.createTitles).toEqual(["Soup ideas"]);
+
+    if (component !== null) unmount(component);
+    component = null;
+    document.body.innerHTML = "";
+    state.createTitles = [];
+    await mountNewChat();
+    const blank = document.querySelector<HTMLInputElement>("#title-input");
+    blank!.value = "   ";
+    blank!.dispatchEvent(new Event("input", { bubbles: true }));
+    typeMessage("hello");
+    sendButton().click();
+    await until(() => state.createTitles.length === 1, "the second create");
+    expect(state.createTitles).toEqual([null]);
+  });
+
+  it("the typed title survives leaving the page, like the draft, and clears once created", async () => {
+    state.store.set("bungalow.newChatTitle", "Kept from before");
+    await mountNewChat();
+    const field = () => document.querySelector<HTMLInputElement>("#title-input")!;
+    await until(() => field().value === "Kept from before", "the restored title");
+    field().value = "Soup ideas";
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    await until(() => state.store.get("bungalow.newChatTitle") === "Soup ideas", "the stored title");
+    field().value = "   ";
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    await until(() => !state.store.has("bungalow.newChatTitle"), "a blank title stored as nothing");
+    field().value = "Soup ideas";
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    typeMessage("hello");
+    sendButton().click();
+    await until(() => oncreated.mock.calls.length === 1, "the handover");
+    await new Promise((resolve) => setTimeout(resolve, 400)); // past the write debounce
+    expect(state.store.has("bungalow.newChatTitle")).toBe(false);
+    expect(state.createTitles).toEqual(["Soup ideas"]);
   });
 
   it("re-selecting the preset after an edit restores its text and clears the mark", async () => {
@@ -730,5 +844,364 @@ describe("NewChat model list refetch", () => {
     await until(() => state.modelsCalls === 2, "the refetch");
     await until(() => optionValues().length === 3, "the grown list");
     expect(modelSelect().value).toBe("e1::sw");
+  });
+});
+
+describe("NewChat in a project", () => {
+  async function mountInProject(navigate = vi.fn()): Promise<typeof navigate> {
+    state.modelsResults = [[MODEL, DIAL, SWITCH]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [MODEL, DIAL, SWITCH], isAdmin: false, oncreated, navigate, projectId: "p1" },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    return navigate;
+  }
+
+  it("offers the same picker as a Simple chat — nothing layered above the prompt", async () => {
+    await mountInProject();
+    expect(document.querySelector("pre.layer")).toBeNull();
+    expect(document.querySelector('label[for="prompt-select"]')?.textContent).toBe("System prompt");
+  });
+
+  it("creates the chat in the project and keeps the model, draft and title per project", async () => {
+    state.store.set("bungalow.lastModel", "e1::sw");
+    state.store.set("bungalow.lastModel.project.p1", "e1::dial");
+    state.store.set("bungalow.newChatDraft", "a Simple draft");
+    state.store.set("bungalow.newChatDraft.project.p1", "the project draft");
+    await mountInProject();
+    expect(modelSelect().value).toBe("e1::dial");
+    expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")!.value).toBe(
+      "the project draft",
+    );
+    const title = document.querySelector<HTMLInputElement>("#title-input")!;
+    title.value = "Beds";
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    await until(
+      () => state.store.get("bungalow.newChatTitle.project.p1") === "Beds",
+      "the per-project title",
+    );
+    switchModel("e1::m1");
+    sendButton().click();
+    await until(() => oncreated.mock.calls.length === 1, "the handover");
+    expect(state.createProjects).toEqual(["p1"]);
+    expect(state.store.get("bungalow.lastModel.project.p1")).toBe("e1::m1");
+    expect(state.store.get("bungalow.lastModel")).toBe("e1::sw");
+    expect(state.store.get("bungalow.newChatDraft")).toBe("a Simple draft");
+    expect(state.store.has("bungalow.newChatDraft.project.p1")).toBe(false);
+  });
+
+  it("a project without its own last model falls back to the user's", async () => {
+    state.store.set("bungalow.lastModel", "e1::dial");
+    await mountInProject();
+    expect(modelSelect().value).toBe("e1::dial");
+  });
+
+  it("a project whose remembered model is no longer offered falls back to the user's", async () => {
+    state.store.set("bungalow.lastModel", "e1::sw");
+    state.store.set("bungalow.lastModel.project.p1", "e1::gone");
+    await mountInProject();
+    expect(modelSelect().value).toBe("e1::sw");
+  });
+
+  const VISION: ModelOption = { ...MODEL, model: "vis", display_name: "Vision", vision: true };
+
+  /* Through the paperclip's menu and the picker, as a person would. */
+  async function attachFromProject(...names: string[]): Promise<void> {
+    const before = document.querySelectorAll(".composer .chip").length;
+    document.querySelector<HTMLButtonElement>('button[aria-label="Attach files"]')!.click();
+    flushSync();
+    [...document.querySelectorAll<HTMLButtonElement>(".attach-menu .menu button")][1].click();
+    flushSync();
+    await until(() => document.querySelectorAll(".picker-row").length === 3, "the picker's files");
+    for (const row of document.querySelectorAll<HTMLElement>(".picker-row")) {
+      if (names.includes(row.querySelector(".name")?.textContent ?? "")) row.querySelector<HTMLInputElement>("input")!.click();
+    }
+    flushSync();
+    [...document.querySelectorAll<HTMLButtonElement>(".project-picker button")]
+      .find((button) => button.textContent?.startsWith("Attach "))!
+      .click();
+    await until(() => document.querySelectorAll(".composer .chip").length === before + names.length, "the chips");
+  }
+
+  it("attaches project files for the picked model, and the first send hands their ids over", async () => {
+    state.store.set("bungalow.lastModel.project.p1", "e1::vis");
+    state.modelsResults = [[VISION, MODEL]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [VISION, MODEL], isAdmin: false, oncreated, projectId: "p1" },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    expect(modelSelect().value).toBe("e1::vis");
+    await attachFromProject("notes.md", "photo.png");
+    expect(state.attachCalls).toEqual([
+      { projectId: "p1", fileId: "f-notes.md", versionId: "v-notes.md", target: { endpoint_id: "e1", model: "vis" } },
+      { projectId: "p1", fileId: "f-photo.png", versionId: "v-photo.png", target: { endpoint_id: "e1", model: "vis" } },
+    ]);
+    sendButton().click();
+    await until(() => oncreated.mock.calls.length === 1, "the handover");
+    expect(oncreated.mock.calls[0][2]).toEqual(["a-notes.md", "a-photo.png"]);
+    expect(state.createProjects).toEqual(["p1"]);
+  });
+
+  it("the project picker prices pictures at the picked model's own cost, else at the floor", async () => {
+    const COSTLY: ModelOption = { ...VISION, model: "costly", display_name: "Costly", picture_tokens: 3700 };
+    state.store.set("bungalow.lastModel.project.p1", "e1::costly");
+    state.modelsResults = [[COSTLY, VISION]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [COSTLY, VISION], isAdmin: false, oncreated, projectId: "p1" },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    const costs = async (): Promise<string[]> => {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Attach files"]')!.click();
+      flushSync();
+      [...document.querySelectorAll<HTMLButtonElement>(".attach-menu .menu button")][1].click();
+      flushSync();
+      await until(() => document.querySelectorAll(".picker-row").length === 3, "the picker's files");
+      const lines = [...document.querySelectorAll(".picker-row .cost")].map((line) => line.textContent ?? "");
+      [...document.querySelectorAll<HTMLButtonElement>(".project-picker button")].find((b) => b.textContent === "Cancel")!.click();
+      await until(() => document.querySelector(".project-picker") === null, "the picker to close");
+      return lines;
+    };
+    expect(await costs()).toEqual(["Text · 4 B · ~1 token", "Image · 4 B · ~3,700 tokens", "Image · 4 B · ~3,700 tokens"]);
+    switchModel("e1::vis");
+    await settle();
+    expect(await costs()).toEqual(["Text · 4 B · ~1 token", "Image · 4 B · ~1,024 tokens", "Image · 4 B · ~1,024 tokens"]);
+  });
+
+  it("a switch to a model without vision drops project images, which stay in the project's files", async () => {
+    state.store.set("bungalow.lastModel.project.p1", "e1::vis");
+    state.modelsResults = [[VISION, MODEL]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [VISION, MODEL], isAdmin: false, oncreated, projectId: "p1" },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    await attachFromProject("notes.md", "photo.png");
+    switchModel("e1::m1");
+    await settle();
+    expect(document.querySelector(".notice.info span")?.textContent).toBe(
+      "Removed photo.png — this model can't see images. It stays in the project's files.",
+    );
+    expect([...document.querySelectorAll(".composer .chip .name")].map((name) => name.textContent)).toEqual(["notes.md"]);
+    switchModel("e1::vis");
+    await settle();
+    await attachFromProject("photo.png", "scan.png");
+    switchModel("e1::m1");
+    await settle();
+    expect(document.querySelector(".notice.info span")?.textContent).toBe(
+      "Removed 2 images — this model can't see images. They stay in the project's files.",
+    );
+  });
+
+  it("says under the model picker whether the picked model reads the project's files itself", async () => {
+    const READS: ModelOption = { ...MODEL, model: "reads", display_name: "Reader", tools: true };
+    const PLAIN: ModelOption = { ...MODEL, tools: false };
+    state.store.set("bungalow.lastModel.project.p1", "e1::reads");
+    state.modelsResults = [[READS, PLAIN]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [READS, PLAIN], isAdmin: false, oncreated, projectId: "p1" },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    const hint = () => document.querySelector("#model-tools-hint")?.textContent ?? null;
+    expect(modelSelect().value).toBe("e1::reads");
+    expect(hint()).toBe("Reads this project's files on its own.");
+    /* The picker is described by it, and it sits right under the picker. */
+    expect(modelSelect().getAttribute("aria-describedby")).toBe("model-tools-hint");
+    expect(modelSelect().nextElementSibling?.id).toBe("model-tools-hint");
+    switchModel("e1::m1");
+    expect(hint()).toBe("Can't read files on its own; attach them with the paperclip.");
+    switchModel("e1::reads");
+    expect(hint()).toBe("Reads this project's files on its own.");
+  });
+
+  it("says the picked model also sees pictures when its tools may show them, and not when its row lacks tools or vision", async () => {
+    const SEES: ModelOption = { ...MODEL, model: "sees", display_name: "Seer", vision: true, tools: true, tool_pictures: true };
+    const READS: ModelOption = { ...MODEL, model: "reads", display_name: "Reader", vision: true, tools: true, tool_pictures: false };
+    /* Pictures set on a row without vision: view_file isn't offered. */
+    const BLIND: ModelOption = { ...MODEL, model: "blind", display_name: "Blind", vision: false, tools: true, tool_pictures: true };
+    /* Pictures set on a row without tools: no tools are offered, so none. */
+    const PLAIN: ModelOption = { ...MODEL, vision: true, tools: false, tool_pictures: true };
+    state.store.set("bungalow.lastModel.project.p1", "e1::sees");
+    state.modelsResults = [[SEES, READS, BLIND, PLAIN]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [SEES, READS, BLIND, PLAIN], isAdmin: false, oncreated, projectId: "p1" },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    const hint = () => document.querySelector("#model-tools-hint")?.textContent ?? null;
+    expect(modelSelect().value).toBe("e1::sees");
+    expect(hint()).toBe("Reads this project's files and sees pictures.");
+    expect(modelSelect().getAttribute("aria-describedby")).toBe("model-tools-hint");
+    switchModel("e1::reads");
+    expect(hint()).toBe("Reads this project's files on its own.");
+    switchModel("e1::blind");
+    expect(hint()).toBe("Reads this project's files on its own.");
+    switchModel("e1::m1");
+    expect(hint()).toBe("Can't read files on its own; attach them with the paperclip.");
+  });
+
+  it("says the picked model also changes the project's files when its server reports reply length, with and without pictures", async () => {
+    const WRITES: ModelOption = { ...MODEL, model: "writes", display_name: "Writer", tools: true, tool_writes: true };
+    const SEES: ModelOption = { ...MODEL, model: "sees", display_name: "Seer", vision: true, tools: true, tool_pictures: true, tool_writes: true };
+    /* No usage on its endpoint: it reads only. */
+    const READS: ModelOption = { ...MODEL, model: "reads", display_name: "Reader", tools: true, tool_writes: false };
+    /* tool_writes without tools: nothing is offered, so the paperclip. */
+    const PLAIN: ModelOption = { ...MODEL, tools: false, tool_writes: true };
+    state.store.set("bungalow.lastModel.project.p1", "e1::writes");
+    state.modelsResults = [[WRITES, SEES, READS, PLAIN]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [WRITES, SEES, READS, PLAIN], isAdmin: false, oncreated, projectId: "p1" },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    const hint = () => document.querySelector("#model-tools-hint")?.textContent ?? null;
+    expect(modelSelect().value).toBe("e1::writes");
+    expect(hint()).toBe("Reads and changes this project's files on its own.");
+    switchModel("e1::sees");
+    expect(hint()).toBe("Reads and changes this project's files, and sees pictures.");
+    switchModel("e1::reads");
+    expect(hint()).toBe("Reads this project's files on its own.");
+    switchModel("e1::m1");
+    expect(hint()).toBe("Can't read files on its own; attach them with the paperclip.");
+  });
+
+  it("says nothing about files when the model list doesn't say, or in a Simple chat (controls)", async () => {
+    const UNSAID: ModelOption = { ...MODEL };
+    delete UNSAID.tools;
+    state.modelsResults = [[UNSAID]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [UNSAID], isAdmin: false, oncreated, projectId: "p1" },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    expect(document.querySelector("#model-tools-hint")).toBeNull();
+    expect(modelSelect().hasAttribute("aria-describedby")).toBe(false);
+    unmount(component);
+    component = null;
+    document.body.innerHTML = "";
+    const READS: ModelOption = { ...MODEL, tools: true };
+    state.modelsResults = [[READS]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [READS], isAdmin: false, oncreated },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    expect(document.querySelector("#model-tools-hint")).toBeNull();
+    expect(document.body.textContent).not.toContain("files on its own");
+  });
+
+  it("a project's first message may mention its chats: the picker lists the shell's list, asks for it afresh, and follows the picked model", async () => {
+    const WRITES: ModelOption = { ...MODEL, model: "writes", display_name: "Writer", tools: true, tool_writes: true };
+    const READS: ModelOption = { ...MODEL, model: "reads", display_name: "Reader", tools: true, tool_writes: false };
+    const chat = (id: string, number: number, title: string): Conversation => ({
+      id,
+      endpoint_id: "e1",
+      model: "m1",
+      title,
+      system_prompt_name: null,
+      project_id: "p1",
+      project_number: number,
+      created_at: "",
+      updated_at: "",
+    });
+    const refresh = vi.fn();
+    state.store.set("bungalow.lastModel.project.p1", "e1::writes");
+    state.modelsResults = [[WRITES, READS]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: {
+        models: [WRITES, READS],
+        isAdmin: false,
+        oncreated,
+        projectId: "p1",
+        chats: [chat("c2", 2, "Researcher"), chat("c1", 1, "Planner")],
+        onrefreshchats: refresh,
+      },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    const open = async () => {
+      const box = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+      box.focus();
+      box.value = "";
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+      box.value = "@";
+      box.setSelectionRange(1, 1);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+      await until(() => document.querySelector(".mention-picker") !== null, "the picker");
+    };
+    await open();
+    await until(() => document.querySelector('[role="listbox"]') !== null, "the list");
+    /* No chat is left out: the new chat isn't one yet. */
+    expect([...document.querySelectorAll('[role="option"]')].map((row) => row.textContent?.trim())).toEqual([
+      "Researcher",
+      "Planner",
+    ]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    /* A model whose endpoint reports no usage reads files but can't message. */
+    switchModel("e1::reads");
+    await settle();
+    await open();
+    expect(document.querySelector(".mention-head")?.textContent).toBe(
+      "This chat can't message other chats (its model's tools can't send messages). A mention here is just text.",
+    );
+    expect(document.querySelector('[role="listbox"]')).toBeNull();
+  });
+
+  it("a project's chat list that failed to load: the picker says so, not that there is no other chat", async () => {
+    const WRITES: ModelOption = { ...MODEL, model: "writes", display_name: "Writer", tools: true, tool_writes: true };
+    state.store.set("bungalow.lastModel.project.p1", "e1::writes");
+    state.modelsResults = [[WRITES]];
+    component = mount(NewChat, {
+      target: document.body,
+      props: { models: [WRITES], isAdmin: false, oncreated, projectId: "p1", chats: null, chatsFailed: true },
+    });
+    await until(() => document.querySelector("button.send") !== null, "the composer");
+    await settle();
+    const box = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    box.focus();
+    box.value = "@";
+    box.setSelectionRange(1, 1);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    await until(() => document.querySelector(".mention-picker") !== null, "the picker");
+    await until(() => document.querySelector(".mention-more") !== null, "its line");
+    expect(document.querySelector(".mention-more")?.textContent?.trim()).toBe(
+      "This project's chats couldn't be loaded; try again in a moment.",
+    );
+  });
+
+  it("a Simple new chat has no picker: an @ is only text (control)", async () => {
+    await mountNewChat();
+    const box = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    expect(box.hasAttribute("role")).toBe(false);
+    box.focus();
+    box.value = "@";
+    box.setSelectionRange(1, 1);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    expect(document.querySelector(".mention-picker")).toBeNull();
+  });
+
+  it("a Simple new chat creates a Simple chat (control)", async () => {
+    await mountNewChat();
+    typeMessage("hello");
+    sendButton().click();
+    await until(() => oncreated.mock.calls.length === 1, "the handover");
+    expect(state.createProjects).toEqual([null]);
   });
 });

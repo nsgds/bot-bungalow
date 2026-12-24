@@ -2,7 +2,10 @@
 parser fed untrusted bytes, so it never runs in the app's process: the
 worker (``bungalow.pdfworker``) gets an address-space and CPU limit and a
 wall-clock timeout, and a crash, a hang or a bomb costs one upload. The
-parent only moves bytes: the PDF into a temp dir, the PNGs back out."""
+parent only moves bytes: the PDF into a temp dir, the PNGs back out — or,
+for a project file's preview (``render_file_first``) and chosen pages of it
+(``render_file_pages``), the stored file read by path and the pages written
+straight into a cache directory."""
 
 import asyncio
 import functools
@@ -13,6 +16,7 @@ import resource
 import shutil
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -52,6 +56,10 @@ def wall_budget(max_pages: int) -> float:
     return RENDER_TIMEOUT_S if RENDER_TIMEOUT_S is not None else 2.0 * cpu_budget(max_pages)
 
 RefusalCode = Literal["encrypted", "too_many_pages", "unreadable"]
+# strict: refuse past the page cap (attachments); first: render the first
+# max_pages pages whatever the length (project file previews); pages: these
+# pages only, whatever the length (the pictures a tool shows, remakes).
+WorkerMode = Literal["strict", "first", "pages"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,14 +79,27 @@ class PdfRefused(Exception):
         self.pages = pages
 
 
+class PdfWorkerFailed(Exception):
+    """The worker gave no verdict of its own: a timeout, a kill by its
+    limits, a crash, or output that is not a verdict."""
+
+
 def _limit_child(cpu_seconds: int) -> None:
     resource.setrlimit(resource.RLIMIT_AS, (RENDER_MEMORY_BYTES, RENDER_MEMORY_BYTES))
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
 
 
-def worker_argv(source: Path, out_dir: Path, max_dim: int, max_pages: int) -> list[str]:
+def worker_argv(
+    source: Path,
+    out_dir: Path,
+    max_dim: int,
+    max_pages: int,
+    mode: WorkerMode = "strict",
+    max_bytes: int | None = None,
+    pages: Sequence[int] | None = None,
+) -> list[str]:
     """The child's command line; tests swap it for a stand-in."""
-    return [
+    argv = [
         sys.executable,
         "-m",
         "bungalow.pdfworker",
@@ -87,6 +108,67 @@ def worker_argv(source: Path, out_dir: Path, max_dim: int, max_pages: int) -> li
         str(max_dim),
         str(max_pages),
     ]
+    if mode == "strict":
+        return argv
+    if mode == "pages":
+        return [*argv, mode, ",".join(str(number) for number in pages or ())]
+    return [*argv, mode] if max_bytes is None else [*argv, mode, str(max_bytes)]
+
+
+async def run_worker(
+    source: Path,
+    out_dir: Path,
+    *,
+    max_dim: int,
+    max_pages: int,
+    mode: WorkerMode,
+    cpu_s: int,
+    wall_s: float,
+    max_bytes: int | None = None,
+    pages: Sequence[int] | None = None,
+) -> dict[str, object]:
+    """Run the worker over ``source`` into ``out_dir`` and return its
+    verdict. Raises ``PdfRefused`` for the worker's own refusals and
+    ``PdfWorkerFailed`` for everything else; a cancel kills the child."""
+    process = await asyncio.create_subprocess_exec(
+        *worker_argv(source, out_dir, max_dim, max_pages, mode, max_bytes, pages),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        preexec_fn=functools.partial(_limit_child, cpu_s),
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), wall_s)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        logger.warning("pdf render timed out after %.0fs", wall_s)
+        raise PdfWorkerFailed("timeout") from None
+    except asyncio.CancelledError:
+        process.kill()
+        await process.wait()
+        raise
+    if process.returncode != 0:
+        logger.warning("pdf worker exited %s", process.returncode)
+        raise PdfWorkerFailed(f"exit {process.returncode}")
+    try:
+        verdict = json.loads(stdout.decode("utf-8").strip().splitlines()[-1])
+    except (ValueError, IndexError, UnicodeDecodeError):
+        raise PdfWorkerFailed("malformed output") from None
+    if not isinstance(verdict, dict):
+        raise PdfWorkerFailed("malformed output")
+    if "error" in verdict:
+        code = verdict["error"]
+        if code not in ("encrypted", "too_many_pages", "unreadable"):
+            raise PdfWorkerFailed("malformed output")
+        raise PdfRefused(code, _count(verdict.get("pages", 0)))
+    return verdict
+
+
+def _count(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PdfWorkerFailed("malformed output")
+    return value
 
 
 async def render_pages(
@@ -109,34 +191,19 @@ async def render_pages(
         out_dir = root / "pages"
         out_dir.mkdir()
         source.write_bytes(data)
-        process = await asyncio.create_subprocess_exec(
-            *worker_argv(source, out_dir, max_dim, max_pages),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            preexec_fn=functools.partial(_limit_child, cpu_budget(max_pages)),
-        )
         try:
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout_s)
-        except TimeoutError:
-            process.kill()
-            await process.wait()
-            logger.warning("pdf render timed out after %.0fs", timeout_s)
+            verdict = await run_worker(
+                source,
+                out_dir,
+                max_dim=max_dim,
+                max_pages=max_pages,
+                mode="strict",
+                cpu_s=cpu_budget(max_pages),
+                wall_s=timeout_s,
+            )
+            pages = _count(verdict.get("pages"))
+        except PdfWorkerFailed:
             raise PdfRefused("unreadable") from None
-        except asyncio.CancelledError:
-            process.kill()
-            await process.wait()
-            raise
-        if process.returncode != 0:
-            logger.warning("pdf worker exited %s", process.returncode)
-            raise PdfRefused("unreadable")
-        try:
-            verdict = json.loads(stdout.decode("utf-8").strip().splitlines()[-1])
-        except (ValueError, IndexError, UnicodeDecodeError):
-            raise PdfRefused("unreadable") from None
-        if "error" in verdict:
-            raise PdfRefused(verdict["error"], int(verdict.get("pages", 0)))
-        pages = int(verdict["pages"])
         files = sorted(out_dir.glob("page-*.*"))
         if len(files) != pages or pages == 0:
             raise PdfRefused("unreadable")
@@ -148,6 +215,77 @@ async def render_pages(
             )
             for path in files
         ]
+
+
+async def render_file_first(
+    source: Path,
+    out_dir: Path,
+    *,
+    max_dim: int,
+    max_pages: int,
+    max_bytes: int | None = None,
+    cpu_s: int | None = None,
+    wall_s: float | None = None,
+) -> tuple[int, int]:
+    """Render the first ``max_pages`` pages of the PDF at ``source`` into
+    ``out_dir`` as ``page-NNNN.png``/``.jpg`` — stopping after the page that
+    takes them past ``max_bytes``, when given: ``(rendered, total)``. The
+    budget defaults to ``max_pages``'s. The worker reads the file by path —
+    nothing is copied. Raises ``PdfRefused`` (encrypted, unreadable) or
+    ``PdfWorkerFailed``."""
+    verdict = await run_worker(
+        source,
+        out_dir,
+        max_dim=max_dim,
+        max_pages=max_pages,
+        mode="first",
+        cpu_s=cpu_s if cpu_s is not None else cpu_budget(max_pages),
+        wall_s=wall_s if wall_s is not None else wall_budget(max_pages),
+        max_bytes=max_bytes,
+    )
+    rendered, total = _count(verdict.get("pages")), _count(verdict.get("total"))
+    if rendered == 0 or total < rendered or len(list(out_dir.glob("page-*.*"))) != rendered:
+        raise PdfWorkerFailed("malformed output")
+    return rendered, total
+
+
+async def render_file_pages(
+    source: Path,
+    out_dir: Path,
+    *,
+    max_dim: int,
+    numbers: Sequence[int],
+    cpu_s: int,
+    wall_s: float,
+) -> tuple[list[int], int]:
+    """Render pages ``numbers`` (1-based, ascending, distinct) of the PDF at
+    ``source`` into ``out_dir``, each as ``page-NNNN`` under its own number,
+    whatever the document's length — a page past the end is skipped:
+    ``(numbers written, total)``. Raises ``PdfRefused`` (encrypted,
+    unreadable) or ``PdfWorkerFailed``."""
+    wanted = sorted(set(numbers))
+    if not wanted or wanted[0] < 1:
+        raise ValueError("no pages to render")
+    verdict = await run_worker(
+        source,
+        out_dir,
+        max_dim=max_dim,
+        max_pages=len(wanted),
+        mode="pages",
+        cpu_s=cpu_s,
+        wall_s=wall_s,
+        pages=wanted,
+    )
+    written, total = verdict.get("pages"), _count(verdict.get("total"))
+    if not isinstance(written, list) or any(
+        isinstance(n, bool) or not isinstance(n, int) or n not in wanted or n > total
+        for n in written
+    ):
+        raise PdfWorkerFailed("malformed output")
+    found = {int(path.stem.removeprefix("page-")) for path in out_dir.glob("page-*.*")}
+    if found != set(written) or written != [n for n in wanted if n <= total]:
+        raise PdfWorkerFailed("malformed output")
+    return list(written), total
 
 
 def cleanup(path: Path) -> None:

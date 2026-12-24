@@ -1,25 +1,41 @@
 """App factory: settings, migrations at startup, middleware, routers, SPA serving."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
-from bungalow import __version__, limits, security
-from bungalow.attachments import run_janitor
+from bungalow import __version__, filestore, limits, mail, security, tools, turns
+from bungalow.attachments import drop_tool_orphans, janitor_state, run_janitor
 from bungalow.config import Settings, load_settings
 from bungalow.db import connect, db_path, run_migrations
+from bungalow.feed import feed
 from bungalow.log import configure_logging, logger
 
 # ``settings`` is aliased: create_app's parameter of that name would shadow
 # the module inside the factory.
-from bungalow.routes import admin, attachments, conversations, me, models, prompts
+from bungalow.routes import (
+    admin,
+    admin_disk,
+    attachments,
+    conversations,
+    files,
+    me,
+    models,
+    projects,
+    prompts,
+    proposals,
+)
+from bungalow.routes import feed as feed_routes
+from bungalow.routes import mail as mail_routes
 from bungalow.routes import settings as settings_routes
-from bungalow.streamhub import hub
+from bungalow.scheduler import Scheduler
+from bungalow.streamhub import WIND_DOWN_TIMEOUT_S, hub
 from bungalow.upstream import make_client
 
 # How long shutdown waits for stopped probes to store their partial results:
@@ -47,6 +63,27 @@ SECURITY_HEADERS: dict[str, str] = {
 }
 
 
+# The one named exception: a project file's static preview
+# (``routes.files.version_preview``), a page or drawing framed by the app.
+# Nothing it serves may run, fetch, submit or navigate — ``sandbox`` gives it
+# an opaque origin with no scripts, ``default-src 'none'`` refuses every load
+# but inline CSS and data: images and fonts — and only the app may frame it.
+# The hints, frame navigations and link clicks a browser starts before any
+# policy check are the route's to stop: it renames their tags
+# (``neutralise_hint_tags``).
+PREVIEW_ROUTE = re.compile(r"/api/projects/[^/]+/files/[^/]+/versions/[^/]+/preview")
+PREVIEW_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
+        " font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "SAMEORIGIN",
+    "X-DNS-Prefetch-Control": "off",
+}
+
+
 async def security_headers_middleware(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
@@ -55,11 +92,17 @@ async def security_headers_middleware(
     produces — routed responses, HTTPException error paths (Starlette's
     ExceptionMiddleware sits inside this stack), and the CSRF short-circuits.
     The one path around it: an exception escaping to the outermost
-    server-error handler yields a bare 500 without them. Static and
-    unconditional by design — a header that depends on the route is a header
-    that silently goes missing."""
+    server-error handler yields a bare 500 without them. Static by design —
+    a header a route chooses is a header that silently goes missing — with
+    one named exception, decided here on the method and path alone and set
+    by no route: a GET matching ``PREVIEW_ROUTE`` gets ``PREVIEW_HEADERS``
+    instead, its error bodies included. It fails closed: a path the pattern
+    misses gets the app's set, whose ``frame-ancestors 'none'`` refuses the
+    frame and ``style-src 'self'`` drops inline CSS — a broken preview,
+    never a weaker one."""
     response = await call_next(request)
-    response.headers.update(SECURITY_HEADERS)
+    preview = request.method == "GET" and PREVIEW_ROUTE.fullmatch(request.url.path)
+    response.headers.update(PREVIEW_HEADERS if preview else SECURITY_HEADERS)
     return response
 
 
@@ -100,22 +143,67 @@ def create_app(
     settings: Settings | None = None,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    automatic: bool = True,
 ) -> FastAPI:
     """Build the application. ``transport`` is test injection: it becomes the
-    transport of the shared upstream client on ``app.state.http``."""
+    transport of the shared upstream client on ``app.state.http``;
+    ``automatic`` False leaves the scheduler of automatic replies unstarted
+    (``app.state.scheduler`` stays, idle), for suites about what a person
+    does by hand."""
     configure_logging()
     resolved = settings if settings is not None else load_settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved.data_dir.mkdir(parents=True, exist_ok=True)
-        await run_migrations(db_path(resolved.data_dir))
+        # The database's integrity check runs there; a failure is logged
+        # and shown on the admin page, and the app starts anyway.
+        app.state.integrity = await run_migrations(db_path(resolved.data_dir))
+        # A turn a hard kill left half-written goes back to its draft before
+        # anything is served; nothing is live yet to be mistaken for one.
+        # Then the tool pictures' invariant: none may outlive its tool row.
+        # A turn that fails to go back is left for its chat's next pre-flight
+        # sweep, the others still go; a sweep that fails whole is never a
+        # reason not to start.
+        # Then automatic replies wait for the person: every chain with work
+        # waiting pauses (``restart``; nothing resumes on its own) — work a
+        # turn the sweep couldn't take back still carries included, so the
+        # later sweep that puts it back starts nothing — and mail a turn no
+        # sweep could take back sent is withdrawn, before anything can
+        # dispatch.
+        conn = await connect(db_path(resolved.data_dir))
+        try:
+            try:
+                await turns.sweep_unfinished(conn, resolved.data_dir)
+            except Exception as exc:  # noqa: BLE001 — logged by type; retried per chat
+                logger.error("unfinished turns not swept at startup: %s", type(exc).__name__)
+            await drop_tool_orphans(conn, resolved.data_dir)
+            paused = await mail.pause_waiting(conn, "restart", delivered=True)
+            orphaned = await mail.withdraw_orphaned(conn)
+            await conn.commit()
+            if paused or orphaned:
+                logger.info(
+                    "automatic replies paused by the restart: chains=%d; unsent mail withdrawn=%d",
+                    len(paused),
+                    len(orphaned),
+                )
+        finally:
+            await conn.close()
         app.state.http = make_client(resolved, transport=transport)
-        # The orphan-upload janitor (startup sweep, then hourly) as a
-        # lifespan task — it must run on an idle deployment too, so it cannot
-        # be a request-time side effect. After migrations: it reads the
-        # attachments table.
-        app.state.janitor = asyncio.create_task(run_janitor(resolved.data_dir))
+        # The janitor (startup sweep, then hourly) as a lifespan task — it
+        # must run on an idle deployment too, so it cannot be a request-time
+        # side effect. After migrations: it reads the attachments and
+        # file-store tables. It never touches an id in store_live, it
+        # reports its brake and the cache size into store_janitor, and each
+        # sweep waits for janitor_lock.
+        app.state.janitor = asyncio.create_task(
+            run_janitor(
+                resolved.data_dir,
+                live=app.state.store_live,
+                state=app.state.store_janitor,
+                lock=app.state.janitor_lock,
+            )
+        )
         # M8.10: the caps in force (primes the send gate's budget) and the
         # envelope check — below it the fixed costs of decodes, renders and
         # upload reads leave sends nothing, whatever the caps say.
@@ -150,42 +238,100 @@ def create_app(
             resolved.data_dir,
             resolved.single_user is not None,
         )
-        yield
-        # Shutdown order: the janitor goes FIRST. It is a DB writer with no
-        # settlement protocol of its own (a sweep mid-unlink at process exit
-        # leaves a row-less file at worst), it does not use the http client,
-        # and stopping it costs microseconds — so the bounded drain below
-        # keeps its whole budget and runs with the generations as the only
-        # remaining writers. A janitor that somehow died must not abort the
-        # drain either.
-        app.state.janitor.cancel()
+        logger.info(
+            "measurement arms: %s",
+            " ".join(f"{name}={value}" for name, value in tools.ARMS.items()),
+        )
+        # Last: it reads the store and streams through the upstream client.
+        if automatic:
+            app.state.scheduler.start()
+        # The shutdown half runs however the served part ends (a suite that
+        # fails inside it included), so nothing is left writing.
         try:
-            await app.state.janitor
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:  # noqa: BLE001 — the drain below must still run
-            logger.error("attachment janitor ended abnormally: %s", type(exc).__name__)
-        # Drain in-flight generations BEFORE closing the
-        # client they stream through — each gets the same rollback-to-draft
-        # as a user Cancel (bounded total wait), so a restart mid-generation
-        # returns the interrupted turn to the composer instead of stranding
-        # an unanswered user message. Reachability caveat: uvicorn only enters
-        # this shutdown half once client connections close, so the Dockerfile's
-        # --timeout-graceful-shutdown bounds that wait (attached clients miss
-        # the terminal event and refetch).
-        # Context probes are stopped like a user's Cancel would: each lands
-        # with what it measured so far (a restart mid-prefill keeps the
-        # accepted sizes, marked stopped early) — bounded, before the client
-        # they stream through closes.
-        runs = list(app.state.probe_runs.values())
-        for run in runs:
-            run["cancel"].set()
-        if runs:
-            await asyncio.wait([run["task"] for run in runs], timeout=PROBE_SHUTDOWN_WAIT_S)
-        await hub.drain()
-        await app.state.http.aclose()
+            yield
+        finally:
+            # Shutdown order: the janitor goes FIRST. It is a DB writer with no
+            # settlement protocol of its own (a sweep mid-unlink at process exit
+            # leaves a row-less file at worst), it does not use the http client,
+            # and stopping it costs microseconds — so the bounded drain below
+            # keeps its whole budget and runs with the generations and any
+            # disk-page action winding down as the only remaining writers. A
+            # janitor that somehow died must not abort the drain either.
+            app.state.janitor.cancel()
+            try:
+                await app.state.janitor
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001 — the drain below must still run
+                logger.error("attachment janitor ended abnormally: %s", type(exc).__name__)
+            # Then the scheduler: no new automatic turn, the pre-flights stopped;
+            # the running turns are left to the drain (it never cancels them).
+            app.state.scheduler.stop()
+            # A disk-page action still running is told to stop (a cleanup ends
+            # at its next batch boundary) and waited for below, never cancelled.
+            app.state.disk_stop.set()
+            # Preview renders are derived work: cancelled (which kills a PDF
+            # render's child) and waited for alongside the rest below.
+            renders = list(app.state.renditions.values())
+            for task in renders:
+                task.cancel()
+            # Drain in-flight generations BEFORE closing the
+            # client they stream through — each gets the same rollback-to-draft
+            # as a user Cancel (bounded total wait), so a restart mid-generation
+            # returns the interrupted turn to the composer instead of stranding
+            # an unanswered user message. Reachability caveat: uvicorn only enters
+            # this shutdown half once client connections close, so the Dockerfile's
+            # --timeout-graceful-shutdown bounds that wait (attached clients miss
+            # the terminal event and refetch).
+            # Context probes are stopped like a user's Cancel would: each lands
+            # with what it measured so far (a restart mid-prefill keeps the
+            # accepted sizes, marked stopped early) — bounded, before the client
+            # they stream through closes.
+            # Store uploads still committing and disk-page actions get their
+            # bounded waits alongside the probes', not after them: a finalize or
+            # a cleanup's batch is milliseconds unless the write lock is
+            # contended, and the bounds share the grace period.
+            runs = list(app.state.probe_runs.values())
+            for run in runs:
+                run["cancel"].set()
+            waits = []
+            if runs:
+                waits.append(
+                    asyncio.wait([run["task"] for run in runs], timeout=PROBE_SHUTDOWN_WAIT_S)
+                )
+            if app.state.finalizers:
+                waits.append(
+                    asyncio.wait(
+                        list(app.state.finalizers), timeout=filestore.FINALIZE_WIND_DOWN_S
+                    )
+                )
+            if renders:
+                waits.append(asyncio.wait(renders, timeout=filestore.FINALIZE_WIND_DOWN_S))
+            if app.state.disk_tasks:
+                waits.append(
+                    asyncio.wait(
+                        list(app.state.disk_tasks), timeout=filestore.FINALIZE_WIND_DOWN_S
+                    )
+                )
+            if waits:
+                await asyncio.gather(*waits)
+            # Open activity feeds end here (uvicorn has already waited on them).
+            feed.close()
+            # The deliveries end with their turns, inside the drain's own bound:
+            # an automatic turn drained puts its mail back, its chain paused.
+            await asyncio.gather(hub.drain(), app.state.scheduler.wait(WIND_DOWN_TIMEOUT_S))
+            await app.state.http.aclose()
 
-    app = FastAPI(title="Bot Bungalow", version=__version__, lifespan=lifespan)
+    # The surrogate guard runs before every route's own parameters.
+    app = FastAPI(
+        title="Bot Bungalow",
+        version=__version__,
+        lifespan=lifespan,
+        dependencies=[Depends(security.refuse_surrogates)],
+        # The API's description: /docs and /openapi.json only.
+        redoc_url=None,
+        swagger_ui_oauth2_redirect_url=None,
+    )
     app.state.settings = resolved
     # M3 audit fix: the per-user decode gates of routes.attachments live on
     # the app (one app per loop, in production and under test), populated
@@ -206,6 +352,30 @@ def create_app(
     # DELETE twin can stop one and shutdown can stop them all. In-process,
     # like the rest.
     app.state.probe_runs = {}
+    # The project file store (routes.files), in-process like the rest: the
+    # upload in flight per uid (filestore.UploadSlot — the disk reckoning
+    # reserves what each still has to write); the 32-hex ids of live .part
+    # files and just-renamed blobs, which the janitor never touches; the
+    # finalize tasks shutdown waits for; the preview renders in flight,
+    # keyed by blob, so every viewer of one awaits the same task; and the
+    # janitor's figures for the admin page, beside the preview cache's
+    # running size the preview routes keep against its budget.
+    app.state.store_uploads = {}
+    app.state.store_live = set()
+    app.state.finalizers = set()
+    app.state.renditions = {}
+    app.state.store_janitor = janitor_state()
+    # The hourly sweep waits for janitor_lock; the admin's disk actions
+    # (routes.admin_disk) take it only when it is free, and a cleanup holds
+    # cleanup_lock too, for its whole run. Those actions run as disk_tasks,
+    # which shutdown waits for after setting disk_stop.
+    app.state.janitor_lock = asyncio.Lock()
+    app.state.cleanup_lock = asyncio.Lock()
+    app.state.disk_tasks = set()
+    app.state.disk_stop = asyncio.Event()
+    # The automatic replies between a project's chats (bungalow.scheduler),
+    # started by the lifespan; in-process, like the stream hub.
+    app.state.scheduler = Scheduler(app)
 
     # Registration order matters: the last-added middleware runs outermost.
     # The body cap goes in first, innermost, so its 413s ride out
@@ -219,10 +389,17 @@ def create_app(
     app.include_router(me.router)
     app.include_router(models.router)
     app.include_router(conversations.router)
+    app.include_router(proposals.router)
+    # Before the projects router: /api/projects/activity is not a project id.
+    app.include_router(feed_routes.router)
+    app.include_router(projects.router)
+    app.include_router(files.router)
+    app.include_router(mail_routes.router)
     app.include_router(attachments.router)
     app.include_router(prompts.router)
     app.include_router(settings_routes.router)
     app.include_router(admin.router)
+    app.include_router(admin_disk.router)
 
     dist = _static_dir()
     if dist is not None:

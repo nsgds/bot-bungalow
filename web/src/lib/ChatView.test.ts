@@ -44,12 +44,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import {
+  api,
   ApiError,
   saveDraft,
   type Availability,
   type ContextInfo,
   type ConversationDetail,
   type Message,
+  type Notice,
   type ReasoningConfig,
   type SendResult,
   type StreamEvent,
@@ -64,13 +66,22 @@ interface Gate {
   release: () => void;
 }
 
+/* The uid-scoped storage the toggles mock serves (base → value). */
+const scoped = vi.hoisted(() => ({ values: {} as Record<string, string> }));
+
 const state = vi.hoisted(() => ({
   /* Consumed one per api.conversations.get call; the last one repeats. */
   details: [] as ConversationDetail[],
   getCalls: 0,
   /* One scripted stream per test, shared by reattachStream and a streaming
    * sendMessage: events yield in order, gates suspend until released. */
-  script: [] as Array<StreamEvent | { promise: Promise<void>; release: () => void }>,
+  script: [] as Array<
+    StreamEvent | { promise: Promise<void>; release: () => void } | { throw: unknown }
+  >,
+  /* Reattach calls beyond this many answer 404 (the generation ended while
+   * no stream was attached); null = never. */
+  reattach404After: null as number | null,
+  reattachCalls: 0,
   yielded: 0,
   /* What a buffered (stream: false) sendMessage resolves with. */
   sendPromise: new Promise<unknown>(() => {}),
@@ -86,6 +97,10 @@ const state = vi.hoisted(() => ({
   availabilityGate: null as { promise: Promise<void> } | null,
   /* POST …/compact — counted; rejects with `compactFailure` when set. */
   compactCalls: 0,
+  /* POST …/cancel — counted; `cancelHook`, when set, runs instead of the
+   * default success (a test can land a terminal first, or throw a 409). */
+  cancelCalls: 0,
+  cancelHook: null as (() => Promise<unknown>) | null,
   undoCalls: 0,
   undoBodies: [] as unknown[],
   undoFailure: null as Error | null,
@@ -95,9 +110,15 @@ const state = vi.hoisted(() => ({
     attachments: UploadResult[];
   },
   compactFailure: null as unknown,
+  compactResult: { ok: true } as { ok: true } | { cancelled: true; notices?: Notice[] },
+  /* Holds the compact POST's answer until released (null = answer at once). */
+  compactGate: null as Promise<void> | null,
   /* M4b: the attachment viewer's GET — ids asked for, the text it gets. */
   textCalls: [] as string[],
   textResult: "the file's text",
+  /* GET …/meta — counted; rejects with `metaFailure` when set. */
+  metaCalls: 0,
+  metaFailure: null as unknown,
 }));
 
 vi.mock("./api", async (importOriginal) => {
@@ -107,6 +128,8 @@ vi.mock("./api", async (importOriginal) => {
       for (const item of state.script) {
         if ("release" in item) {
           await item.promise;
+        } else if ("throw" in item) {
+          throw item.throw;
         } else {
           state.yielded += 1;
           yield item;
@@ -124,6 +147,11 @@ vi.mock("./api", async (importOriginal) => {
           state.getCalls += 1;
           return structuredClone(state.details[index]);
         },
+        meta: async () => {
+          state.metaCalls += 1;
+          if (state.metaFailure !== null) throw state.metaFailure;
+          return { id: "c1" };
+        },
         availability: async (): Promise<Availability> => {
           state.availabilityCalls += 1;
           if (state.availabilityGate !== null) await state.availabilityGate.promise;
@@ -132,17 +160,22 @@ vi.mock("./api", async (importOriginal) => {
           if (scripted === "reject") throw new TypeError("network error");
           return structuredClone(scripted);
         },
-        cancel: async () => ({ cancelled: true }),
+        cancel: async () => {
+          state.cancelCalls += 1;
+          if (state.cancelHook !== null) return state.cancelHook();
+          return { cancelled: true };
+        },
         undoLast: async (_id: string, expected: unknown) => {
           state.undoCalls += 1;
           state.undoBodies.push(structuredClone(expected));
           if (state.undoFailure !== null) throw state.undoFailure;
           return structuredClone(state.undoResult);
         },
-        compact: async (): Promise<{ ok: true }> => {
+        compact: async (): Promise<{ ok: true } | { cancelled: true; notices?: Notice[] }> => {
           state.compactCalls += 1;
+          if (state.compactGate !== null) await state.compactGate;
           if (state.compactFailure !== null) throw state.compactFailure;
-          return { ok: true };
+          return structuredClone(state.compactResult);
         },
       },
       attachments: {
@@ -162,7 +195,15 @@ vi.mock("./api", async (importOriginal) => {
         },
       },
     },
-    reattachStream: scripted,
+    reattachStream: () => {
+      state.reattachCalls += 1;
+      if (state.reattach404After !== null && state.reattachCalls > state.reattach404After) {
+        return (async function* (): AsyncGenerator<StreamEvent, void, void> {
+          throw new actual.ApiError(404, { error: "not_generating" });
+        })();
+      }
+      return scripted();
+    },
     sendMessage: ((_id: string, content: string, opts: { stream: boolean }) => {
       state.sendCalls.push({ content, opts });
       return opts.stream ? scripted() : state.sendPromise;
@@ -179,6 +220,11 @@ vi.mock("./toggles", async (importOriginal) => {
     loadToggles: () => ({ ...actual.DEFAULT_TOGGLES }),
     loadStoredToggles: async () => ({ ...actual.DEFAULT_TOGGLES }),
     saveToggles: () => {},
+    readScopedItem: async (base: string) => scoped.values[base] ?? null,
+    writeScopedItem: async (base: string, value: string | null) => {
+      if (value === null) delete scoped.values[base];
+      else scoped.values[base] = value;
+    },
   };
 });
 
@@ -266,8 +312,8 @@ function rolledBackDetail(): ConversationDetail {
   return detail({ messages: [], draft: PROBE });
 }
 
-async function until(cond: () => boolean, what: string): Promise<void> {
-  for (let i = 0; i < 400; i++) {
+async function until(cond: () => boolean, what: string, timeoutMs = 2000): Promise<void> {
+  for (let i = 0; i < timeoutMs / 5; i++) {
     if (cond()) return;
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -327,6 +373,7 @@ function mountView(
     pendingSend?: string;
     pendingAttachments?: string[];
     pendingReasoningLevel?: string | null;
+    onnavigate?: (route: unknown) => void;
   } = {},
 ): void {
   component = mount(ChatView, {
@@ -360,14 +407,23 @@ beforeEach(() => {
   state.availabilityCalls = 0;
   state.availabilityGate = null;
   state.compactCalls = 0;
+  state.cancelCalls = 0;
+  state.cancelHook = null;
+  state.reattach404After = null;
+  state.reattachCalls = 0;
   state.undoCalls = 0;
   state.undoBodies = [];
   state.undoFailure = null;
   state.undoResult = { draft: null, attachment_ids: [], attachments: [] };
   state.compactFailure = null;
+  state.compactResult = { ok: true };
+  state.compactGate = null;
   state.textCalls = [];
   state.textResult = "the file's text";
+  state.metaCalls = 0;
+  state.metaFailure = null;
   (saveDraft as unknown as Mock).mockClear();
+  scoped.values = {};
 });
 
 afterEach(() => {
@@ -375,6 +431,471 @@ afterEach(() => {
   component = null;
   document.body.innerHTML = "";
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+});
+
+/* A composer chip made from a project file's version. */
+function projectChip(
+  filename: string,
+  id: string,
+  where: { number?: number; latest?: number; newer?: boolean } = {},
+): UploadResult {
+  return {
+    id,
+    kind: "text",
+    filename,
+    mime: "text/plain",
+    size: 6,
+    source_id: null,
+    page: null,
+    token_estimate: 2,
+    context_length: 131072,
+    project: {
+      project_id: "p1",
+      file_id: `f-${id}`,
+      number: where.number ?? 1,
+      latest: where.latest ?? 1,
+      newer: where.newer ?? false,
+    },
+  };
+}
+
+describe("a draft kept while Project Mode is off", () => {
+  const OFF = new ApiError(403, { error: "project_mode_off", message: "Project Mode is turned off." });
+
+  it("a draft the server refuses as Project Mode off is kept in this browser when the page goes", async () => {
+    state.details = [detail({ project_id: "p1" })];
+    (saveDraft as unknown as Mock).mockRejectedValue(OFF);
+    try {
+      mountView();
+      await until(() => document.querySelector("textarea") !== null, "the composer");
+      typeText("half a thought");
+      flushSync();
+      /* The page turns to the off page: the unmount's flush is refused too. */
+      unmount(component!);
+      component = null;
+      await until(
+        () => scoped.values["bungalow.unsent.c1"] === JSON.stringify({ text: "half a thought", files: [] }),
+        "the text kept",
+      );
+    } finally {
+      (saveDraft as unknown as Mock).mockReset();
+      (saveDraft as unknown as Mock).mockImplementation(async () => ({ draft: null, composer_prefs: null }));
+    }
+  });
+
+  it("a load refused as Project Mode off shows no error: the shell's off page takes over", async () => {
+    const get = vi.spyOn(api.conversations, "get").mockRejectedValue(OFF);
+    try {
+      mountView();
+      await until(() => get.mock.calls.length === 1, "the load");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(document.body.textContent).not.toContain("Could not load");
+    } finally {
+      get.mockRestore();
+    }
+  });
+
+  it("any other refusal keeps nothing", async () => {
+    state.details = [detail({})];
+    (saveDraft as unknown as Mock).mockRejectedValue(new ApiError(500, "boom"));
+    try {
+      mountView();
+      await until(() => document.querySelector("textarea") !== null, "the composer");
+      typeText("ordinary");
+      flushSync();
+      unmount(component!);
+      component = null;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(scoped.values).toEqual({});
+    } finally {
+      (saveDraft as unknown as Mock).mockReset();
+      (saveDraft as unknown as Mock).mockImplementation(async () => ({ draft: null, composer_prefs: null }));
+    }
+  });
+
+  it("the next open puts it back — above a draft typed elsewhere, left alone when that already holds it — and forgets it", async () => {
+    scoped.values["bungalow.unsent.c1"] = "kept";
+    state.details = [detail({ draft: null })];
+    mountView();
+    await until(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "kept", "the kept text back");
+    await until(() => scoped.values["bungalow.unsent.c1"] === undefined, "the copy forgotten");
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+
+    scoped.values["bungalow.unsent.c1"] = "kept";
+    state.details = [detail({ draft: "typed elsewhere" })];
+    state.getCalls = 0;
+    mountView();
+    await until(
+      () => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "kept\ntyped elsewhere",
+      "the kept text above the other draft",
+    );
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+
+    scoped.values["bungalow.unsent.c1"] = "kept";
+    state.details = [detail({ draft: "kept, and more" })];
+    state.getCalls = 0;
+    mountView();
+    await until(
+      () => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "kept, and more",
+      "the draft left as it was",
+    );
+  });
+
+  /* The chips back in the composer through Undo, the draft saved as it is. */
+  async function mountWithChips(projectId: string | null): Promise<void> {
+    const chips = [projectChip("notes/decisions.md", "a1"), projectChip("photo.jpg", "a2")];
+    state.details = [
+      detail({ project_id: projectId, draft: "saved already", messages: [message({ id: "m1", role: "user", content: "" })] }),
+      detail({ project_id: projectId, draft: "saved already", messages: [] }),
+    ];
+    state.undoResult = { draft: null, attachment_ids: ["a1", "a2"], attachments: chips };
+    mountView();
+    await until(() => document.querySelector("button.tool.undo") !== null, "the Undo button");
+    document.querySelector<HTMLButtonElement>("button.tool.undo")!.click();
+    await until(() => document.querySelectorAll(".composer .chip").length === 2, "the chips back");
+    await settle();
+    (saveDraft as unknown as Mock).mockClear();
+  }
+
+  it("chips in a project chat are kept by name even when the draft was saved: a read, never a save, asks whether the mode went off", async () => {
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      await mountWithChips("p1");
+      state.metaFailure = OFF;
+      /* The draft is unchanged: nothing is saved over one from another device. */
+      unmount(component!);
+      component = null;
+      await until(() => scoped.values["bungalow.unsent.c1"] !== undefined, "the message kept");
+      expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toEqual({
+        text: "saved already",
+        files: ["decisions.md", "photo.jpg"],
+      });
+      expect(state.metaCalls).toBe(1);
+      expect(saveDraft).not.toHaveBeenCalled();
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+  });
+
+  it("with Project Mode still on, leaving with chips keeps nothing and saves nothing", async () => {
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      await mountWithChips("p1");
+      unmount(component!);
+      component = null;
+      await until(() => state.metaCalls === 1, "the read");
+      await settle();
+      expect(scoped.values).toEqual({});
+      expect(saveDraft).not.toHaveBeenCalled();
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+  });
+
+  it("leaving a Simple chat with chips, or a project chat without, saves nothing unchanged and asks nothing", async () => {
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      await mountWithChips(null);
+      unmount(component!);
+      component = null;
+      await settle();
+      expect(saveDraft).not.toHaveBeenCalled();
+      expect(state.metaCalls).toBe(0);
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    document.body.innerHTML = "";
+    state.details = [detail({ project_id: "p1", draft: "saved already" })];
+    state.getCalls = 0;
+    mountView();
+    await until(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "saved already", "the draft");
+    await settle();
+    (saveDraft as unknown as Mock).mockClear();
+    unmount(component!);
+    component = null;
+    await settle();
+    expect(saveDraft).not.toHaveBeenCalled();
+    expect(state.metaCalls).toBe(0);
+  });
+
+  it("a send refused as Project Mode off keeps the message and its files' names, though the page goes first", async () => {
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      state.details = [
+        detail({ project_id: "p1", messages: [message({ id: "m1", role: "user", content: "about this" })] }),
+        detail({ project_id: "p1", messages: [] }),
+      ];
+      state.undoResult = { draft: null, attachment_ids: ["a1"], attachments: [projectChip("notes/decisions.md", "a1")] };
+      mountView();
+      await until(() => document.querySelector("button.tool.undo") !== null, "the Undo button");
+      document.querySelector<HTMLButtonElement>("button.tool.undo")!.click();
+      await until(() => document.querySelectorAll(".composer .chip").length === 1, "the chip back");
+      await settle();
+      const held = gate();
+      state.script = [held, { throw: OFF }];
+      document.querySelector<HTMLButtonElement>("button.send")!.click();
+      await until(() => state.sendCalls.length === 1, "the send");
+      /* The shell turns to the off page as the refusal lands. */
+      unmount(component!);
+      component = null;
+      held.release();
+      await until(() => scoped.values["bungalow.unsent.c1"] !== undefined, "the message kept");
+      expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toEqual({ text: "about this", files: ["decisions.md"] });
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    /* Reopened once the mode is back: the text returns, the files are named. */
+    document.body.innerHTML = "";
+    state.details = [detail({ project_id: "p1", draft: null })];
+    state.getCalls = 0;
+    mountView();
+    await until(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "about this", "the text back");
+    await until(() => bodyText().includes("came back without its attachments (decisions.md)"), "the notice");
+  });
+
+  it("a buffered send refused as Project Mode off keeps the message too", async () => {
+    state.details = [detail({ project_id: "p1", composer_prefs: { streaming: false } })];
+    mountView();
+    await until(() => document.querySelector("textarea") !== null, "the composer");
+    await settle();
+    typeText("buffered words");
+    await settle();
+    const held = gate();
+    state.sendPromise = held.promise.then(() => {
+      throw OFF;
+    });
+    state.sendPromise.catch(() => {});
+    document.querySelector<HTMLButtonElement>("button.send")!.click();
+    await until(() => state.sendCalls.length === 1, "the send");
+    unmount(component!);
+    component = null;
+    held.release();
+    await until(() => scoped.values["bungalow.unsent.c1"] !== undefined, "the message kept");
+    expect(JSON.parse(scoped.values["bungalow.unsent.c1"])).toEqual({ text: "buffered words", files: [] });
+  });
+
+  it("the next open names the files that didn't come back, once; the old plain form still restores", async () => {
+    scoped.values["bungalow.unsent.c1"] = JSON.stringify({ text: "about these", files: ["decisions.md", "photo.jpg"] });
+    state.details = [detail({ project_id: "p1", draft: null })];
+    mountView();
+    await until(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "about these", "the text back");
+    await until(() => bodyText().includes("came back without"), "the notice");
+    const notice = document.querySelector(".notice.kept");
+    expect(notice?.getAttribute("role")).toBe("status");
+    expect(notice?.querySelector("span")?.textContent).toBe(
+      "Your message came back without its attachments (decisions.md, photo.jpg). Attach them again from the project's files.",
+    );
+    await until(() => scoped.values["bungalow.unsent.c1"] === undefined, "the copy forgotten");
+    notice!.querySelector<HTMLButtonElement>("button.dismiss")!.click();
+    await settle();
+    expect(document.querySelector(".notice.kept")).toBeNull();
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+    /* Chips only: no text to put back, the notice all the same. */
+    scoped.values["bungalow.unsent.c1"] = JSON.stringify({ text: "", files: ["a.md"] });
+    state.getCalls = 0;
+    mountView();
+    await until(() => bodyText().includes("(a.md)"), "the notice");
+    expect(document.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("");
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+    /* What an older page kept: plain text, and no notice. */
+    scoped.values["bungalow.unsent.c1"] = "plain old";
+    state.getCalls = 0;
+    mountView();
+    await until(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "plain old", "the plain text back");
+    expect(document.querySelector(".notice.kept")).toBeNull();
+  });
+});
+
+describe("a project chat's composer", () => {
+  it("gets the project context: the paperclip is the attach menu; a Simple chat keeps its plain picker", async () => {
+    state.details = [detail({ project_id: "p1" })];
+    mountView();
+    await until(() => document.querySelector("textarea") !== null, "the composer");
+    const paperclip = () => document.querySelector<HTMLButtonElement>('button[aria-label="Attach files"]');
+    await until(() => paperclip()?.hasAttribute("aria-expanded") === true, "the menu button");
+    expect(filePicker()?.hasAttribute("accept")).toBe(false);
+    paperclip()!.click();
+    await settle();
+    expect(
+      [...document.querySelectorAll(".attach-menu .menu button")].map((button) => button.textContent?.trim()),
+    ).toEqual(["From this device", "From project files"]);
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+    state.details = [detail({})];
+    state.getCalls = 0;
+    mountView();
+    await until(() => document.querySelector("textarea") !== null, "the composer");
+    await settle();
+    expect(paperclip()?.hasAttribute("aria-expanded")).toBe(false);
+    expect(filePicker()?.getAttribute("accept")).toContain("text/*");
+  });
+
+  it("the project picker prices pictures at the chat model's own cost, else at the floor", async () => {
+    const photo = {
+      id: "f-photo",
+      kind: "file" as const,
+      name: "photo.png",
+      parent_id: null,
+      created_at: "",
+      updated_at: "",
+      size: 4,
+      version_count: 1,
+      latest: {
+        id: "v-photo",
+        number: 1,
+        size: 4,
+        action: "uploaded" as const,
+        restored_from: null,
+        created_at: "",
+        reader: "image" as const,
+        reader_note: null,
+        format: "PNG",
+        text_encoding: null,
+        text_chars: null,
+        pdf_pages: null,
+        image_width: 640,
+        image_height: 480,
+        same_as_current: true,
+        frees_bytes: 0,
+      },
+    };
+    const list = vi.spyOn(api.files, "list").mockResolvedValue({
+      folder: { id: null, name: null, path: [] },
+      project_entries: 1,
+      entries: [photo],
+    });
+    const cost = async (): Promise<string> => {
+      mountView();
+      const paperclip = () => document.querySelector<HTMLButtonElement>('button[aria-label="Attach files"]');
+      await until(() => paperclip()?.hasAttribute("aria-expanded") === true, "the menu button");
+      paperclip()!.click();
+      await settle();
+      [...document.querySelectorAll<HTMLButtonElement>(".attach-menu .menu button")][1].click();
+      await until(() => document.querySelector(".picker-row .cost") !== null, "the picker's file");
+      const line = document.querySelector(".picker-row .cost")?.textContent ?? "";
+      unmount(component!);
+      component = null;
+      document.body.innerHTML = "";
+      state.getCalls = 0;
+      return line;
+    };
+    try {
+      state.details = [detail({ project_id: "p1", vision: true, picture_tokens: 3700 })];
+      expect(await cost()).toBe("Image · 640 × 480 · ~3,700 tokens");
+      /* An older server says nothing: the floor. */
+      state.details = [detail({ project_id: "p1", vision: true })];
+      expect(await cost()).toBe("Image · 640 × 480 · ~1,024 tokens");
+    } finally {
+      list.mockRestore();
+    }
+  });
+
+  it("Open in Files under a newer attachment navigates in the app, from a sent message and from the pending bubble", async () => {
+    const onnavigate = vi.fn();
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    const click = (link: HTMLAnchorElement) => {
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+      link.dispatchEvent(event);
+      return event;
+    };
+    const openInFiles = (scope: Element) =>
+      [...scope.querySelectorAll<HTMLAnchorElement>(".caption a")].find((a) => a.textContent?.startsWith("Open in Files"));
+    try {
+      const sent = {
+        ...projectChip("notes/old.md", "s1", { number: 1, latest: 2, newer: true }),
+      };
+      state.details = [
+        detail({
+          project_id: "p1",
+          messages: [
+            message({ id: "m0", role: "user", content: "earlier", attachments: [sent] }),
+            message({ id: "r0", role: "assistant", content: "ok" }),
+            message({ id: "m1", role: "user", content: "see this" }),
+          ],
+        }),
+        detail({
+          project_id: "p1",
+          messages: [
+            message({ id: "m0", role: "user", content: "earlier", attachments: [sent] }),
+            message({ id: "r0", role: "assistant", content: "ok" }),
+          ],
+        }),
+      ];
+      state.undoResult = {
+        draft: null,
+        attachment_ids: ["a1"],
+        attachments: [projectChip("notes/decisions.md", "a1", { number: 3, latest: 5, newer: true })],
+      };
+      mountView({ onnavigate });
+      await until(() => document.querySelector("[data-message-id='m0'] .caption") !== null, "the caption");
+      const event = click(openInFiles(document.querySelector("[data-message-id='m0']")!)!);
+      expect(event.defaultPrevented).toBe(true);
+      expect(onnavigate).toHaveBeenCalledTimes(1);
+      expect(onnavigate).toHaveBeenLastCalledWith({ kind: "project", id: "p1", file: "f-s1" });
+
+      document.querySelector<HTMLButtonElement>("button.tool.undo")!.click();
+      await until(() => document.querySelectorAll(".composer .chip").length === 1, "the chip back");
+      await settle();
+      const held = gate();
+      state.script = [
+        held,
+        { type: "error", error: "upstream_rejected", status: 500, code: null, detail: "stop here", draft: "see this" },
+      ];
+      document.querySelector<HTMLButtonElement>("button.send")!.click();
+      await until(() => document.querySelector(".user-msg:not([data-message-id]) .caption") !== null, "the pending bubble's caption");
+      click(openInFiles(document.querySelector(".user-msg:not([data-message-id])")!)!);
+      expect(onnavigate).toHaveBeenCalledTimes(2);
+      expect(onnavigate).toHaveBeenLastCalledWith({ kind: "project", id: "p1", file: "f-a1" });
+      held.release();
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+  });
+
+  it("Undo brings project chips back with where their version stands", async () => {
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      state.details = [
+        detail({ project_id: "p1", messages: [message({ id: "m1", role: "user", content: "see this" })] }),
+        detail({ project_id: "p1", messages: [] }),
+      ];
+      state.undoResult = {
+        draft: "see this",
+        attachment_ids: ["a1"],
+        attachments: [
+          projectChip("notes/decisions.md", "a1", { number: 3, latest: 5, newer: true }),
+        ],
+      };
+      mountView();
+      await until(() => document.querySelector("button.tool.undo") !== null, "the Undo button");
+      document.querySelector<HTMLButtonElement>("button.tool.undo")!.click();
+      await until(() => document.querySelectorAll(".composer .chip").length === 1, "the chip back");
+      const chip = document.querySelector(".composer .chip")!;
+      expect(chip.querySelector(".name")?.textContent).toBe("decisions.md");
+      expect(chip.querySelector(".name")?.getAttribute("title")).toBe("notes/decisions.md");
+      expect(chip.querySelector(".meta")?.textContent?.replace(/\s+/g, " ")).toContain("version 3 · a newer version exists");
+      expect(
+        chip.querySelector('button[aria-label="Remove decisions.md from this message; the file stays in the project"]'),
+      ).not.toBeNull();
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+  });
 });
 
 describe("terminal-event resync", () => {
@@ -387,7 +908,7 @@ describe("terminal-event resync", () => {
     /* The text lives ONLY in the composer now. */
     const textarea = document.querySelector("textarea");
     expect(textarea?.value).toBe(PROBE);
-    expect(bodyText()).toContain("Cancelled — your message is back");
+    expect(bodyText()).toContain("Stopped — your message is back");
   });
 
   it("error: the rolled-back user row vanishes and the composer refills", async () => {
@@ -872,10 +1393,523 @@ describe("M8.2: Undo the latest exchange", () => {
     state.undoFailure = new ApiError(500, "boom");
     mountView();
     await until(() => undoButton() !== null, "the Undo button");
+    undoButton()!.focus();
     undoButton()!.click();
     await until(() => bodyText().includes("Undo failed (HTTP 500)."), "the notice");
     expect(userBubbles()).toHaveLength(1);
     expect(document.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("");
+    /* Nothing went: focus stays on the button. */
+    await settle();
+    expect(document.activeElement).toBe(undoButton());
+  });
+
+  it("the Undo button goes with the exchange: focus moves to the composer, where the message is", async () => {
+    state.details = [answered(), detail({ messages: [] })];
+    state.undoResult = { draft: "hi", attachment_ids: [], attachments: [] };
+    mountView();
+    await until(() => undoButton() !== null, "the Undo button");
+    undoButton()!.focus();
+    undoButton()!.click();
+    await until(() => userBubbles().length === 0, "the exchange gone");
+    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    await until(() => document.activeElement === textarea, "focus in the composer");
+    expect(textarea.value).toBe("hi");
+    expect(undoButton()).toBeNull();
+  });
+});
+
+describe("Stop: a confirm first, and the terminal words the outcome", () => {
+  let confirmAnswer = true;
+  const confirmCalls: string[] = [];
+  const realConfirm = globalThis.confirm;
+  beforeEach(() => {
+    confirmAnswer = true;
+    confirmCalls.length = 0;
+    globalThis.confirm = (message?: string) => {
+      confirmCalls.push(message ?? "");
+      return confirmAnswer;
+    };
+  });
+  afterEach(() => {
+    globalThis.confirm = realConfirm;
+  });
+
+  const REPLY_QUESTION =
+    "Stop this reply? It will be discarded and your message returned to the composer.";
+  const FINISHED = "The reply finished before you stopped it. Use Undo to remove it.";
+  const conflict = () => new ApiError(409, { error: "nothing_to_cancel" });
+
+  function stopButton(): HTMLButtonElement | null {
+    return document.querySelector<HTMLButtonElement>("button.send.cancel");
+  }
+
+  function quietNotice(): string {
+    return document.querySelector(".notice.quiet")?.textContent ?? "";
+  }
+
+  it("declined: nothing is sent and the reply keeps going", async () => {
+    await mountMidGeneration(doneEvent());
+    await until(() => stopButton() !== null, "the Stop button");
+    expect(stopButton()!.textContent?.trim()).toBe("Stop");
+    confirmAnswer = false;
+    stopButton()!.click();
+    await settle();
+    expect(confirmCalls).toEqual([REPLY_QUESTION]);
+    expect(state.cancelCalls).toBe(0);
+    expect(stopButton()!.textContent?.trim()).toBe("Stop");
+    release();
+    await until(() => stopButton() === null, "the reply to land");
+    expect(quietNotice()).toBe("");
+  });
+
+  it("confirmed: the request goes out, Stopping… until the cancelled terminal", async () => {
+    await mountMidGeneration({ type: "cancelled", draft: PROBE });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => stopButton()?.textContent?.trim() === "Stopping…", "the stopping state");
+    await until(() => state.cancelCalls === 1, "the cancel request, after the drain");
+    release();
+    await until(() => quietNotice() !== "", "the stop notice");
+    expect(quietNotice()).toContain("Stopped — your message is back in the composer.");
+    expect(document.querySelector("textarea")?.value).toBe(PROBE);
+  });
+
+  it("finished while asking, terminal first: the done wording, not a 409 re-arm", async () => {
+    state.details = [midGenerationDetail(), answered()];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held, doneEvent()];
+    /* The browser order: the queued terminal is handled before the
+     * request's answer arrives. */
+    state.cancelHook = async () => {
+      held.release();
+      await until(() => stopButton() === null, "the terminal to land");
+      throw conflict();
+    };
+    mountView();
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the outcome notice");
+    await settle();
+    expect(quietNotice()).toContain(FINISHED);
+    expect(bodyText()).not.toContain("Stopped —");
+    expect(document.querySelector("textarea")?.value).toBe("");
+  });
+
+  it("finished while asking, 409 first: still Stopping…, and the terminal words it", async () => {
+    state.details = [midGenerationDetail(), answered()];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held, doneEvent()];
+    state.cancelHook = async () => {
+      throw conflict();
+    };
+    mountView();
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => state.cancelCalls === 1, "the cancel request");
+    await settle();
+    expect(stopButton()?.textContent?.trim()).toBe("Stopping…");
+    expect(quietNotice()).toBe("");
+    held.release();
+    await until(() => quietNotice() !== "", "the outcome notice");
+    expect(quietNotice()).toContain(FINISHED);
+    expect(state.cancelCalls).toBe(1);
+  });
+
+  it("a Stop that fails on the network re-arms the button and says so; the reply's end is not a stop", async () => {
+    state.details = [midGenerationDetail(), answered()];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held, doneEvent()];
+    state.cancelHook = async () => {
+      throw new TypeError("network error");
+    };
+    mountView();
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the notice");
+    expect(quietNotice()).toContain("Stop may not have reached the server");
+    expect(stopButton()?.textContent?.trim()).toBe("Stop");
+    held.release();
+    await until(() => stopButton() === null, "the reply to land");
+    await settle();
+    expect(bodyText()).not.toContain(FINISHED);
+    expect(state.cancelCalls).toBe(1);
+  });
+
+  it("a cancel answer that arrives after its reply ended leaves the next reply alone", async () => {
+    state.details = [detail({}), answered()];
+    const first = gate();
+    state.script = [{ type: "content", text: "partial answer " }, first, doneEvent()];
+    let failLate: (cause: unknown) => void = () => {};
+    state.cancelHook = () => new Promise((_resolve, reject) => (failLate = reject));
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => state.cancelCalls === 1, "the (stalled) cancel request");
+    first.release();
+    await until(() => quietNotice().includes(FINISHED), "the first reply's outcome");
+    await until(() => stopButton() === null, "the first generation to end");
+    const second = gate();
+    state.script = [second, { type: "content", text: "second reply " }, doneEvent()];
+    typeText("and another");
+    await until(() => !document.querySelector<HTMLButtonElement>("button.send")!.disabled, "Send enabled");
+    document.querySelector<HTMLButtonElement>("button.send")!.click();
+    await until(() => stopButton() !== null, "the second reply's Stop button");
+    failLate(new TypeError("network error")); // the first reply's cancel, long stalled
+    await settle();
+    expect(stopButton()?.textContent?.trim()).toBe("Stop");
+    expect(quietNotice()).toBe("");
+    second.release();
+    await until(() => stopButton() === null, "the second reply to land");
+    await settle();
+    expect(quietNotice()).toBe("");
+    expect(state.cancelCalls).toBe(1);
+  });
+
+  it("a refused Stop followed by a dropped send is a send failure, not a stop", async () => {
+    state.details = [detail({})];
+    const held = gate();
+    state.script = [held, { throw: new TypeError("network error") }];
+    state.cancelHook = async () => {
+      held.release();
+      await until(() => stopButton() === null, "the send to fail");
+      throw conflict();
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => bodyText().includes("Send failed"), "the send failure");
+    expect(quietNotice()).not.toContain("Stopped");
+  });
+
+  it("a 409 before the reply shows any event re-arms Stop: the stop overtook the send", async () => {
+    state.details = [detail({})];
+    const held = gate();
+    state.script = [held, { type: "cancelled", draft: "hi" }];
+    state.cancelHook = async () => {
+      if (state.cancelCalls === 1) throw conflict();
+      return { cancelled: true };
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the notice");
+    expect(quietNotice()).toContain("The reply hadn't started yet");
+    expect(stopButton()?.textContent?.trim()).toBe("Stop");
+    stopButton()!.click(); // pressed again: this one goes out
+    await until(() => state.cancelCalls === 2, "the second stop");
+    held.release();
+    await until(() => quietNotice().includes("Stopped"), "the stop to land");
+    expect(quietNotice()).toContain("Stopped — your message is back in the composer.");
+  });
+
+  it("an uncertain stop whose terminal was missed is worded from what landed", async () => {
+    state.details = [midGenerationDetail(), rolledBackDetail()];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held];
+    state.reattach404After = 1;
+    state.cancelHook = async () => {
+      held.release(); // the server acted; only the answer was lost
+      throw new TypeError("network error");
+    };
+    mountView();
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice().includes("Stopped"), "the landed outcome", 4000);
+    expect(quietNotice()).toContain("Stopped — your message is back in the composer.");
+  });
+
+  it("Streaming off: a buffered result that lands after Stop gets the done wording", async () => {
+    const buffered = { resolve: (_value: SendResult) => {} };
+    state.sendPromise = new Promise<SendResult>((resolve) => (buffered.resolve = resolve));
+    state.details = [detail({ composer_prefs: { streaming: false } })];
+    state.script = [];
+    const persisted = answered({ streamed: false, reasoning: null }).messages;
+    state.cancelHook = async () => {
+      buffered.resolve({
+        user_message: persisted[0],
+        assistant_message: { ...persisted[1], finish_reason: "stop" },
+        notices: [],
+      });
+      await until(() => stopButton() === null, "the buffered result to land");
+      throw conflict();
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the outcome notice");
+    expect(quietNotice()).toContain(FINISHED);
+    expect(bodyText()).toContain(ANSWER);
+  });
+
+  it("a 502 from the cancel request re-arms like a lost request, never stuck on Stopping…", async () => {
+    state.details = [midGenerationDetail(), answered()];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held, doneEvent()];
+    state.cancelHook = async () => {
+      throw new ApiError(502, { error: "bad_gateway" });
+    };
+    mountView();
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the notice");
+    expect(quietNotice()).toContain("Stop may not have reached the server");
+    expect(stopButton()?.textContent?.trim()).toBe("Stop");
+    held.release();
+    await until(() => stopButton() === null, "the reply to land");
+  });
+
+  it("refused before any event, then a reply with no deltas lands: the finished wording", async () => {
+    state.details = [detail({}), answered()];
+    const held = gate();
+    state.script = [held, doneEvent()];
+    state.cancelHook = async () => {
+      throw conflict();
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice().includes("hadn't started"), "the too-early notice");
+    held.release();
+    await until(() => quietNotice().includes(FINISHED), "the finished wording");
+  });
+
+  it("refused before any event, then an error lands: the error speaks, the notice goes", async () => {
+    state.details = [detail({}), rolledBackDetail()];
+    const held = gate();
+    state.script = [
+      held,
+      {
+        type: "error",
+        error: "upstream_rejected",
+        status: 500,
+        code: null,
+        detail: "upstream rejected the request",
+        draft: "hi",
+      },
+    ];
+    state.cancelHook = async () => {
+      throw conflict();
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice().includes("hadn't started"), "the too-early notice");
+    held.release();
+    await until(() => stopButton() === null, "the error to land");
+    await settle();
+    expect(quietNotice()).toBe("");
+  });
+
+  it("a landed stop followed by a dropped send is a stop", async () => {
+    state.details = [detail({})];
+    const held = gate();
+    state.script = [held, { throw: new TypeError("network error") }];
+    state.cancelHook = async () => {
+      setTimeout(() => held.release(), 20);
+      return { cancelled: true };
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the outcome");
+    expect(quietNotice()).toContain("Stopped — your message is back in the composer.");
+  });
+
+  it("the stop flags end with their reply: the next one's early refusal and missed terminal", async () => {
+    state.details = [detail({}), answered()];
+    const first = gate();
+    state.script = [{ type: "content", text: "partial answer " }, first, doneEvent()];
+    state.cancelHook = async () => {
+      throw new TypeError("network error"); // stopUncertain, with an event seen
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice().includes("may not have reached"), "the uncertain notice");
+    first.release();
+    await until(() => stopButton() === null, "the first reply to land");
+    /* The next reply closes with no terminal and its reattach finds nothing:
+     * no stop was pressed, so no stop wording. */
+    const second = gate();
+    state.script = [{ type: "content", text: "second " }, second];
+    state.reattach404After = 0;
+    typeText("again");
+    await until(() => !document.querySelector<HTMLButtonElement>("button.send")!.disabled, "Send enabled");
+    document.querySelector<HTMLButtonElement>("button.send")!.click();
+    await until(() => stopButton() !== null, "the second Stop button");
+    second.release();
+    await until(() => stopButton() === null, "the second reply to end", 4000);
+    await settle();
+    expect(quietNotice()).toBe("");
+    /* And a third reply refused before any event re-arms: eventSeen reset. */
+    const third = gate();
+    state.script = [third, { type: "cancelled", draft: "once more" }];
+    state.reattach404After = null;
+    state.cancelHook = async () => {
+      throw conflict();
+    };
+    typeText("once more");
+    await until(() => !document.querySelector<HTMLButtonElement>("button.send")!.disabled, "Send enabled");
+    document.querySelector<HTMLButtonElement>("button.send")!.click();
+    await until(() => stopButton() !== null, "the third Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice().includes("hadn't started"), "the third's too-early notice");
+    expect(stopButton()?.textContent?.trim()).toBe("Stop");
+    third.release();
+  });
+
+  it("our refused Stop never follows us into another device's reply after an already_generating attach", async () => {
+    state.details = [detail({})];
+    const held = gate();
+    state.script = [held, { throw: new ApiError(409, { error: "already_generating" }) }];
+    state.cancelHook = async () => {
+      /* Another device's reply takes the slot; our send is then refused. */
+      state.script = [{ type: "content", text: "the other device's reply " }, doneEvent()];
+      setTimeout(() => held.release(), 30);
+      throw conflict();
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => state.reattachCalls >= 1, "the attach");
+    await until(() => stopButton() === null, "the other reply to end");
+    await settle();
+    expect(bodyText()).not.toContain(FINISHED);
+  });
+
+  it("an already_generating refusal queued behind the dialog voids the Stop: no cancel request", async () => {
+    state.details = [detail({})];
+    const held = gate();
+    state.script = [held, { throw: new ApiError(409, { error: "already_generating" }) }];
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    globalThis.confirm = () => {
+      /* Another device holds the slot; our send's refusal arrives meanwhile. */
+      state.script = [gate(), doneEvent()];
+      held.release();
+      return true;
+    };
+    stopButton()!.click();
+    await until(() => state.reattachCalls >= 1, "the attach");
+    await new Promise((resolve) => setTimeout(resolve, 250)); // past the drain
+    expect(state.cancelCalls).toBe(0);
+  });
+
+  it("after a send's already_generating attach the generation counts as registered", async () => {
+    state.details = [detail({})];
+    const held = gate();
+    state.script = [held, { throw: new ApiError(409, { error: "already_generating" }) }];
+    mountView({ pendingSend: "hi" });
+    await until(() => state.sendCalls.length === 1, "the send");
+    const otherDevice = gate();
+    state.script = [otherDevice, doneEvent()];
+    held.release();
+    await until(() => state.reattachCalls >= 1, "the attach");
+    await until(() => stopButton() !== null, "the Stop button");
+    state.cancelHook = async () => {
+      throw conflict();
+    };
+    stopButton()!.click();
+    await until(() => state.cancelCalls === 1, "the cancel request");
+    await settle();
+    expect(stopButton()?.textContent?.trim()).toBe("Stopping…");
+    otherDevice.release();
+  });
+
+  it("an outcome queued behind the dialog is worded without any cancel request", async () => {
+    state.details = [midGenerationDetail(), answered()];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held, doneEvent()];
+    mountView();
+    await until(() => stopButton() !== null, "the Stop button");
+    globalThis.confirm = () => {
+      held.release(); // the terminal arrives while the dialog blocks the page
+      return true;
+    };
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the outcome notice");
+    await settle();
+    expect(quietNotice()).toContain(FINISHED);
+    expect(state.cancelCalls).toBe(0);
+  });
+
+  it("the flag never outlives its generation: the next reply lands with no notice", async () => {
+    state.details = [detail({}), answered()];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held, doneEvent()];
+    state.cancelHook = async () => {
+      throw conflict();
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => state.cancelCalls === 1, "the cancel request");
+    held.release();
+    await until(() => quietNotice().includes(FINISHED), "the finished notice");
+    await until(() => stopButton() === null, "the generation to end");
+    state.script = [doneEvent()];
+    typeText("and another");
+    await until(() => !document.querySelector<HTMLButtonElement>("button.send")!.disabled, "Send enabled");
+    document.querySelector<HTMLButtonElement>("button.send")!.click();
+    await until(() => state.sendCalls.length === 2, "the second send");
+    await until(() => stopButton() === null && state.yielded >= 3, "the second reply to land");
+    await settle();
+    expect(quietNotice()).toBe("");
+  });
+
+  it("a refusal queued behind the dialog is reported as itself, never as a stop", async () => {
+    state.details = [detail({})];
+    const held = gate();
+    state.script = [
+      held,
+      { throw: new ApiError(409, { error: "model_unavailable", reason: "unreachable" }) },
+    ];
+    state.cancelHook = async () => {
+      held.release();
+      await until(() => stopButton() === null, "the refusal to settle");
+      throw conflict();
+    };
+    mountView({ pendingSend: "hi" });
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => bodyText().includes("currently unavailable"), "the availability banner");
+    expect(quietNotice()).toBe("");
+    expect(document.querySelector("textarea")?.value).toBe("hi");
+  });
+
+  it("a missed terminal after Stop: a reply that landed gets the finished wording", async () => {
+    state.details = [midGenerationDetail(), answered()];
+    const held = gate();
+    /* The stream closes with no terminal; the next attach finds nothing. */
+    state.script = [{ type: "content", text: "partial answer " }, held];
+    state.reattach404After = 1;
+    state.cancelHook = async () => {
+      held.release();
+      throw conflict();
+    };
+    mountView();
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the outcome notice", 4000);
+    expect(quietNotice()).toContain(FINISHED);
+  });
+
+  it("a missed terminal after Stop: an attachment-only send that rolled back is a stop", async () => {
+    /* No draft comes back for an attachment-only message, so the draft is no
+     * evidence either way; the rows are. */
+    state.details = [midGenerationDetail(), { ...rolledBackDetail(), draft: null }];
+    const held = gate();
+    state.script = [{ type: "content", text: "partial answer " }, held];
+    state.reattach404After = 1;
+    state.cancelHook = async () => {
+      held.release();
+      return { cancelled: true };
+    };
+    mountView();
+    await until(() => stopButton() !== null, "the Stop button");
+    stopButton()!.click();
+    await until(() => quietNotice() !== "", "the outcome notice", 4000);
+    expect(quietNotice()).toContain("Stopped — your message is back in the composer.");
   });
 });
 
@@ -1433,6 +2467,36 @@ describe("per-turn notices", () => {
     (document.querySelector(".turn-notice .dismiss") as HTMLButtonElement).click();
     await until(() => noticeLines().length === 0, "the notice to dismiss");
     expect(bodyText()).toContain(ANSWER);
+  });
+
+  it("a viewed picture that couldn't be made again is its own line, beside an attachment's, never a wait line", async () => {
+    const ATTACHED = "1 attachment couldn't be sent this time: its picture couldn't be made again.";
+    const VIEWED = "2 pictures the model viewed couldn't be sent again this time.";
+    const held = gate();
+    state.details = [
+      detail({ composer_prefs: { streaming: true } }),
+      detail({
+        messages: [
+          message({ id: "m1", role: "user", content: "hi" }),
+          message({ id: "m2", role: "assistant", content: ANSWER }),
+        ],
+      }),
+    ];
+    state.script = [
+      { type: "notice", code: "attachments_missing", detail: ATTACHED },
+      { type: "notice", code: "pictures_missing", detail: VIEWED },
+      { type: "content", text: "forty" },
+      held,
+      doneEvent(),
+    ];
+    mountView({ pendingSend: "hi" });
+    await until(() => noticeLines().length === 2, "both lines mid-stream");
+    expect(noticeLines()).toEqual([ATTACHED, VIEWED]);
+    expect(document.querySelector(".turn-notice.waiting")).toBeNull();
+    held.release();
+    await until(() => state.getCalls === 2, "the post-done refetch");
+    await until(() => document.querySelector(".generating") === null, "done");
+    expect(noticeLines()).toEqual([ATTACHED, VIEWED]);
   });
 
   it("buffered: SendResult.notices render above that turn's reply and dismiss", async () => {
@@ -2456,7 +3520,7 @@ describe("compaction", () => {
     await until(() => state.compactCalls === 1, "the compact request");
   }
 
-  it("runs as a generation: Compacting… on the indicator and the composer, Cancel offered, sends blocked", async () => {
+  it("runs as a generation: Compacting… on the indicator and the composer, Stop offered, sends blocked", async () => {
     const held = gate();
     state.details = [detail({ context: CONTEXT, messages: threeExchanges() }), compactedDetail()];
     state.script = [held, { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at }];
@@ -2493,6 +3557,29 @@ describe("compaction", () => {
     expect(document.querySelector(".notice")).toBeNull();
   });
 
+  it("what the summary was written without is still said after the compaction lands", async () => {
+    const MISSING = "1 attachment couldn't be sent this time: its picture couldn't be made again.";
+    const held = gate();
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() }), compactedDetail()];
+    state.script = [
+      { type: "notice", code: "attachments_missing", detail: MISSING } as StreamEvent,
+      held,
+      { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at },
+    ];
+    mountView();
+    await until(() => meter() !== null, "the meter");
+    (await openMenu()).click();
+    await until(() => bodyText().includes(MISSING), "the notice while compacting");
+    held.release();
+    await until(() => seam() !== null, "the seam after the refetch");
+    const notice = document.querySelector(".notice.compact");
+    expect(notice?.getAttribute("role")).toBe("status");
+    expect(notice?.querySelector("span")?.textContent).toBe(MISSING);
+    notice!.querySelector<HTMLButtonElement>("button.dismiss")!.click();
+    await settle();
+    expect(document.querySelector(".notice.compact")).toBeNull();
+  });
+
   it("view summary opens the dialog with the exact text; Close dismisses it", async () => {
     await mountDetail({ messages: threeExchanges(), summary: SUMMARY });
     expect(document.querySelector("dialog.summary")).toBeNull();
@@ -2526,6 +3613,35 @@ describe("compaction", () => {
     expect(document.querySelector(".notice.compact")?.textContent).toContain("Nothing to compact");
     expect(document.querySelector(".notice[role='alert']")).toBeNull();
     expect(state.getCalls).toBe(2);
+    expect(document.querySelector(".generating")).toBeNull();
+  });
+
+  const EARLIER = {
+    code: "earlier_reply_undone",
+    detail: "",
+    files: { undone: [{ file_id: "f1", path: "notes/plan.md" }] },
+  };
+  const EARLIER_SAID =
+    "Your earlier reply was taken back first. The reply's change to “plan.md” was undone; the file's History keeps what the reply wrote.";
+  const earlierText = () => document.querySelector(".notice.earlier")?.textContent?.replace(/\s+/g, " ").replace(/ ×$/, "").trim();
+
+  it("refused after its pre-flight took an earlier reply back: that notice too, and the chat refetched", async () => {
+    const body = { detail: { error: "nothing_to_compact" }, notices: [EARLIER] };
+    state.compactFailure = new ApiError(422, body.detail, body);
+    await startCompaction();
+    await until(() => document.querySelector(".notice.earlier") !== null, "the earlier notice");
+    expect(earlierText()).toBe(EARLIER_SAID);
+    expect(document.querySelector(".notice.compact")?.textContent).toContain("Nothing to compact");
+    expect(state.getCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("its pre-flight couldn't take an earlier reply back: busy, worded, never 'HTTP 503'", async () => {
+    state.compactFailure = new ApiError(503, { error: "busy" }, { detail: { error: "busy" } });
+    await startCompaction();
+    await until(() => document.querySelector(".notice[role='alert']") !== null, "the notice");
+    expect(document.querySelector(".notice[role='alert']")?.textContent).toContain(
+      "This chat's last reply couldn't be taken back just now; try again in a moment.",
+    );
     expect(document.querySelector(".generating")).toBeNull();
   });
 
@@ -2592,24 +3708,408 @@ describe("compaction", () => {
     expect(document.querySelector(".generating")).toBeNull();
   });
 
-  it("cancelled mid-compaction: the compaction-specific notice, nothing changed", async () => {
+  it("stopped mid-compaction: the compaction-specific notice, nothing changed", async () => {
     const held = gate();
     state.script = [held, { type: "cancelled" }];
-    await startCompaction();
-    await until(() => document.querySelector("button.send.cancel") !== null, "the Cancel button");
-    (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
-    await until(
-      () => document.querySelector("button.send.cancel")?.textContent?.trim() === "Cancelling…",
-      "the cancelling state",
-    );
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      await startCompaction();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(
+        () => document.querySelector("button.send.cancel")?.textContent?.trim() === "Stopping…",
+        "the stopping state",
+      );
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
     held.release();
-    await until(() => document.querySelector(".notice.quiet") !== null, "the cancel notice");
+    await until(() => document.querySelector(".notice.quiet") !== null, "the stop notice");
     expect(document.querySelector(".notice.quiet")?.textContent).toContain(
-      "Compaction cancelled — nothing was changed.",
+      "Compaction stopped — nothing was changed.",
     );
     expect(document.body.textContent).not.toContain("back in the composer");
     expect(seam()).toBeNull();
     expect(document.querySelector(".generating")).toBeNull();
+  });
+
+  it("Stop: its own question, and no Undo pointer when the compaction finished first", async () => {
+    const held = gate();
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() }), compactedDetail()];
+    state.script = [held, { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at }];
+    state.cancelHook = async () => {
+      held.release();
+      await until(() => document.querySelector("button.send.cancel") === null, "the landing");
+      throw new ApiError(409, { error: "nothing_to_cancel" });
+    };
+    const questions: string[] = [];
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = (message?: string) => {
+      questions.push(message ?? "");
+      return true;
+    };
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(() => document.querySelector(".notice.quiet") !== null, "the outcome notice");
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    expect(questions).toEqual(["Stop compacting? Nothing will be changed."]);
+    const notice = document.querySelector(".notice.quiet")?.textContent ?? "";
+    expect(notice).toContain("Compaction finished before you stopped it.");
+    expect(notice).not.toContain("Undo");
+  });
+
+  it("Stop with the terminal missed: the compaction wording, judged by the summary", async () => {
+    for (const finished of [false, true]) {
+      const held = gate();
+      state.getCalls = 0;
+      state.reattachCalls = 0;
+      state.details = [
+        detail({ context: CONTEXT, messages: threeExchanges() }),
+        finished
+          ? { ...compactedDetail(), draft: "a typed follow-up" }
+          : detail({ context: CONTEXT, messages: threeExchanges(), draft: "a typed follow-up" }),
+      ];
+      state.script = [held];
+      state.reattach404After = 1;
+      state.cancelHook = async () => {
+        held.release();
+        if (finished) throw new ApiError(409, { error: "nothing_to_cancel" });
+        return { cancelled: true };
+      };
+      const realConfirm = globalThis.confirm;
+      globalThis.confirm = () => true;
+      try {
+        mountView();
+        await until(() => meter() !== null, "the meter");
+        (await openMenu()).click();
+        await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+        (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+        await until(() => document.querySelector(".notice.quiet") !== null, "the outcome notice", 4000);
+      } finally {
+        globalThis.confirm = realConfirm;
+      }
+      const notice = document.querySelector(".notice.quiet")?.textContent ?? "";
+      expect(notice).toContain(
+        finished ? "Compaction finished before you stopped it." : "Compaction stopped — nothing was changed.",
+      );
+      expect(notice).not.toContain("Undo");
+      unmount(component!);
+      component = null;
+      document.body.innerHTML = "";
+      state.compactCalls = 0;
+    }
+  });
+
+  it("Stop's flag ends with the compaction: the send after it lands with no notice", async () => {
+    const held = gate();
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() }), compactedDetail()];
+    state.script = [held, { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at }];
+    state.cancelHook = async () => {
+      throw new ApiError(409, { error: "nothing_to_cancel" });
+    };
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(() => state.cancelCalls === 1, "the cancel request");
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    held.release();
+    await until(
+      () => (document.querySelector(".notice.quiet")?.textContent ?? "").includes("Compaction finished"),
+      "the finished notice",
+    );
+    await until(() => document.querySelector("button.send.cancel") === null, "the compaction to end");
+    state.script = [doneEvent()];
+    typeText("after the compaction");
+    await until(() => !document.querySelector<HTMLButtonElement>("button.send")!.disabled, "Send enabled");
+    document.querySelector<HTMLButtonElement>("button.send")!.click();
+    await until(() => state.sendCalls.length === 1, "the send");
+    await until(() => document.querySelector("button.send.cancel") === null && state.yielded >= 2, "the reply");
+    await settle();
+    expect(document.querySelector(".notice.quiet")).toBeNull();
+  });
+
+  it("stopped during its pre-flight: the server answers cancelled and no stream is followed", async () => {
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() })];
+    state.compactResult = { cancelled: true };
+    mountView();
+    await until(() => meter() !== null, "the meter");
+    (await openMenu()).click();
+    await until(() => document.querySelector(".notice.quiet") !== null, "the stop notice");
+    expect(document.querySelector(".notice.quiet")?.textContent).toContain(
+      "Compaction stopped — nothing was changed.",
+    );
+    expect(state.reattachCalls).toBe(0);
+    expect(document.querySelector(".generating")).toBeNull();
+  });
+
+  it("stopped during its pre-flight after it took an earlier reply back: both said, and the chat refetched", async () => {
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() })];
+    state.compactResult = {
+      cancelled: true,
+      notices: [{ code: "earlier_reply_undone", detail: "", files: { undone: [{ file_id: "f1", path: "notes/plan.md" }] } }],
+    };
+    mountView();
+    await until(() => meter() !== null, "the meter");
+    const gets = state.getCalls;
+    (await openMenu()).click();
+    await until(() => document.querySelector(".notice.earlier") !== null, "the earlier notice");
+    expect(document.querySelector(".notice.earlier")?.textContent).toContain("Your earlier reply was taken back first.");
+    expect(document.querySelector(".notice.quiet")?.textContent).toContain("Compaction stopped — nothing was changed.");
+    await until(() => state.getCalls > gets, "the refetch");
+  });
+
+  it("Stop lost in transit during a compaction: the compaction's own wording", async () => {
+    const held = gate();
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() }), compactedDetail()];
+    state.script = [held, { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at }];
+    state.cancelHook = async () => {
+      throw new TypeError("network error");
+    };
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(() => document.querySelector(".notice.quiet") !== null, "the notice");
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    expect(document.querySelector(".notice.quiet")?.textContent).toContain(
+      "press Stop again if compaction is still running",
+    );
+    held.release();
+  });
+
+  it("a Stop refused before the compact POST answered re-arms; the compaction's end then says so", async () => {
+    const answered = gate();
+    const held = gate();
+    state.compactGate = answered.promise;
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() }), compactedDetail()];
+    state.script = [held, { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at }];
+    state.cancelHook = async () => {
+      throw new ApiError(409, { error: "nothing_to_cancel" });
+    };
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(() => document.querySelector(".notice.quiet") !== null, "the notice");
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    expect(document.querySelector(".notice.quiet")?.textContent).toContain("Compaction hadn't started yet");
+    expect(document.querySelector("button.send.cancel")?.textContent?.trim()).toBe("Stop");
+    answered.release();
+    held.release();
+    await until(
+      () => (document.querySelector(".notice.quiet")?.textContent ?? "").includes("Compaction finished"),
+      "the finished wording",
+    );
+  });
+
+  it("a Stop refused after the compact POST answered keeps Stopping… until the terminal", async () => {
+    const held = gate();
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() }), compactedDetail()];
+    state.script = [held, { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at }];
+    state.cancelHook = async () => {
+      throw new ApiError(409, { error: "nothing_to_cancel" });
+    };
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(() => state.cancelCalls === 1, "the cancel request");
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    await settle();
+    expect(document.querySelector("button.send.cancel")?.textContent?.trim()).toBe("Stopping…");
+    held.release();
+    await until(
+      () => (document.querySelector(".notice.quiet")?.textContent ?? "").includes("Compaction finished"),
+      "the finished wording",
+    );
+  });
+
+  it("a compaction found running on load is registered: a refused Stop keeps Stopping…", async () => {
+    const held = gate();
+    state.details = [
+      {
+        ...detail({ context: CONTEXT, messages: threeExchanges() }),
+        generating: true,
+        generating_kind: "compaction",
+        generating_since: "2026-09-24T00:00:00Z",
+      },
+      compactedDetail(),
+    ];
+    state.script = [held, { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at }];
+    state.cancelHook = async () => {
+      throw new ApiError(409, { error: "nothing_to_cancel" });
+    };
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      mountView();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(() => state.cancelCalls === 1, "the cancel request");
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    await settle();
+    expect(document.querySelector("button.send.cancel")?.textContent?.trim()).toBe("Stopping…");
+    expect(document.querySelector(".notice.quiet")).toBeNull();
+    held.release();
+  });
+
+  it("an already_generating refusal of Compact queued behind the dialog voids the Stop", async () => {
+    const answered = gate();
+    state.compactGate = answered.promise;
+    state.details = [
+      detail({ context: CONTEXT, messages: threeExchanges() }),
+      { ...detail({ context: CONTEXT, messages: threeExchanges() }), generating: true, generating_kind: "compaction" },
+    ];
+    state.script = [gate()];
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => {
+      state.compactFailure = new ApiError(409, { error: "already_generating" });
+      answered.release();
+      return true;
+    };
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(() => state.reattachCalls >= 1, "the attach");
+      await new Promise((resolve) => setTimeout(resolve, 250)); // past the drain
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    expect(state.cancelCalls).toBe(0);
+  });
+
+  it("after Compact's already_generating attach the generation counts as registered", async () => {
+    state.details = [
+      detail({ context: CONTEXT, messages: threeExchanges() }),
+      { ...detail({ context: CONTEXT, messages: threeExchanges() }), generating: true, generating_kind: "compaction" },
+    ];
+    state.compactFailure = new ApiError(409, { error: "already_generating" });
+    const held = gate();
+    state.script = [held, { type: "compacted", upto_message_id: "a1", created_at: SUMMARY.created_at }];
+    state.cancelHook = async () => {
+      throw new ApiError(409, { error: "nothing_to_cancel" });
+    };
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => state.reattachCalls >= 1, "the attach");
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(() => state.cancelCalls === 1, "the cancel request");
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    await settle();
+    expect(document.querySelector("button.send.cancel")?.textContent?.trim()).toBe("Stopping…");
+    held.release();
+  });
+
+  it("a compaction Stop refused early, then the compaction fails: the failure speaks, the notice goes", async () => {
+    const answered = gate();
+    state.compactGate = answered.promise;
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() })];
+    state.cancelHook = async () => {
+      throw new ApiError(409, { error: "nothing_to_cancel" });
+    };
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(
+        () => (document.querySelector(".notice.quiet")?.textContent ?? "").includes("hadn't started"),
+        "the too-early notice",
+      );
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    state.compactFailure = new ApiError(409, { error: "model_unavailable", reason: "unreachable" });
+    answered.release();
+    await until(() => bodyText().includes("Compaction failed"), "the failure");
+    expect(document.querySelector(".notice.quiet")).toBeNull();
+  });
+
+  it("a compaction Stop refused early, then an error terminal: the error speaks, the notice goes", async () => {
+    const answered = gate();
+    const held = gate();
+    state.compactGate = answered.promise;
+    state.details = [detail({ context: CONTEXT, messages: threeExchanges() })];
+    state.script = [
+      held,
+      {
+        type: "error",
+        error: "upstream_rejected",
+        status: 500,
+        code: null,
+        detail: "upstream rejected the request",
+      },
+    ];
+    state.cancelHook = async () => {
+      throw new ApiError(409, { error: "nothing_to_cancel" });
+    };
+    const realConfirm = globalThis.confirm;
+    globalThis.confirm = () => true;
+    try {
+      mountView();
+      await until(() => meter() !== null, "the meter");
+      (await openMenu()).click();
+      await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+      (document.querySelector("button.send.cancel") as HTMLButtonElement).click();
+      await until(
+        () => (document.querySelector(".notice.quiet")?.textContent ?? "").includes("hadn't started"),
+        "the too-early notice",
+      );
+    } finally {
+      globalThis.confirm = realConfirm;
+    }
+    answered.release();
+    held.release();
+    await until(() => document.querySelector("button.send.cancel") === null, "the error to land");
+    await settle();
+    expect(document.querySelector(".notice.quiet")).toBeNull();
   });
 
   it("409 already_generating: attaches to the generation another device started", async () => {
@@ -2825,4 +4325,156 @@ describe("context overflow", () => {
     (document.querySelector(".notice.overflow .dismiss") as HTMLButtonElement).click();
     await until(() => document.querySelector(".notice.overflow") === null, "dismissed");
   });
+});
+
+/* The send names the draft the server holds of this page's composer, so the
+ * server clears it only when nothing newer was saved: the last save, not the
+ * text sent; a save still on its way is waited for, so it never lands after
+ * the send and puts the sent text back. */
+describe("the draft a send saw", () => {
+  const sendButton = () => document.querySelector<HTMLButtonElement>("button.send")!;
+
+  async function savedThenEdited(streaming: boolean): Promise<void> {
+    state.details = [detail({ composer_prefs: { streaming } })];
+    state.script = [doneEvent()];
+    mountView();
+    await until(() => document.querySelector("textarea") !== null, "the composer");
+    typeText("hello wrld");
+    await until(() => (saveDraft as unknown as Mock).mock.calls.some((call) => call[1] === "hello wrld"), "the save", 3000);
+    await settle();
+    typeText("hello world");
+    await until(() => !sendButton().disabled, "Send");
+    sendButton().click();
+    await until(() => state.sendCalls.length === 1, "the send");
+  }
+
+  for (const streaming of [true, false]) {
+    it(`names the last save, not the text sent (${streaming ? "streamed" : "buffered"})`, async () => {
+      await savedThenEdited(streaming);
+      expect(state.sendCalls[0].content).toBe("hello world");
+      expect(state.sendCalls[0].opts.draft_seen).toBe("hello wrld");
+    });
+  }
+
+  it("nothing saved yet: the empty draft it started from", async () => {
+    state.details = [detail({})];
+    state.script = [doneEvent()];
+    mountView();
+    await until(() => document.querySelector("textarea") !== null, "the composer");
+    typeText("quick");
+    await until(() => !sendButton().disabled, "Send");
+    sendButton().click();
+    await until(() => state.sendCalls.length === 1, "the send");
+    expect(state.sendCalls[0].opts.draft_seen).toBe("");
+  });
+
+  it("a save on its way is waited for: the send goes once it lands, naming it; a failed one names the save before", async () => {
+    for (const fails of [false, true]) {
+      const held = gate();
+      (saveDraft as unknown as Mock).mockImplementationOnce(async () => {
+        await held.promise;
+        if (fails) throw new Error("network");
+        return { draft: null, composer_prefs: null };
+      });
+      state.sendCalls = [];
+      state.details = [detail({})];
+      state.script = [doneEvent()];
+      mountView();
+      await until(() => document.querySelector("textarea") !== null, "the composer");
+      typeText("hello wrld");
+      await until(() => (saveDraft as unknown as Mock).mock.calls.some((call) => call[1] === "hello wrld"), "the save", 3000);
+      typeText("hello world");
+      await until(() => !sendButton().disabled, "Send");
+      sendButton().click();
+      await settle();
+      expect(state.sendCalls).toHaveLength(0);
+      held.release();
+      await until(() => state.sendCalls.length === 1, "the send");
+      expect(state.sendCalls[0].opts.draft_seen).toBe(fails ? "" : "hello wrld");
+      if (!fails) {
+        /* Its landing after the send doesn't make the empty composer look
+         * unsaved: nothing more is PUT once the reply is in. */
+        await until(() => document.querySelector("textarea")?.getAttribute("placeholder") === "Message", "the reply's end");
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        expect((saveDraft as unknown as Mock).mock.calls.map((call) => call[1])).toEqual(["hello wrld"]);
+      }
+      unmount(component!);
+      component = null;
+      document.body.innerHTML = "";
+      (saveDraft as unknown as Mock).mockClear();
+    }
+  });
+});
+
+/* A stalled draft PUT never holds Send: after about 2 s the send goes,
+ * naming the last save that landed; when the PUT lands after all, the server
+ * holds its text, so the composer is saved over it once the reply ends. */
+describe("a stalled draft save", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("holds Send at most about 2 seconds; landing late, it is saved over once the reply ends", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+    const held = gate();
+    (saveDraft as unknown as Mock).mockImplementationOnce(async () => {
+      await held.promise;
+      return { draft: null, composer_prefs: null };
+    });
+    state.details = [detail({})];
+    state.script = [doneEvent()];
+    mountView();
+    for (let i = 0; i < 40 && document.querySelector("textarea") === null; i++) await tick(25);
+    typeText("hello wrld");
+    await tick(1100);
+    expect((saveDraft as unknown as Mock).mock.calls.map((call) => call[1])).toEqual(["hello wrld"]);
+    typeText("hello world");
+    await tick(25);
+    document.querySelector<HTMLButtonElement>("button.send")!.click();
+    await tick(1500);
+    expect(state.sendCalls).toHaveLength(0);
+    await tick(600);
+    expect(state.sendCalls).toHaveLength(1);
+    expect(state.sendCalls[0].opts.draft_seen).toBe("");
+    for (let i = 0; i < 40 && document.querySelector("textarea")?.getAttribute("placeholder") !== "Message"; i++) {
+      await tick(25);
+    }
+    held.release();
+    await tick(1500);
+    expect(document.querySelector("textarea")!.value).toBe("");
+    expect((saveDraft as unknown as Mock).mock.calls.map((call) => call[1])).toEqual(["hello wrld", ""]);
+  });
+});
+
+/* A taken-back message comes back above what was typed meanwhile, unless
+ * the composer already holds it as whole lines: a short message is never
+ * lost inside a longer word. */
+describe("a message back in the composer beside what was typed meanwhile", () => {
+  const ends: Array<[string, StreamEvent]> = [
+    ["a Stop", { type: "cancelled", draft: "go" }],
+    ["an error", { type: "error", error: "upstream_failed", status: 200, code: null, detail: "x", draft: "go" } as StreamEvent],
+  ];
+  for (const [what, end] of ends) {
+    it(`${what}: "go" is not held by "going on…", and is by a line of its own`, async () => {
+      for (const [typed, expected] of [
+        ["going on about the garden", "go\ngoing on about the garden"],
+        ["and then\ngo\n", "and then\ngo\n"],
+      ]) {
+        state.details = [detail({})];
+        const held = gate();
+        state.script = [{ type: "content", text: "partial " }, held, end];
+        mountView({ pendingSend: "go" });
+        await until(() => document.querySelector("button.send.cancel") !== null, "the Stop button");
+        typeText(typed);
+        held.release();
+        await until(() => document.querySelector("button.send.cancel") === null, "the end");
+        await settle();
+        expect(document.querySelector("textarea")!.value).toBe(expected);
+        unmount(component!);
+        component = null;
+        document.body.innerHTML = "";
+      }
+    });
+  }
 });

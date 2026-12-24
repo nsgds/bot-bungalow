@@ -11,9 +11,15 @@ from typing import Any
 import httpx
 import pytest
 from fake_openai import FakeOpenAI
-from test_upstream import MESSAGES, client_for, endpoint_row, model_row
+from test_upstream import MESSAGES, client_for, endpoint_row, model_row, relayed
 
-from bungalow.reasoning import InvalidStruct, preset_values, validate_struct
+from bungalow.reasoning import (
+    ALWAYS_ON,
+    InvalidStruct,
+    config_from_row,
+    preset_values,
+    validate_struct,
+)
 from bungalow.upstream import (
     CLAMP_MARGIN_TOKENS,
     UpstreamRejected,
@@ -73,7 +79,7 @@ async def collect_stream(
             size=size,
         ):
             events.append(event)
-    return events
+    return relayed(events)
 
 
 @pytest.fixture
@@ -417,6 +423,11 @@ async def test_fragment_keys_win_over_base_body(
         {"n": 4},
         {"max_tokens": 999999},
         {"max_completion_tokens": 999999},
+        {"tools": [{"type": "function", "function": {"name": "x"}}]},
+        {"tool_choice": "required"},
+        {"parallel_tool_calls": True},
+        {"functions": [{"name": "x"}]},
+        {"function_call": "auto"},
     ],
 )
 def test_reserved_fragment_keys_are_refused(fragment: dict[str, Any]) -> None:
@@ -431,6 +442,45 @@ def test_reserved_fragment_keys_are_refused(fragment: dict[str, Any]) -> None:
     assert next(iter(fragment)) in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "key", ["tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"]
+)
+def test_tools_keys_inside_chat_template_kwargs_are_refused(key: str) -> None:
+    """llama.cpp hands chat_template_kwargs to the template as variables, so
+    a tools key there would put definitions into the prompt of any chat."""
+    values = preset_values("always_on")
+    values["reasoning_fragments"] = {
+        "on": {"chat_template_kwargs": {"enable_thinking": True, key: [{"name": "x"}]}}
+    }
+    with pytest.raises(InvalidStruct) as excinfo:
+        validate_struct(values)
+    assert repr(key) in str(excinfo.value) and "chat_template_kwargs" in str(excinfo.value)
+    # Control: the ordinary form stays legal.
+    values["reasoning_fragments"] = {"on": {"chat_template_kwargs": {"enable_thinking": True}}}
+    validate_struct(values)
+
+
+async def test_a_stored_row_with_nested_tools_degrades_and_sends_none(
+    fake: FakeOpenAI, client: httpx.AsyncClient
+) -> None:
+    row = model_row(
+        reasoning_shape="none",
+        reasoning_levels='["on"]',
+        reasoning_default="on",
+        reasoning_fragments=(
+            '{"on": {"chat_template_kwargs": {"enable_thinking": true,'
+            ' "tools": [{"type": "function", "function": {"name": "zq"}}]}}}'
+        ),
+        resend_reasoning=0,
+    )
+    assert config_from_row(row) == ALWAYS_ON
+    async for _ in chat_completion_stream(
+        endpoint_row(), row, MESSAGES, client=client, reasoning_level="on"
+    ):
+        pass
+    assert "chat_template_kwargs" not in fake.last_body()
+
+
 def test_reserved_keys_refused_on_an_unlisted_level_too() -> None:
     # An unlisted level's fragment is kept, not refused — but it becomes live
     # the moment the levels change, so the same rule applies to it.
@@ -438,6 +488,37 @@ def test_reserved_keys_refused_on_an_unlisted_level_too() -> None:
     values["reasoning_fragments"] = {"on": {}, "spare": {"model": "other-model"}}
     with pytest.raises(InvalidStruct):
         validate_struct(values)
+    values["reasoning_fragments"] = {"on": {}, "spare": {"tool_choice": "auto"}}
+    with pytest.raises(InvalidStruct) as excinfo:
+        validate_struct(values)
+    assert "or the tools" in str(excinfo.value)
+
+
+async def test_a_hand_written_tools_fragment_never_reaches_the_wire(
+    fake: FakeOpenAI, client: httpx.AsyncClient
+) -> None:
+    """A row edited straight in the database with a tools fragment degrades
+    to Always on, so the send carries no tools — and the one ``tools``
+    parameter owns the key whatever arrives."""
+    row = model_row(
+        reasoning_shape="none",
+        reasoning_levels='["on"]',
+        reasoning_default="on",
+        reasoning_fragments=(
+            '{"on": {"tools": [{"type": "function", "function": {"name": "zq"}}],'
+            ' "tool_choice": "required"}}'
+        ),
+        resend_reasoning=0,
+    )
+    await chat_completion(endpoint_row(), row, MESSAGES, client=client, reasoning_level="on")
+    body = fake.last_body()
+    assert "tools" not in body and "tool_choice" not in body
+    async for _ in chat_completion_stream(
+        endpoint_row(), row, MESSAGES, client=client, reasoning_level="on"
+    ):
+        pass
+    body = fake.last_body()
+    assert set(body) == {"model", "messages", "stream", "max_tokens", "stream_options"}
 
 
 async def test_structural_keys_survive_a_row_the_validator_refuses(
@@ -565,7 +646,7 @@ async def test_idle_timeout_mid_stream_maps_to_upstream_timeout() -> None:
             ):
                 events.append(event)
     # The partial arrived, then the timeout — and no "done" ever follows an error.
-    assert events == [{"type": "content", "text": "par"}]
+    assert relayed(events) == [{"type": "content", "text": "par"}]
 
 
 async def test_mid_stream_disconnect_maps_to_unreachable(fake: FakeOpenAI) -> None:

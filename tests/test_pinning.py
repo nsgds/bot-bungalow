@@ -25,7 +25,7 @@ from typing import Any
 import httpx
 import pytest
 from fake_openai import FakeOpenAI
-from test_upstream import MESSAGES, client_for, endpoint_row, model_row
+from test_upstream import MESSAGES, client_for, endpoint_row, model_row, relayed
 
 from bungalow.config import Settings
 from bungalow.main import create_app
@@ -117,7 +117,7 @@ async def collect_stream(fake: FakeOpenAI) -> list[dict[str, Any]]:
             client=client,
         ):
             events.append(event)
-    return events
+    return relayed(events)
 
 
 async def test_stream_whole_think_block_in_one_delta(fake_openai: FakeOpenAI) -> None:
